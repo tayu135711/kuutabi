@@ -1,0 +1,5996 @@
+let dialogueQueue = [];
+let dialogueOnComplete = null;
+let dialogueOpen = false;
+let dialogueStartPendingCount = 0;
+let dialogueChoiceOpen = false;
+let dialogueTypingTimer = null;
+let dialogueTypingActive = false;
+let dialogueCurrentLineText = "";
+let dialogueCurrentVisibleLength = 0;
+let dialogueCurrentVoiceId = "";
+let dialogueSpeechUtterance = null;
+let dialogueBlipLastAt = 0;
+let dialogueSpeakerModel = null;
+function setDialogueSpeakerModel(speaker) {
+	if (dialogueSpeakerModel?.userData) delete dialogueSpeakerModel.userData.dialogueTalkAnim;
+	dialogueSpeakerModel = null;
+	const resolver = window.getDialogueSpeakerModel;
+	if (!isProtagonistSpeaker(speaker) && typeof resolver === "function") {
+		try {
+			dialogueSpeakerModel = resolver(speaker) || null;
+		} catch {
+			dialogueSpeakerModel = null;
+		}
+	}
+	if (!dialogueSpeakerModel) {
+		const registry = window.dialogueSpeakerRegistry;
+		if (Array.isArray(registry)) {
+			const entry = registry.find((item) => Array.isArray(item.names) && item.names.includes(speaker));
+			dialogueSpeakerModel = entry?.mesh || null;
+		}
+	}
+	window.dialogueSpeakerModel = dialogueSpeakerModel;
+	if (dialogueSpeakerModel?.userData) {
+		dialogueSpeakerModel.userData.dialogueTalkAnim = {
+			baseY: dialogueSpeakerModel.position.y,
+			baseRotZ: dialogueSpeakerModel.rotation.z,
+			phase: dialogueSpeakerModel.id % 37 * .12
+		};
+	}
+}
+function playDialogueBlip(speaker, char) {
+	if (!speaker || isProtagonistSpeaker(speaker) || !char || /\s|[。、！？…「」『』（）()]/.test(char)) return;
+	const now = performance.now();
+	if (now - dialogueBlipLastAt < 58) return;
+	dialogueBlipLastAt = now;
+	const pitch = (speaker.length * 31 + dialogueCurrentVisibleLength * 17) % 90 - 35;
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.dialogueBlip === "function") window.SFX.dialogueBlip(pitch);
+}
+const dialogueBoxEl = document.getElementById("dialogue-box");
+const dialogueNameEl = document.getElementById("dialogue-name");
+const dialogueTextEl = document.getElementById("dialogue-text");
+const dialoguePortraitEl = document.getElementById("dialogue-portrait");
+const dialogueNameRowEl = document.getElementById("dialogue-name-row");
+function isProtagonistSpeaker(speaker) {
+	return [
+		"あなた",
+		"主人公",
+		"あなた（主人公）"
+	].includes(speaker);
+}
+/**
+* 【2026/08/13 追加】誰が喋っているか一目でわかるよう、会話ウィンドウの名前の横に
+* そのキャラの顔アイコンを出す。ENEMY_TYPESに載っているモンスター(ボスキャラ)は
+* 実際の3Dモデルからサムネイルを生成し、それ以外の主要NPC(タケオ/スイートポテト)は
+* 専用モデルから、村の名もなきNPC(村の老人・パン屋のおじいさん等、実体はどれも
+* 同じ buildVillagerNPC() 共通モデル)は共通の村人アイコンにフォールバックする。
+* 「システム」「そこ知れぬ飢え」「？？？」等、姿の無い/明かされていない話者には
+* 何も出さず、従来通り名前のみ表示する。
+*/
+function getDialoguePortraitUrl(speaker) {
+	if (!speaker) return null;
+	if (typeof window.getPortraitIconUrl !== "function") return null;
+	if (isProtagonistSpeaker(speaker)) {
+		const trainerObj = window.TRAINER;
+		const clothed = !!(trainerObj && trainerObj.equips && trainerObj.equips["服"]);
+		const hatless = !!(trainerObj && trainerObj.equips && trainerObj.equips["頭"]);
+		const bootless = !!(trainerObj && trainerObj.equips && trainerObj.equips["足"]);
+		// 2026/10/19 修正: 選んだ見た目(かみ型・性別)が会話の顔に反映されていなかった。キャッシュのキーにも含める
+		const appearance = trainerObj ? trainerObj.appearance : undefined;
+		const gender = trainerObj ? trainerObj.gender : undefined;
+		const blockyHeroForPortrait = typeof window.isBlockyHeroEnabled === "function" && window.isBlockyHeroEnabled() ? "blocky-" + (() => {
+			const o = typeof window.blockyOutfitParts === "function" ? window.blockyOutfitParts(trainerObj) : null;
+			return o ? o.head + o.body + o.legs : "e";
+		})() + "-" : "";
+		// 2026/12/05 追加: 体型(form)と体の色もキーに含める(スライム型に変えたら会話の顔も作り直す)
+		const formKey = "-" + (trainerObj && typeof trainerObj.form === "string" ? trainerObj.form : "human") + "-" + (trainerObj && typeof trainerObj.formColor === "number" ? trainerObj.formColor : 0);
+		const key = blockyHeroForPortrait + "trainer-" + (clothed ? "clothed" : "bare") + (hatless ? "-hatless" : "") + (bootless ? "-bootless" : "") + "-" + (appearance || "short") + "-" + (gender === "girl" ? "girl" : "boy") + formKey;
+		return window.getPortraitIconUrl(key, () => (typeof window.buildHeroModel === "function" ? window.buildHeroModel(trainerObj) : null) ?? (blockyHeroForPortrait && typeof window.buildBlockyHeroModel === "function" ? window.buildBlockyHeroModel({ fighter: trainerObj }) : null) ?? window.buildTrainerModel({
+			clothed,
+			hatless,
+			bootless,
+			appearance,
+			gender
+		}));
+	}
+	if (speaker === "タケオ" && typeof window.buildTakeoNPC === "function") {
+		return window.getPortraitIconUrl("takeo", window.buildTakeoNPC);
+	}
+	if (speaker === "スイートポテト" && typeof window.buildSweetPotatoNPC === "function") {
+		return window.getPortraitIconUrl("sweetpotato", window.buildSweetPotatoNPC);
+	}
+	if (speaker === "イカ商人" && typeof window.buildSquidMerchantNPC === "function") {
+		return window.getPortraitIconUrl("squidmerchant", window.buildSquidMerchantNPC);
+	}
+	if (speaker === "シャッフルさん" && typeof window.buildFusionMerchantNPC === "function") {
+		return window.getPortraitIconUrl("fusionmerchant", window.buildFusionMerchantNPC);
+	}
+	if (typeof window.ENEMY_TYPES !== "undefined") {
+		const type = window.ENEMY_TYPES.find((t) => t.name === speaker);
+		if (type && typeof type.build === "function") {
+			return window.getPortraitIconUrl("enemy:" + speaker, () => type.build({ ally: true }));
+		}
+	}
+	// 名もなき村人NPC群(村の老人・パン屋のおじいさん・南国のおばあ等)は
+	// 実体がすべて同じモデルなので、共通の村人アイコンにフォールバックする
+	const genericVillagers = [
+		"村の老人",
+		"パン屋のおじいさん",
+		"南国のおばあ",
+		"年老いた漁師",
+		"港のおかみさん",
+		"炭焼き職人",
+		"わがし屋の女将",
+		"先代の修行者"
+	];
+	// 2026/10/02 追加: 村の刷新(village-town.ts)の住人(おばあさん・子ども)も共通の村人アイコンにする
+	const isTownResident = typeof window.isVillageTownSpeaker === "function" && window.isVillageTownSpeaker(speaker);
+	if ((genericVillagers.includes(speaker) || isTownResident) && typeof window.buildVillagerNPC === "function") {
+		// 2026/11/04 変更: 3Dの見た目が人ごとに違うので、顔アイコンも名前ごとに作る(同じ人は3Dと同じ顔)
+		return window.getPortraitIconUrl("villager:" + speaker, () => window.buildVillagerNPC({ name: speaker }));
+	}
+	return null;
+}
+function getDialogueTypingDelay(char, prevChar) {
+	if (!char) return 0;
+	// 2026/08/03 修正、2026/08/04 再復元: 音声を速く・はきはきにしたのに合わせて、文字送りも少し速める
+	if (/[。．！？…]/.test(char)) return 90;
+	if (prevChar && /[、，]/.test(prevChar)) return 20;
+	return 17;
+}
+function stopDialogueTyping() {
+	if (dialogueTypingTimer !== null) {
+		clearTimeout(dialogueTypingTimer);
+		dialogueTypingTimer = null;
+	}
+	dialogueTypingActive = false;
+}
+function stopDialogueSpeech() {
+	if (typeof window !== "undefined" && "speechSynthesis" in window) {
+		window.speechSynthesis.cancel();
+	}
+	dialogueSpeechUtterance = null;
+}
+// 2026/12/10 追加(設定の効き点検): ミュート/ボイスオフの瞬間に再生中の読み上げも止められるよう公開する
+window.stopDialogueSpeech = stopDialogueSpeech;
+/**
+* 2026/08/03 修正、2026/08/04 再復元: rate 1.2 / pitch 1.08 (標準からわずかにしか変えていない)だと、
+* ブラウザ標準の日本語音声がそのまま「ねっとり」聞こえてしまっていた。
+* はきはきした印象にするため、速度・高さをもっとはっきり上げる。
+*/
+let dialogueVoiceCache = null;
+function pickDialogueVoice() {
+	if (dialogueVoiceCache) return dialogueVoiceCache;
+	if (typeof window === "undefined" || !("speechSynthesis" in window)) return null;
+	const voices = window.speechSynthesis.getVoices();
+	if (!voices || voices.length === 0) return null;
+	const jaVoices = voices.filter((v) => v.lang && v.lang.toLowerCase().startsWith("ja"));
+	if (jaVoices.length === 0) return null;
+	const preferred = jaVoices.find((v) => !/male|男性/i.test(v.name)) || jaVoices[0];
+	dialogueVoiceCache = preferred;
+	return preferred;
+}
+if (typeof window !== "undefined" && "speechSynthesis" in window) {
+	window.speechSynthesis.addEventListener?.("voiceschanged", () => {
+		dialogueVoiceCache = null;
+	});
+}
+function speakDialogueLine(text, speaker) {
+	if (!text || !isProtagonistSpeaker(speaker)) return;
+	if (typeof window.audioMuted !== "undefined" && window.audioMuted) return;
+	// 2026/12/10 修正(設定の効き点検): 主人公の読み上げも設定の「ボイス」(オン/オフ・音量)に
+	// 連動させる。今まではボイスをオフにしても読み上げだけ鳴り続け、音量も固定だった。
+	if (typeof window.isTakeoVoiceEnabled === "function" && !window.isTakeoVoiceEnabled()) return;
+	const voiceVolume = typeof window.getVoiceVolume === "function" ? window.getVoiceVolume() : .9;
+	if (!(voiceVolume > 0)) return;
+	if (typeof window === "undefined" || !("speechSynthesis" in window)) return;
+	stopDialogueSpeech();
+	const utterance = new SpeechSynthesisUtterance(text);
+	utterance.lang = "ja-JP";
+	utterance.rate = 1.05;
+	// つぶれた音になるとの報告を受け、自然な速さに近い値へ調整
+	utterance.pitch = 1.05;
+	utterance.volume = Math.min(1, Math.max(0, voiceVolume));
+	const voice = pickDialogueVoice();
+	if (voice) utterance.voice = voice;
+	dialogueSpeechUtterance = utterance;
+	window.speechSynthesis.speak(utterance);
+}
+function finishDialogueLine() {
+	stopDialogueTyping();
+	stopDialogueSpeech();
+	if (dialogueTextEl) dialogueTextEl.textContent = dialogueCurrentLineText;
+}
+function renderDialogueLineText(text, speaker) {
+	if (!dialogueTextEl) return;
+	// 2026/10/16 追加: 設定の「文字の速さ」(はやい=0.45倍 / すぐ表示=0 / ふつう=1)
+	const typingSpeedScale = typeof window.getTextSpeedScale === "function" ? window.getTextSpeedScale() : 1;
+	const isProtagonistLine = isProtagonistSpeaker(speaker) && !!text;
+	// 2026/12/06 追加(タケオのボイス): ボイスが鳴る行では文字送りのピコピコ音を止める(声と重なって聞き取りにくいため)
+	const voiceWillPlay = !!dialogueCurrentVoiceId && typeof window.isTakeoVoiceEnabled === "function" && window.isTakeoVoiceEnabled();
+	const shouldType = !!text && typingSpeedScale > 0;
+	stopDialogueTyping();
+	dialogueCurrentLineText = text || "";
+	dialogueCurrentVisibleLength = 0;
+	if (!shouldType) {
+		// 「すぐ表示」でも、主人公の声(読み上げ)は今までどおり流す。文字だけを1文字ずつ出さない
+		if (isProtagonistLine) speakDialogueLine(dialogueCurrentLineText, speaker);
+		else {
+			stopDialogueSpeech();
+			if (!voiceWillPlay) playDialogueBlip(speaker, dialogueCurrentLineText[0] || "");
+		}
+		dialogueTextEl.textContent = dialogueCurrentLineText;
+		return;
+	}
+	dialogueTypingActive = true;
+	speakDialogueLine(dialogueCurrentLineText, speaker);
+	dialogueTextEl.textContent = "";
+	const revealNextChar = () => {
+		if (!dialogueTypingActive) return;
+		if (dialogueCurrentVisibleLength >= dialogueCurrentLineText.length) {
+			dialogueTypingActive = false;
+			dialogueTypingTimer = null;
+			return;
+		}
+		const nextChar = dialogueCurrentLineText[dialogueCurrentVisibleLength];
+		dialogueCurrentVisibleLength += 1;
+		dialogueTextEl.textContent = dialogueCurrentLineText.slice(0, dialogueCurrentVisibleLength);
+		if (!isProtagonistLine && !voiceWillPlay) playDialogueBlip(speaker, nextChar);
+		const prevChar = dialogueCurrentLineText[dialogueCurrentVisibleLength - 2] || "";
+		const baseDelay = getDialogueTypingDelay(nextChar, prevChar) * typingSpeedScale;
+		const delay = isProtagonistLine ? baseDelay : baseDelay * 1.45;
+		dialogueTypingTimer = window.setTimeout(revealNextChar, delay);
+	};
+	revealNextChar();
+}
+/**
+* 会話を表示する
+* @param lines - 会話行の配列または単一の会話行
+* @param onComplete - 全て表示し終えたら呼ばれるコールバック
+*/
+/** 結果画面待ちで開始を遅らせている会話があるか(開いてはいないが控えている状態) */
+function isDialogueStartPending() {
+	return dialogueStartPendingCount > 0;
+}
+if (typeof window !== "undefined") window.isDialogueStartPending = isDialogueStartPending;
+/** 勝利リザルト(レベルアップのステータス)・進化演出・ステージクリア結果・金の宝箱の発表バナーを表示中か */
+function isBattleResultUiOpen() {
+	return [
+		"battle-victory-modal",
+		"evolution-modal",
+		"stage-clear-modal",
+		"stage-clear-celebration",
+		"golden-chest-fx"
+	].some((id) => {
+		const el = document.getElementById(id);
+		if (!el) return false;
+		// どちらも JS が style.display を 'flex' にして表示する(class で開くものは .show)
+		const inline = el.style ? el.style.display : "";
+		return inline === "flex" || inline === "block" || !!(el.classList && el.classList.contains("show"));
+	});
+}
+/** 2026/12/06 追加(タケオのボイス): 会話行(選択肢の先の行も含む)から台本IDを集める */
+function collectDialogueVoiceIds(lines) {
+	const ids = [];
+	const visit = (line) => {
+		if (typeof line !== "object" || line === null) return;
+		if (typeof line.voice === "string" && line.voice) ids.push(line.voice);
+		if (Array.isArray(line.choice)) {
+			for (const opt of line.choice) {
+				if (opt && Array.isArray(opt.lines)) opt.lines.forEach(visit);
+			}
+		}
+	};
+	lines.forEach(visit);
+	return ids;
+}
+function preloadDialogueVoices(lines) {
+	if (typeof window.preloadTakeoVoices !== "function") return;
+	const ids = collectDialogueVoiceIds(lines);
+	if (ids.length > 0) window.preloadTakeoVoices(ids);
+}
+function showDialogue(lines, onComplete) {
+	if (!lines) {
+		if (onComplete) onComplete();
+		return;
+	}
+	const linesArray = Array.isArray(lines) ? lines.slice() : [lines];
+	if (linesArray.length === 0) {
+		if (onComplete) onComplete();
+		return;
+	}
+	// 2026/10/20 追加: レベルアップのステータス画面(勝利リザルト)や進化演出を表示している間は、会話を始めない。
+	// 会話は結果画面より手前(z-index 90 > 46)に出るため、始まると結果が隠れて、読む前に流れてしまっていた。閉じるまで待つ。
+	// 2026/12/07 追加(実機報告): ステージクリアの CLEAR!! 一幕と結果モーダルも同じ扱いにし、
+	// 店紹介などの帰還会話が結果ボタンを覆わないよう、結果を閉じてから会話を始める。
+	// 2026/12/07 追加(実機報告): 金の宝箱の発表バナーも同じ扱いにし、「宝箱をあけた！」の
+	// 会話がバナーを覆わないよう、発表が終わってから会話を始める (発表はバナー1つに絞る)。
+	if (isBattleResultUiOpen()) {
+		// 開始待ちの間は「会話が控えている」状態として数える。待つ側(帰還処理や
+		// テストの会話捌き)が「会話なし」と誤判定して先へ進まないようにするため
+		dialogueStartPendingCount++;
+		setTimeout(() => {
+			dialogueStartPendingCount--;
+			showDialogue(lines, onComplete);
+		}, 300);
+		return;
+	}
+	// 2026/11/26 追加: 会話の表示中にもう一度呼ばれたら、上書きせず「いまの会話の続き」として後ろに足す。
+	// 以前は dialogueQueue と dialogueOnComplete を丸ごと上書きしていたため、先の会話の残りの行と
+	// onComplete(ステージ解放・戦闘開始などの進行処理)が消えて、進行が止まることがあった。
+	// 結果画面待ちの再試行(上の300ms)が同時に2つ以上たまっていると、閉じた直後にこうなる。
+	if (dialogueOpen) {
+		const prevComplete = dialogueOnComplete;
+		dialogueQueue.push(...linesArray);
+		if (typeof preloadDialogueVoices === "function") preloadDialogueVoices(linesArray);
+		dialogueOnComplete = prevComplete || onComplete ? () => {
+			try {
+				if (prevComplete) prevComplete();
+			} finally {
+				if (onComplete) onComplete();
+			}
+		} : null;
+		return;
+	}
+	stopDialogueTyping();
+	// 2026/12/07 追加: 前の会話の選択肢状態が残っていたら会話が送れなくなるため、
+	// 新規開始時は選択肢領域を必ず閉じてから始める(通常は終了時に閉じている)
+	closeDialogueChoiceArea();
+	dialogueChoiceOpen = false;
+	window.dialogueChoiceOpen = false;
+	dialogueQueue = linesArray;
+	if (typeof preloadDialogueVoices === "function") preloadDialogueVoices(linesArray);
+	dialogueOnComplete = onComplete || null;
+	dialogueOpen = true;
+	document.body.classList.add("dialogue-active");
+	window.dialogueOpen = true;
+	// 固定されたまま更新されず、maze-generate.ts側の「会話中は他の操作をブロックする」ガードが
+	// 常にすり抜けてしまっていたバグの修正(gateConfirmOpen等と同じ再同期パターンに揃える)
+	if (dialogueBoxEl) dialogueBoxEl.style.display = "block";
+	// 2026/12/09 追加(実機指摘): 会話が開いたら、表示中のトーストを会話ボックスの上へ逃がす
+	if (typeof window.repositionToast === "function") window.repositionToast();
+	advanceDialogue();
+}
+/**
+* 2026/12/05 追加(FTUE監査): 会話文中の決定キー表記をタッチ端末向けに読み替える。
+* STORY等の静的文面はPC前提の「Z・Enter・Space」で書かれているが、タッチ端末には
+* そのキーが無く、実際の決定操作は画面の「はなす」ボタンになる。config.ts の
+* interactKeyLabel と同じ読み替えを、表示直前のテキストにだけ施す(原文・セーブには触らない)。
+* 村の入口ヒントは端末で「Z：〜/タップ：〜」と出し分けている(village-town.ts の
+* vtKeyLabel)ため、「Zの表示」という言い回しもタッチ側の実表示に合わせておく。
+*/
+function localizeDialogueKeyText(text) {
+	if (!text) return text;
+	if (typeof window === "undefined" || typeof window.isCoarsePointerDevice !== "function" || !window.isCoarsePointerDevice()) return text;
+	const key = typeof window.interactKeyLabel === "function" ? window.interactKeyLabel() : "「はなす」ボタン";
+	return text.split("Z・Enter・Space").join(key).split("Z / Enter / Space").join(key).split("出る「Z」の表示を押せば（スマホはタップ）").join("出る「タップ」の表示を押せば").split("出る「Z」の表示を押せば(スマホはタップ)").join("出る「タップ」の表示を押せば").split("Bキー（ShiftでもOK）か、マウスの左ボタンを押しながら移動").join("画面を押しながらスティックで移動");
+}
+/** 次の行へ進む。もう無ければ会話を終了してコールバックを呼ぶ */
+function advanceDialogue() {
+	// 2026/12/05 追加: 選択肢の表示中は、クリックや決定キーで会話を送らない(選ぶまで止める)
+	if (dialogueChoiceOpen) {
+		// 2026/12/08 追加: 選択肢ボタンが消えているのに開いたままの状態では会話が永久に止まる。
+		// ボタンが無いときは閉じたことにして進める (進行を止めない)
+		const optsEl = document.getElementById("dialogue-choice-options");
+		if (optsEl && optsEl.querySelector(".dialogue-choice-btn")) return;
+		closeDialogueChoiceArea();
+		dialogueChoiceOpen = false;
+		window.dialogueChoiceOpen = false;
+	}
+	if (dialogueQueue.length === 0) {
+		stopDialogueTyping();
+		// 2026/12/07 追加: 会話終了時に選択肢領域が残らないよう念のため閉じる
+		closeDialogueChoiceArea();
+		dialogueChoiceOpen = false;
+		window.dialogueChoiceOpen = false;
+		// 2026/12/06 追加(タケオのボイス): 会話が終わったら再生中のボイスも止める
+		dialogueCurrentVoiceId = "";
+		if (typeof window.stopTakeoVoice === "function") window.stopTakeoVoice();
+		if (dialogueBoxEl) dialogueBoxEl.style.display = "none";
+		// 2026/12/09 追加(実機指摘): 会話が閉じたらトーストを通常位置へ戻す
+		if (typeof window.repositionToast === "function") window.repositionToast();
+		dialogueOpen = false;
+		document.body.classList.remove("dialogue-active");
+		window.dialogueOpen = false;
+		if (dialogueSpeakerModel?.userData) delete dialogueSpeakerModel.userData.dialogueTalkAnim;
+		dialogueSpeakerModel = null;
+		window.dialogueSpeakerModel = null;
+		hideTakeoTutorialCursor();
+		const cb = dialogueOnComplete;
+		dialogueOnComplete = null;
+		if (cb) cb();
+		return;
+	}
+	const line = dialogueQueue.shift();
+	// 2026/12/05 追加: 選択肢行に当たったら選択肢を出し、選ぶまで止まる(2026/12/07に会話ボックス内表示へ変更)
+	if (isDialogueChoiceLine(line)) {
+		// 2026/12/06 追加(タケオのボイス): 選択肢が出る時点で前の行のボイスは止める
+		dialogueCurrentVoiceId = "";
+		if (typeof window.stopTakeoVoice === "function") window.stopTakeoVoice();
+		openDialogueChoice(line);
+		return;
+	}
+	// 2026/10/23 追加: チュートリアルで画面の部品(胃袋の残り等)を指している行は、その部品が見えていないと
+	// 意味が無いので、その行の間だけ「会話中のHUD非表示」を解除する
+	document.body.classList.toggle("dialogue-active", !(typeof line === "object" && !!line.tutorialTarget));
+	const speaker = typeof line === "string" ? "" : line.name || "";
+	const text = localizeDialogueKeyText(typeof line === "string" ? line : line.text || "");
+	setDialogueSpeakerModel(speaker);
+	updateTakeoTutorialCursor(line);
+	if (dialogueNameEl) {
+		dialogueNameEl.textContent = speaker;
+		dialogueNameEl.style.display = speaker ? "block" : "none";
+	}
+	if (dialoguePortraitEl && dialogueNameRowEl) {
+		let portraitUrl = null;
+		try {
+			portraitUrl = getDialoguePortraitUrl(speaker);
+		} catch (e) {
+			portraitUrl = null;
+		}
+		if (portraitUrl) {
+			dialoguePortraitEl.src = portraitUrl;
+			dialoguePortraitEl.style.display = "block";
+		} else {
+			dialoguePortraitEl.style.display = "none";
+		}
+		dialogueNameRowEl.style.display = speaker ? "flex" : "none";
+	}
+	// 2026/12/06 追加(タケオのボイス): この行の台本IDを覚えてから表示し、表示と同時に再生する。
+	// ボイスの無い行へ進んだら前の行のボイスを止める(セリフ送りで止まる)。音声の終了は待たない。
+	dialogueCurrentVoiceId = typeof line === "object" && line !== null && typeof line.voice === "string" ? line.voice : "";
+	renderDialogueLineText(text, speaker);
+	if (dialogueCurrentVoiceId && typeof window.playTakeoVoice === "function") window.playTakeoVoice(dialogueCurrentVoiceId);
+	else if (typeof window.stopTakeoVoice === "function") window.stopTakeoVoice();
+	// 2026/12/02 追加(ボス戦の会話演出): パーティの並びで話している人を光らせるためのフック。
+	// 設定されているときだけ呼ぶ(他の会話には影響しない)。フックが壊れても会話自体は止めない。
+	if (typeof window.onDialogueLineShown === "function") {
+		try {
+			window.onDialogueLineShown(speaker, text);
+		} catch (e) {}
+	}
+	if (typeof window.SFX !== "undefined") window.SFX.cursor();
+}
+/** 選択肢行かどうか (2026/12/05 追加) */
+function isDialogueChoiceLine(line) {
+	return typeof line === "object" && line !== null && Array.isArray(line.choice) && line.choice.length > 0;
+}
+/** 会話ボックス内の選択肢領域を閉じ、▼表示を戻す (2026/12/07 追加) */
+function closeDialogueChoiceArea() {
+	const areaEl = document.getElementById("dialogue-choice-area");
+	if (areaEl) areaEl.style.display = "none";
+	const optsEl = document.getElementById("dialogue-choice-options");
+	if (optsEl) optsEl.innerHTML = "";
+	if (dialogueBoxEl) dialogueBoxEl.classList.remove("choice-open");
+	const indicatorEl = document.getElementById("dialogue-next-indicator");
+	if (indicatorEl) indicatorEl.style.display = "";
+}
+/**
+* 会話の途中で選択肢を出す (2026/12/05 追加: 会話選択肢パイロット)。
+* 2026/12/07 変更(実機指摘): 中央のクイズモーダル流用をやめ、会話ボックス内の
+* #dialogue-choice-area に出す。直前のセリフを読み切った状態で見せたまま、その下に
+* 問いかけ(choicePrompt)と選択肢ボタンを積むので、誰への返事かが文脈で分かる。
+* クイズ形式の2か所(弱点確認・イカ商人)も会話の中で聞かれるものなので同じ形に寄せた
+* (弱点クイズは説明文を見ながら答えられる。回廊の神社クイズ等の別系統はモーダルのまま)。
+* 選んだ選択肢の lines をキューの先頭へ差し込んで会話を再開する。選択肢の中に
+* 選択肢行は入れない(深さ1段まで。混ざっていたら差し込み時に取り除き、進行を止めない)。
+* 選択肢領域が無い環境では選択肢を読み飛ばして会話を続ける(進行を止めない)。
+* 表示中は dialogueChoiceOpen を立て、advanceDialogue が素通りしないようにする。
+* フィールド時間の停止は dialogueOpen 側で担保されているため、モーダル流用を
+* やめても「見えているのに時間が進む」ことはない。
+*/
+function openDialogueChoice(line) {
+	const options = (Array.isArray(line.choice) ? line.choice : []).filter((opt) => opt && typeof opt.label === "string" && opt.label.length > 0);
+	const areaEl = document.getElementById("dialogue-choice-area");
+	const titleEl = document.getElementById("dialogue-choice-title");
+	const promptEl = document.getElementById("dialogue-choice-prompt");
+	const optsEl = document.getElementById("dialogue-choice-options");
+	if (!areaEl || !optsEl || options.length === 0) {
+		advanceDialogue();
+		return;
+	}
+	hideTakeoTutorialCursor();
+	// 文脈として直前の行を全文見せる(文字送りの途中なら読み切った状態にする)
+	if (dialogueTypingActive) finishDialogueLine();
+	dialogueChoiceOpen = true;
+	window.dialogueChoiceOpen = true;
+	const title = typeof line.choiceTitle === "string" ? line.choiceTitle : "";
+	const prompt = typeof line.choicePrompt === "string" ? line.choicePrompt : "";
+	if (titleEl) {
+		titleEl.textContent = title;
+		titleEl.style.display = title ? "block" : "none";
+	}
+	if (promptEl) {
+		promptEl.textContent = prompt || (title ? "" : "へんじを えらんでね");
+		promptEl.style.display = promptEl.textContent ? "block" : "none";
+	}
+	// 2026/12/09 追加: 選択肢行に台本ID(voice)があれば、問いかけの表示と同時に再生する。
+	// 音声ファイルがまだ無い行は無音のまま文字だけ出る(通常行と同じ扱い)。
+	dialogueCurrentVoiceId = typeof line.voice === "string" ? line.voice : "";
+	if (dialogueCurrentVoiceId && typeof window.playTakeoVoice === "function") window.playTakeoVoice(dialogueCurrentVoiceId);
+	// 選ぶまでは「タップで次へ」の▼を消す(送れないのに送れる表示にしない)
+	const indicatorEl = document.getElementById("dialogue-next-indicator");
+	if (indicatorEl) indicatorEl.style.display = "none";
+	optsEl.innerHTML = "";
+	let resolved = false;
+	options.forEach((opt, i) => {
+		const btn = document.createElement("button");
+		btn.className = "btn dialogue-choice-btn";
+		btn.dataset.idx = String(i);
+		btn.textContent = opt.label;
+		btn.addEventListener("click", (e) => {
+			// ボックス側のクリック送りへ伝播させない(反応行を飛ばさないため)
+			e.stopPropagation();
+			if (resolved) return;
+			resolved = true;
+			closeDialogueChoiceArea();
+			dialogueChoiceOpen = false;
+			window.dialogueChoiceOpen = false;
+			// 効果フック(中段階の小さな結果)は、失敗しても会話の進行を止めない
+			try {
+				if (typeof opt.onChoose === "function") opt.onChoose();
+			} catch (_) {}
+			const insertLines = (Array.isArray(opt.lines) ? opt.lines : []).filter((l) => !isDialogueChoiceLine(l));
+			if (insertLines.length > 0) dialogueQueue.unshift(...insertLines.slice());
+			advanceDialogue();
+		});
+		optsEl.appendChild(btn);
+	});
+	if (dialogueBoxEl) dialogueBoxEl.classList.add("choice-open");
+	areaEl.style.display = "block";
+	if (typeof window.SFX !== "undefined" && window.SFX && typeof window.SFX.cursor === "function") window.SFX.cursor();
+}
+/** 会話中の話者を軽く跳ねさせ、頭や右手を小さく動かす。 */
+function updateDialogueSpeakerAnimation(elapsedMs) {
+	const model = dialogueSpeakerModel || window.dialogueSpeakerModel;
+	if (!dialogueOpen || !model?.userData?.dialogueTalkAnim) return;
+	const u = model.userData.dialogueTalkAnim;
+	const t = elapsedMs * .001 + u.phase;
+	model.position.y = u.baseY + Math.abs(Math.sin(t * 4.2)) * .035;
+	model.rotation.z = u.baseRotZ + Math.sin(t * 2.1) * .018;
+	if (model.userData.headGroup) model.userData.headGroup.rotation.y = Math.sin(t * 2.4) * .04;
+	if (model.userData.armR) model.userData.armR.rotation.x = Math.sin(t * 3.1) * .08;
+}
+window.updateDialogueSpeakerAnimation = updateDialogueSpeakerAnimation;
+/** 直前に表示した行(画面サイズが変わったときに置き直すため)。 */
+let lastTutorialCursorLine = null;
+/** 操作の動詞。タッチ操作の端末は「タップ」、PCは「クリック」 */
+function tutorialTapVerb() {
+	try {
+		return window.matchMedia && window.matchMedia("(pointer: coarse)").matches ? "タップ" : "クリック";
+	} catch (e) {
+		return "クリック";
+	}
+}
+/**
+* チュートリアル行に指定された操作対象へ、画面上の「光る枠+指+ラベル」を出す。
+* 2026/10/02 作り直し: 以前は黄色い丸に三角のアイコンが対象のふちに重なるだけで、
+* 向きも「押すのか見るのか」も分からなかった。
+*   tutorialMode: 'press' = 押してもらう場面(指あり・「タップ！「こうげき」」)
+*                 省略/'look' = 見るだけの場面(指なし・「見てね：胃袋の残り」)
+*   tutorialProgress: 「1/3」のような進み具合(押す場面で出す)
+* 対象が画面の下半分にあれば指を上に置いて下向きに、上半分なら下に置いて上向きにする。
+*/
+function updateTakeoTutorialCursor(line, isRemeasure = false) {
+	lastTutorialCursorLine = line;
+	const cursor = document.getElementById("takeo-tutorial-cursor");
+	const ring = document.getElementById("takeo-tutorial-ring");
+	const label = document.getElementById("takeo-tutorial-cursor-label");
+	const progress = document.getElementById("takeo-tutorial-cursor-progress");
+	if (!cursor) return;
+	const selector = line && typeof line === "object" ? line.tutorialTarget : null;
+	const target = selector ? document.querySelector(selector) : null;
+	if (!target || target.offsetParent === null) {
+		cursor.classList.remove("active");
+		if (ring) ring.classList.remove("active");
+		return;
+	}
+	const rect = target.getBoundingClientRect();
+	const press = line.tutorialMode === "press";
+	const name = line.tutorialCursorLabel || "";
+	// 対象を囲む光る枠
+	if (ring) {
+		const pad = 5;
+		ring.style.left = `${rect.left - pad}px`;
+		ring.style.top = `${rect.top - pad}px`;
+		ring.style.width = `${rect.width + pad * 2}px`;
+		ring.style.height = `${rect.height + pad * 2}px`;
+		ring.classList.add("active");
+	}
+	// ラベルと進み具合
+	if (label) label.textContent = press ? `${tutorialTapVerb()}！${name ? `「${name}」` : ""}` : `見てね${name ? `：${name}` : ""}`;
+	if (progress) {
+		progress.textContent = line.tutorialProgress || "";
+		progress.classList.toggle("show", !!line.tutorialProgress);
+	}
+	cursor.classList.toggle("look", !press);
+	// 置く場所: 実際の大きさを測ってから、広いほう(下か上)に置く
+	cursor.classList.remove("above");
+	cursor.classList.add("active");
+	const w = cursor.offsetWidth, h = cursor.offsetHeight;
+	const gap = 10;
+	const spaceBelow = window.innerHeight - rect.bottom - gap;
+	const spaceAbove = rect.top - gap;
+	const above = spaceBelow < h && spaceAbove > spaceBelow;
+	cursor.classList.toggle("above", above);
+	const centerX = rect.left + rect.width / 2;
+	const left = Math.max(8, Math.min(window.innerWidth - w - 8, centerX - w / 2));
+	const handX = Math.max(0, Math.min(Math.max(0, w - 40), centerX - left - 20));
+	const top = above ? Math.max(8, rect.top - gap - h) : Math.max(8, Math.min(window.innerHeight - h - 8, rect.bottom + gap));
+	cursor.style.setProperty("--hand-x", `${handX}px`);
+	cursor.style.left = `${left}px`;
+	cursor.style.top = `${top}px`;
+	// 2026/12/04 追加: 置いた直後に対象が動くことがある。
+	// モーダルを開いた同じタイミングで呼ばれると、箱のポップイン(0.2秒の拡大)の
+	// 途中で測ることになり、終わったあとの位置と少しずれる(1/3・2/3のステップ)。
+	// また、呼び出し側がこのあと本文を差し込むと対象が大きく動くこともある。
+	// 次のフレームと、アニメーションが終わる頃にもう一度だけ測り直して追随させる。
+	// 別の行に切り替わっていたり、既に消えていたら何もしない。
+	if (!isRemeasure) {
+		const scheduledLine = line;
+		const remeasure = () => {
+			if (lastTutorialCursorLine === scheduledLine) updateTakeoTutorialCursor(scheduledLine, true);
+		};
+		if (typeof requestAnimationFrame === "function") requestAnimationFrame(remeasure);
+		setTimeout(remeasure, 280);
+	}
+}
+window.updateTakeoTutorialCursor = updateTakeoTutorialCursor;
+function hideTakeoTutorialCursor() {
+	lastTutorialCursorLine = null;
+	const cursor = document.getElementById("takeo-tutorial-cursor");
+	const ring = document.getElementById("takeo-tutorial-ring");
+	if (cursor) cursor.classList.remove("active");
+	if (ring) ring.classList.remove("active");
+}
+window.hideTakeoTutorialCursor = hideTakeoTutorialCursor;
+// 画面の向きや大きさが変わったら、指と枠を置き直す
+window.addEventListener("resize", () => {
+	const c = document.getElementById("takeo-tutorial-cursor");
+	if (c && c.classList.contains("active") && lastTutorialCursorLine) updateTakeoTutorialCursor(lastTutorialCursorLine);
+});
+if (dialogueBoxEl) {
+	dialogueBoxEl.addEventListener("click", () => {
+		if (!dialogueOpen) return;
+		// 2026/12/07 追加: 選択肢表示中はボックスのクリックで送らない(選択肢ボタン側で処理する)
+		if (dialogueChoiceOpen) return;
+		if (dialogueTypingActive) {
+			finishDialogueLine();
+			return;
+		}
+		advanceDialogue();
+	});
+}
+// 会話中は決定キーでも読み進められるようにする。初回のタケオ講座では
+// キーボード/スマホの決定操作だけを許可し、移動やメニュー操作は受け付けない。
+window.addEventListener("keydown", (e) => {
+	if (!dialogueOpen || ![
+		"z",
+		"enter",
+		" "
+	].includes(e.key.toLowerCase())) return;
+	// 2026/12/07 追加(ロード画面の見直し): ロード画面の最低表示中は会話を進めない
+	// (見えていない会話がキー入力で進んでしまうのを防ぐ)。
+	if (typeof window.isTransitionLoadingVisible === "function" && window.isTransitionLoadingVisible()) return;
+	e.preventDefault();
+	if (dialogueTypingActive) finishDialogueLine();
+	else advanceDialogue();
+});
+/* ---------------------------------------------------------
+ストーリーフラグ (見た会話を記録。セーブデータにも保存される)
+--------------------------------------------------------- */
+let storyFlags = {};
+/**
+* 一度だけ見せる会話を表示する。既に見ていたら即座にonCompleteを呼ぶ。
+*/
+function showDialogueOnce(flagKey, lines, onComplete) {
+	if (storyFlags[flagKey]) {
+		if (onComplete) onComplete();
+		return;
+	}
+	showDialogue(lines, () => {
+		storyFlags[flagKey] = true;
+		const saveFn = typeof window !== "undefined" ? window.saveGame : globalThis.saveGame;
+		if (typeof saveFn === "function") saveFn(false);
+		if (onComplete) onComplete();
+	});
+}
+/**
+* setTimeout()でストーリー演出(showDialogue/showDialogueOnce等)を遅延実行するための
+* 安全なラッパー (2026/08/17 追加、バグ対策)。
+*
+* 2026/11/10 追加: 予約した時点では戦闘していなくても、待っている間に敵に触れて戦闘が始まることがある
+* (ステージ入口の導入セリフは0.35〜0.4秒後に出すため、すぐ戦闘に入ると戦闘ボタンの上にセリフが重なっていた)。
+* 戦闘中(battleStateがある間)は演出を出さずに待ち、戦闘が終わってから出す。見ていない演出なので捨てずに後で出す。
+* 戦闘の中の演出(ボスBGMの鳴らし直しなど)は options.duringBattle: true を渡すと待たずに実行する。
+*/
+function scopedStoryTimeout(callback, delay, options) {
+	const getGen = () => typeof window !== "undefined" ? window.mazeSceneGeneration : globalThis.mazeSceneGeneration;
+	const isBattleActive = () => !!(typeof window !== "undefined" ? window.battleState : globalThis.battleState);
+	const isLoadingVisible = () => {
+		const w = typeof window !== "undefined" ? window : globalThis;
+		return typeof w.isTransitionLoadingVisible === "function" && w.isTransitionLoadingVisible();
+	};
+	const waitsForBattleEnd = !(options && options.duringBattle);
+	const scopedGeneration = typeof getGen() === "number" ? getGen() : null;
+	const run = () => {
+		const nextGen = getGen();
+		const changed = scopedGeneration !== null && typeof nextGen === "number" && nextGen !== scopedGeneration;
+		if (changed) return;
+		// 2026/12/07 追加(ロード画面の見直し): ロード画面の裏で会話を出さない。
+		// 最低表示が終わって画面が見えてから出す(タイプ表示も最初から見える)。
+		if (isLoadingVisible()) {
+			setTimeout(run, 200);
+			return;
+		}
+		if (waitsForBattleEnd && isBattleActive()) {
+			setTimeout(run, 400);
+			return;
+		}
+		callback();
+	};
+	return setTimeout(run, delay);
+}
+/* ---------------------------------------------------------
+ストーリーテキスト本体 (たたき台。ステージ3以降は同じ形式で追記していく)
+--------------------------------------------------------- */
+const STORY = {
+	// 2026/08/13 全面改訂: タケオが最初から一時的に同行し、ステージ1クリア後に離脱する構成に変更。
+	opening: [
+		"── うまいものを求めて 小さな船で海へ出た、旅の途中のことだった。",
+		"── ゴォォォ……。あたりを 飲みこむような、荒れくるう 波の音。",
+		"小さな船が、大きなうねりのたびに 木の軋む悲鳴をあげていた。",
+		"（雨と しぶきで、前も見えない……甲板を つかむ手にも、力が入らない……）",
+		"ひときわ大きな波が 船を のみこんだ瞬間、視界が 真っ暗になった。",
+		"── しばらくして。あたりが 妙に静かになる──まるで海そのものが 息をひそめたように。",
+		"暗闇の中、何かが 小さく 光ったような 気がした。",
+		{
+			name: "あなた",
+			text: "いてて……。"
+		},
+		{
+			name: "？？？",
+			voice: "takeo_147",
+			text: "おぉ？ なんだなんだ？"
+		},
+		"波打ちぎわに倒れていた あなたの周りだけ、砂が うっすらと 甘い香りに 包まれていた。",
+		"（？？？は それに気づいていないようだった）",
+		{
+			name: "あなた",
+			text: "ここは どこ……？ 船は……？"
+		},
+		{
+			name: "？？？",
+			voice: "takeo_148",
+			text: "ここは おかしな島だが……まぁ よくこんな辺鄙な場所に来たな〜。まぁ ゆっくりしてな。"
+		},
+		"こうして、あなたの「おかしな島」でのぼうけんが はじまる。"
+	],
+	// 2026/08/17 全面改訂: 「10行一気読み」で分かりにくいとの指摘を受け、
+	// 「短い操作説明 → 施設を実際に歩いて回る実習ツアー(合成屋→どうぐや→釣り場→船)」の
+	// 構成に変更。各施設の説明は、その場に到着した時だけ短く表示する。
+	// 2026/08/18 改訂: 操作マニュアルの読み上げのような口調だったのを、
+	// 目の前で困っている(記憶喪失の)主人公に、タケオが実際に語りかけている
+	// 口調に書き直した(「他人事っぽい」との指摘への対応)。
+	takeoIslandTutorial: [
+		{
+			name: "タケオ",
+			voice: "takeo_007",
+			text: "さて……そんな行くあてもなさそうな顔してるし、まずは俺がこの島の歩き方を教えてやるよ。説明のあいだは大人しく話を聞いてろ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_008",
+			text: "歩くのはWASDか矢印キー、スマホなら左のスティックだ。人や物に近づいてZ・Enter・Spaceを押せば、話したり調べたりできるぞ。難しく考えるな、すぐ慣れる。"
+		},
+		{
+			name: "システム",
+			text: "ダッシュは Bキー（ShiftでもOK）か、マウスの左ボタンを押しながら移動だよ。ダッシュ中はゲージが減るから、息切れに注意してね"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_009",
+			text: "どうぐやと食材合成屋も広場にあるにはあるが、あそこはまだ開いてない。今使える場所だけ、俺が案内してやるよ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_010",
+			text: "ほら、この黄色い道しるべについてこい。迷子になっても知らんぞ……なんてな、ちゃんと最後まで連れてってやるから安心しな。"
+		}
+	],
+	takeoWaypointFishing: [(
+	// 2026/12/09 変更: 魚は胃袋を回復しなくなったため文言を変えた(配線は残し、voice.ts の無音集合で再録音まで無音。撮り直し台本へ追加済み)
+	{
+		name: "タケオ",
+		voice: "takeo_011",
+		text: "ここが つり場だ。つりざお・えさが揃えば、お前でも魚くらい釣れるようになる。釣った魚は、みんなの体力回復と栄養の補給になるぞ。"
+	}), {
+		name: "タケオ",
+		voice: "takeo_012",
+		text: "ステージへ出るたびに 胃袋を1つ使う。腹ペコで倒れる前に、冷蔵庫の仲間を食うか、スイートポテトの非常食で満たしとけよ。",
+		tutorialTarget: "#island-currency",
+		tutorialCursorLabel: "胃袋の残り"
+	}],
+	// 2026/12/09 追加(ユーザー決定): 最初のつりざおはタケオのプレゼント。
+	// チュートリアルのつり場ステップ完了時に流れる(island-scene.ts)。新規セリフのため無音配線(撮り直し候補)。
+	takeoRodGift: [
+		{
+			name: "タケオ",
+			voice: "takeo_166",
+			text: "……そうだ。つり場に来たついでだ、これを持ってけ。俺の予備のつりざおだ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_167",
+			text: "えさも5こ付けとく。釣り方は簡単だ、魚影のところで投げて、輪っかが重なった瞬間に合わせるだけだ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_168",
+			text: "島の先には、魚を釣らなきゃ進めない場所もある。なくすなよ……ま、なくせねぇけどな。"
+		}
+	],
+	// 2026/12/09 追加: 追いつき導線(チュートリアルを通らなかったセーブ向け、ステージ4解放後の島帰還で1回だけ)。
+	takeoRodGiftCatchUp: [{
+		name: "タケオ",
+		voice: "takeo_169",
+		text: "おう、ちょうどいいところに来たな。お前、まだつりざおを持ってねぇだろ。"
+	}, {
+		name: "タケオ",
+		voice: "takeo_170",
+		text: "この先、魚を釣らなきゃ進めない場所がある。俺の予備をやるから、えさ5こと一緒に持ってけ。"
+	}],
+	// 2026/12/09 追加: タケオ不在(ステージ4後日談後)の追いつき導線。スイートポテトが預かりを渡す。
+	sweetPotatoRodGiftCatchUp: [{
+		name: "スイートポテト",
+		text: "あ、ちょうどよかった！ タケオさんから預かってたの、つりざおとえさ5こ。「あいつに渡しといてくれ」って。"
+	}, {
+		name: "スイートポテト",
+		text: "この先、魚を釣らないと進めない場所があるんだって。島のつり場で試してみてね！"
+	}],
+	takeoTutorialPortReached: [{
+		name: "タケオ",
+		voice: "takeo_013",
+		text: "おう、ちゃんとついてこられたな。見どころあるじゃねぇか。ここがステージへ出発する船だ。"
+	}, {
+		name: "タケオ",
+		voice: "takeo_014",
+		text: "船の前でZ・Enter・Spaceを押せば出発を聞かれる。戦い方は、最初の敵と会った時に俺が実際に見せてやる。まずは押してみな！"
+	}],
+	// 2026/09/25 追加: 港に着いた直後(takeoTutorialPortReachedの直後)、まだ仲間が
+	// 一匹もいない(パーティが空)ことにタケオが気づき、「自分だけの仲間を描いてみよう」と
+	// 誘う専用イベント。この後character-draw.tsのお絵かきモーダルが開く。
+	// 初回の一度きり(storyFlags.drawnFirstAllyで判定)。
+	takeoDrawAllyIntro: [
+		{
+			name: "タケオ",
+			voice: "takeo_015",
+			text: "って、おい待てよ。お前……よく考えたら、まだ仲間が一匹もいねぇじゃねぇか。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_016",
+			text: "このまま送り出すのは さすがに心配だ。……よし、ちょっと待ってろ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_017",
+			text: "ほら、紙とクレヨンだ。頭に浮かんだやつを、適当でいいから描いてみな。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_018",
+			text: "下手でも気にすんな。お前が描いたぶんだけ、そいつの力になる。属性の色も選んでいいぞ。描けたら「できた！」を押しな。"
+		}
+	],
+	// 2026/08/17 追加: 島を出て初めてステージ1へ入った直後の実戦導入。
+	// (胃袋の説明は島の実習ツアーで済んでいるため、ここでは繰り返さずステージ内容に絞る)
+	// 2026/10/01 変更: 村の刷新(village-town.ts)に合わせて、ゲートへ向かう前に村で準備する流れに変更。
+	// 初回だけ、どうぐや→おばあさんの家の宝箱を終えるまでゲートが開かない(village-town.tsのチュートリアル)。
+	stage1VillageTutorial: [
+		{
+			name: "タケオ",
+			voice: "takeo_079",
+			text: "ここが 最初の冒険の入口だ。ゲートへ向かう前に、まずは村で準備を整えよう。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_080",
+			text: "どうぐやを のぞいて、おばあさんの家の宝箱も 開けてみな。建物の入口に近づくと出る「Z」の表示を押せば(スマホはタップ)、中に入れるぞ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_081",
+			text: "準備ができたら奥のゲートだ。近づいて「はい」を選べば、ケーキのしまの探索が始まる。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_082",
+			text: "探索中は、敵の頭上の「！」が赤いときに近づくと戦闘になるから気をつけな。分からなくなったら、画面の目的地表示とミニマップを見れば大丈夫だ。"
+		}
+	],
+	/** タケオの話を聞かないまま船に向かおうとした時に割りこむ引き止め (2026/08/13 追加。2026/11/30: 記憶喪失設定の廃止に合わせて説明を変更) */
+	takeoBoatBlock: [{
+		name: "あなた",
+		text: "待って！ まだ あのおじさんに 話を聞いてないよ。まずは あの人の話を 聞こう！"
+	}],
+	// 2026/08/14 追加、2026/08/18 全面改訂: 初めての通常戦闘に入る直前、タケオが
+	// 操作方法をざっくり教えてくれる(初回のみ)。
+	// 2026/08/18: 以前は全ボタンを1つずつ指しながら読ませる9行構成だったが、
+	// 「めんどい」との声を受けて短い前置きだけに縮小。実際の操作説明は
+	// このあとの実戦形式(startBattleTutorialPractice、battle-ui.js)で、
+	// 1コマンドずつ実際に押しながら覚える形に置き換えた。
+	takeoFirstBattleAdvice: [{
+		name: "タケオ",
+		voice: "takeo_088",
+		text: "おっと、さっそく敵だな！ 操作は難しくない、実際にボタンを押しながら覚えていこうぜ。"
+	}],
+	// 2026/08/18 追加: つかまえる/総攻撃/にげる・もどるは実戦練習の対象外なので、
+	// 各ボタンを初めて押したタイミングで一言だけトースト表示する(1回きり)。
+	takeoAdviceCaptureToast: "「弁当につめる」は、弱らせたてきを弁当箱に入れて仲間にできるチャンスだ！",
+	takeoAdviceAllOutToast: "「総攻撃」は、まだ行動していない仲間たちで一気に攻める技だ！",
+	takeoAdviceRunToast: "「にげる」は戦闘から離れるコマンド。「もどる」は選び直しに使えるぞ！",
+	// 2026/08/18 追加: とくぎは初回戦闘の実習には含めず、
+	// 初めて押した瞬間にこちらを一言だけ表示する(2026/10/08: とくぎはLv.1から使える設計に変更)
+	takeoAdviceSkillToast: "「とくぎ」は MPを使う強力なわざだ。使える技と効果を見てから選べるぞ！",
+	// 島メニューの段階解放時に流す短い説明。機能を開いた瞬間に目的が分かるようにする。
+	islandMenuUnlockDex: [{
+		name: "タケオ",
+		voice: "takeo_059",
+		text: "仲間のことを詳しく見たくなったら、島メニューの「ずかん」を見てみよう。"
+	}],
+	islandMenuUnlockFood: [{
+		name: "タケオ",
+		voice: "takeo_060",
+		text: "島メニューに「もちもの」と「デコる」が増えたぞ。食べ物を確認したり、島のスポットを飾ったりできる！"
+	}],
+	islandMenuUnlockCooking: [{
+		name: "タケオ",
+		voice: "takeo_061",
+		text: "「料理・おべんとう」が使えるようになったぞ。食べ物を組み合わせて、探索の準備をしよう！"
+	}],
+	// 2026/08/13 追加: ステージ1 1階/2階に入った直後の「甘い匂い」会話
+	stage1FloorOneSmell: [
+		{
+			name: "あなた",
+			text: "わあ、ケーキのお城の中って、甘い香りがするんだね！ 奥でスイーツパーティでもしているのかな？"
+		},
+		{
+			name: "あなた",
+			text: "おいしそうな香りだな〜。くんくん……あれ？ なにしにきたんだっけ？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_089",
+			text: "めしを さがしにきたんだろ！ しっかりしろ！"
+		},
+		{
+			name: "あなた",
+			text: "あ、そうだった！ 船に乗せる食べ物を 探すんだった！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_090",
+			text: "そうだ！ ……でも 確かに、奥から めちゃくちゃ甘くて おいしそうな匂いがするな。あの匂いの正体を 確かめに行こうぜ！"
+		}
+	],
+	// 2026/12/03 追加: 弱点の説明フェーズ(初回のみ)。ステージ1・1階の匂いの会話の
+	// 直後に続けて流れ、最初の戦闘の前に「不足しがちな栄養 = 弱点」のルールを教える。
+	// 弱点の決め方を「不足しがちな栄養」で統一した( stomach.ts の
+	// ENEMY_WEAKNESS_BY_CATEGORY 等)ので、ここで教える内容と実際の判定は一致している。
+	// 2026/12/04 変更(段階1・案4): 5行→2行に圧縮した。残りの説明(敵ごとの弱点の違い・
+	// 「弱点」の札・ずかんの栄養メモ)は、初めて弱点を突いた瞬間に weaknessHitTip で出す。
+	weaknessExplainer: [{
+		name: "タケオ",
+		voice: "takeo_091",
+		text: "戦う前に、大事な話だ。食べ物には「弱点の栄養」がある。不足しがちな栄養が、そのまま弱点になるんだ。"
+	}, {
+		name: "タケオ",
+		voice: "takeo_092",
+		text: "甘いものは タンパク質が不足しがちだ。胃袋にためた栄養で「特殊必殺技」を押すと、弱点に刺さって よく効くぞ。"
+	}],
+	// 2026/12/05 追加(会話選択肢パイロット②): 弱点説明の直後に差し込む確認クイズ。
+	// weaknessExplainer 本体は変えず、呼び出し側(maze-stage1)で続けて出す。
+	// 答え自体はクイズのままにし、トーンの味付けは導入と反応の側で行う。
+	weaknessExplainerQuiz: [{
+		choiceTitle: "タケオの かくにんクイズ",
+		// 2026/12/09 追加: 問いかけ自体もタケオの声で聞けるよう台本IDを付けた
+		// (takeo_151 は追加録音待ち。届くまでは無音で、文字表示は今まで通り)。
+		voice: "takeo_151",
+		choicePrompt: "甘いお菓子に不足しがちな栄養は、どっちだと思う？",
+		choice: [{
+			label: "たんぱく質",
+			correct: true,
+			lines: [{
+				name: "タケオ",
+				voice: "takeo_093",
+				text: "その通り！ 甘いものは タンパク質が不足しがちだ。胃袋の栄養で特殊必殺技を押せば、弱点に刺さるぞ。"
+			}]
+		}, {
+			label: "炭水化物",
+			lines: [{
+				name: "タケオ",
+				voice: "takeo_094",
+				text: "逆だ逆だ。炭水化物は、ごはんやパンの栄養だ。甘いものに足りないのはタンパク質。からだを作る栄養の方だぞ。"
+			}]
+		}]
+	}],
+	// 2026/12/04 追加(段階1・案4): 初めて弱点を突いた瞬間に一度だけ出す補足(トースト用)。
+	// 旧5行版の残り(敵ごとの弱点の違い・弱点の札・ずかんの栄養メモ)をここへ移した。
+	weaknessHitTip: "弱点ヒット！ てきによって弱点は変わるよ（魚は炭水化物、肉はビタミンが不足しがち）。戦闘中は「弱点」の札が目印。ついた弱点は、ずかんの栄養メモに理由つきで記録されるよ。",
+	stage1FloorTwoSmell: [
+		{
+			name: "あなた",
+			text: "くんくん！ いい香り、甘い匂いがしてくるよ！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_095",
+			text: "お、おお……！ ほんとだ、鼻が曲がりそうなくらい 甘ぇ匂いがするな！"
+		},
+		{
+			name: "あなた",
+			text: "ケーキかな？ ドーナツかな？ おなか すいてきちゃったな〜！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_096",
+			text: "おいおい、よだれ垂れてるぞ！ ……よし、匂いのする方に 気をつけながら 進んでみようぜ。どんな甘いやつが 潜んでるか 楽しみだな！"
+		}
+	],
+	// 2026/12/09 追加(迷宮再設計 Phase 1): 1階の最初の宝箱は空っぽで、チョコドロップが
+	// 飛び出して会話→戦闘チュートリアルへつなぐ。返事は真面目/普通/面白の3トーン固定順序。
+	// タケオの新規行は録音が無いため文字のみ(無音配線)。
+	stage1EmptyChest: [
+		"（宝箱を開けた。……中は からっぽだった）",
+		{
+			name: "あなた",
+			text: "あれ？ 宝箱なのに、何も入ってない……？"
+		},
+		"（そのとき、宝箱の中から チョコドロップが ぴょん！と飛び出した）",
+		{
+			name: "チョコドロップ",
+			text: "びっくりした？ ここは ぼくの かくれがだったんだ！"
+		},
+		{
+			choiceTitle: "チョコドロップへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "勝負だ！ 弁当につめてやる！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "勝負だ！ 弁当につめてやる！"
+					}, {
+						name: "チョコドロップ",
+						text: "いい度胸だね！ じゃあ、本気でいくよ！"
+					}]
+				},
+				{
+					label: "驚かせて ごめんね",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "驚かせて ごめんね。宝箱だと思って、つい開けちゃった"
+					}, {
+						name: "チョコドロップ",
+						text: "ふーん、素直だね。でも、かくれがを暴いたからには 勝負だよ！"
+					}]
+				},
+				{
+					label: "宝箱の おなかも 空っぽ？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "宝箱の おなかも 空っぽ？ おなか空っぽ同士だね！"
+					}, {
+						name: "チョコドロップ",
+						text: "ぷぷっ！ 面白いこと言うね。でも勝負は勝負だよ！"
+					}]
+				}
+			]
+		},
+		{
+			name: "タケオ",
+			text: "来るぞ！ 戦いの準備だ！ さっき教えた弱点の話、思い出せよ！"
+		}
+	],
+	// 2026/12/09 追加(迷宮再設計 Phase 1): 橋の前で一度だけ出すヒント
+	stage1BridgeHint: [{
+		name: "あなた",
+		text: "チョコの川だ……流れが強くて、泳いでわたれそうにない"
+	}, {
+		name: "タケオ",
+		text: "橋をかけられる仕掛けが どこかにあるはずだ。いちごの形の重しを探そうぜ"
+	}],
+	// 2026/12/09 追加(迷宮再設計 Phase 1): ろうそくの近くで一度だけ出すヒント
+	stage1CandleHint: [{
+		name: "あなた",
+		text: "ろうそくだ。全部消したら、何か起こるかも……"
+	}, {
+		name: "タケオ",
+		text: "3本全部だな。チョコの壁は熱に弱い、ってのは どこかで聞いた気がするぜ"
+	}],
+	// 2026/12/09 追加(迷宮再設計 Phase 1): 深い隠しの小部屋にある誕生日メモ(読み直せる)
+	stage1BirthdayMemo: [
+		"（チョコの壁の向こうの小部屋に、メモが残されていた）",
+		"「今年の誕生日パーティは、ろうそく3本で控えめに。クリームのソファは客用。座るな。——バースデーケーキ王」",
+		{
+			name: "あなた",
+			text: "王様、自分の誕生日パーティの準備をしてたんだね……"
+		},
+		{
+			name: "タケオ",
+			text: "ソファは もらっていこうぜ。客用らしいからな！"
+		}
+	],
+	// 2026/08/13 全面改訂: ボス部屋に着くと自動でケーキに駆け寄り→かぶりつこうとした瞬間に王が起き上がってクリームを飛ばされる、の一幕を挟んでから本編の会話へ
+	// 2026/12/03 変更: 登場の型が電波人間の最初のボス(おばけホール)に寄っていたため、踏みつぶしをやめて「ろうそくの炎とクリーム」の一幕に作り替えた
+	stage1BossIntro: [
+		"ボスの間に たどりつくと、ひときわ大きなケーキが 目に入った。",
+		{
+			name: "あなた",
+			text: "わーーーーい！ 巨大なケーキだ！"
+		},
+		"（あなたは 迷わず ケーキへと 走りだした）",
+		"（かぶりつこうとした その瞬間、ケーキの ろうそくが ぼっ！と 燃え上がった）",
+		{
+			name: "バースデーケーキ王",
+			text: "誰だ、余の眠りを妨げる奴はー！"
+		},
+		"（ケーキが むくっと 起き上がり、クリームが あなたの顔に 飛び散った）",
+		{
+			name: "あなた",
+			text: "わぷっ！ ……あ、あまーい！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_097",
+			text: "おい！！ 大丈夫か！？ ……って、顔中 クリームまみれじゃねぇか！"
+		},
+		{
+			name: "バースデーケーキ王",
+			text: "フフフッ♪ 余をただのお菓子だと思って近づいたな？ 甘いのは味だけじゃない、お前たちの考えだー！"
+		},
+		{
+			name: "あなた",
+			text: "つ、つい かぶりつきそうに……。だって すっごくおいしそうで……！"
+		},
+		(
+		// 2026/12/05 追加(会話選択肢パイロット③): 王への返事を3トーンで選ぶ。戦闘の流れは変えない。
+		{
+			choiceTitle: "バースデーケーキ王への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "ごちそうは もらっていくよ！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "ごちそうは もらっていくよ！ みんなで食べる分も、ちゃんと分けてね！"
+					}, {
+						name: "バースデーケーキ王",
+						text: "フン、勇ましいことじゃ。ならば全力で かかってくるがよい！"
+					}]
+				},
+				{
+					label: "船の食料を 分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "船に乗せる食料を 分けてください。お願いします！"
+					}, {
+						name: "バースデーケーキ王",
+						text: "礼儀正しい客は歓迎するぞ。ただし、ごちそうは力ずくで守るのが余の役目！"
+					}]
+				},
+				{
+					label: "……いただきます！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "……いただきます！"
+					}, {
+						name: "バースデーケーキ王",
+						text: "な、なんじゃと！？ 余を食べる気か！ 無礼者がーっ！"
+					}]
+				}
+			]
+		}),
+		{
+			name: "タケオ",
+			voice: "takeo_098",
+			text: "気をつけろ！ あいつをやっつけて、船に乗せる ごちそうを 手に入れるぞ！"
+		}
+	],
+	stage1BossVictory: [
+		{
+			name: "バースデーケーキ王",
+			text: "……くっ。まさか この余が……"
+		},
+		{
+			name: "バースデーケーキ王",
+			text: "仕方ない……余の負けだ……甘いものを持っていくがよい"
+		},
+		"バースデーケーキ王は それ以上語らず、静かに座りこんだ。",
+		"こうして、船に乗せる食料と、ボスからの手がかりを手に入れ、あなたたちは 島へ戻った。",
+		{
+			name: "あなた",
+			text: "ふぅ〜！ 無事に島に戻ってきたね！ 船に食料もたくさん積めたぞ〜！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_099",
+			text: "おう！ あのデカいケーキも食えたし、宝箱もゲットできたし、大成功だったな！"
+		},
+		{
+			name: "あなた",
+			text: "タケオさん、一緒についてきてくれてありがとう！ すっごく心強かったよ！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_100",
+			text: "ヘヘッ、礼には及ばねぇよ。ガッツもあるし、戦い方も バッチリ覚えたみたいだな。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_101",
+			text: "……よし！ これだけの腕前があれば、あとは お前ひとりで 大丈夫だな。"
+		},
+		{
+			name: "あなた",
+			text: "ええっ！？ タケオさんは 一緒に行かないの！？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_102",
+			text: "俺は この島が 気楽で気に入ってんだよ。それに、世界を見るのは お前自身の 冒険だろ？ 気をつけて行ってこいよ！"
+		},
+		{
+			name: "あなた",
+			text: "タケオさん……うん！ 頑張るよ！ 本当にありがとう！"
+		}
+	],
+	stage2BossIntro: [
+		"奥の広間には、几帳面に積まれた羊羹の山と、その頂に座す将軍の姿があった。",
+		{
+			name: "羊羹将軍",
+			text: "ふむ……そなたが うわさの旅人か。"
+		},
+		{
+			name: "あなた",
+			text: "うわさ？ もう知られてるの？"
+		},
+		{
+			name: "羊羹将軍",
+			text: "風の噂でな。ケーキのしまの主を たおしたとか。"
+		},
+		{
+			name: "羊羹将軍",
+			text: "わがしのしまの ほこりにかけて、退くわけには いかぬ。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "羊羹将軍への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "島の食べ物を守るため、退けません！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "島の食べ物を守るため、退けません！"
+					}, {
+						name: "羊羹将軍",
+						text: "ほう、覚悟の言葉……ならば武士の礼で迎え撃とう。"
+					}]
+				},
+				{
+					label: "食料を分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "船に乗せる食料を 分けてください。お願いします。"
+					}, {
+						name: "羊羹将軍",
+						text: "礼を尽くす者には、礼で応える。だが、易々とは渡せぬ。"
+					}]
+				},
+				{
+					label: "羊羹、一切れだけ味見させて？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "羊羹、一切れだけ味見させて？"
+					}, {
+						name: "羊羹将軍",
+						text: "な、何を言うか！ 羊羹は味見の品ではない！"
+					}]
+				}
+			]
+		})
+	],
+	// 2026/08/14 追加: ステージ2 森1階に入った直後。タケオがもういないことに、ふとしたはずみで気づく一幕。
+	stage2FloorOneMood: [
+		{
+			name: "あなた",
+			text: "ふぅ〜 ちょっとは慣れてきたかな……？"
+		},
+		{
+			name: "あなた",
+			text: "……タケオさんの分の食料ももっていこっと♪"
+		},
+		{
+			name: "あなた",
+			text: "よし……ひとりでも、ちゃんとやっていくぞ。"
+		}
+	],
+	// 2026/08/14 追加: ステージ2 森2階に入った直後。羊羹将軍配下の「もち兵隊」に足止めされる一幕。
+	// 2026/12/07 変更(ユーザー指示): 2階に入ると もち兵隊が突進してくる強制戦闘イベントになった。
+	// 会話の最後は「間を進んだ」ではなく、突進の合図に変える(maze-stage2.ts の突進イベントから再生)。
+	stage2FloorTwoMood: [
+		"行く手に、四角い体を直立させた「もち兵隊」が並んでいる。",
+		{
+			name: "もち兵隊",
+			text: "そこ止まれー！ 将軍のお許しなくば、この先は通行禁止であーる！"
+		},
+		{
+			name: "あなた",
+			text: "でも、通してもらわないと……"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "もち兵隊への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "将軍に会わせてください！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "将軍に会わせてください！"
+					}, {
+						name: "もち兵隊",
+						text: "会わせるわけにはいかんのであーる！ 突進であーる！"
+					}]
+				},
+				{
+					label: "通してください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "通してください。お願いします。"
+					}, {
+						name: "もち兵隊",
+						text: "礼儀は認めるが、通すわけにはいかんのであーる！"
+					}]
+				},
+				{
+					label: "もち、おいしそう",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "もち、おいしそう。"
+					}, {
+						name: "もち兵隊",
+						text: "な、なにを言うのであーる！ われわれは兵隊であーる！"
+					}]
+				}
+			]
+		}),
+		{
+			name: "もち兵隊",
+			text: "問答無用！ もち兵隊、突進であーる！"
+		},
+		"もち兵隊たちが いっせいに こちらへ 突進してきた！"
+	],
+	stage2BossVictory: [
+		{
+			name: "羊羹将軍",
+			text: "見事……"
+		},
+		{
+			name: "羊羹将軍",
+			text: "ほれ、食料だ"
+		},
+		{
+			name: "あなた",
+			text: "ありがとう、羊羹将軍！"
+		},
+		{
+			name: "羊羹将軍",
+			text: "……この先の冒険を続ける君にアドバイスだ。カニには気をつけたまえ。"
+		},
+		"羊羹将軍の言葉に、あなたは静かに うなずいた。"
+	],
+	stage4BossIntro: [
+		{
+			name: "タケオ",
+			voice: "takeo_105",
+			text: "カニ軍団の 気配がする……ここは オレも 一緒に戦うよ。"
+		},
+		{
+			name: "あなた",
+			text: "タケオが 一緒だと 心強いよ！"
+		},
+		{
+			name: "ケガ二マン",
+			text: "ほう……島の案内人まで 連れてくるとはな。"
+		},
+		{
+			name: "ケガ二マン",
+			text: "だが 誰が来ようと、この波打ちぎわは 通さぬ！"
+		},
+		"ケガ二マンが 巨大なハサミを 打ち鳴らし、身構えた。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "ケガ二マンへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "食べ物を独り占めするのはやめて！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "食べ物を独り占めするのはやめて！"
+					}, {
+						name: "ケガ二マン",
+						text: "威勢がいいな、ガキ！ ハサミで黙らせてやる！"
+					}]
+				},
+				{
+					label: "通してください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "通してください。船の食料が必要です。"
+					}, {
+						name: "ケガ二マン",
+						text: "通すわけねえだろ！ ここはカニ軍団の縄張りだ！"
+					}]
+				},
+				{
+					label: "ハサミ、大きくて強そう！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "ハサミ、大きくて強そう！"
+					}, {
+						name: "ケガ二マン",
+						text: "へっ、褒めりゃ通れると思ったか！ ……悪くはねえがな！"
+					}]
+				}
+			]
+		})
+	],
+	stage4BossVictory: [
+		{
+			name: "ケガ二マン",
+			text: "ば、ばかな……この オレが……"
+		},
+		{
+			name: "ケガ二マン",
+			text: "カニロードさま……おれは、命令を……"
+		},
+		"ケガ二マンの体が、黒いしぶきとなって ゆっくり崩れていく。",
+		"しぶきの一部は消えず、波音の中で しばらく その場に漂っていた。",
+		{
+			name: "タケオ",
+			voice: "takeo_106",
+			text: "……なんだ、あれ。こっちへ 来るぞ……！"
+		},
+		"黒いしぶきが、タケオの足もとから じわりと のぼっていく。",
+		{
+			name: "あなた",
+			text: "タケオ、大丈夫！？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_107",
+			text: "う、動けない……体が、勝手に……！"
+		},
+		"タケオの声が、ほんの一瞬だけ 別の誰かの声と重なった。",
+		{
+			name: "あなた",
+			text: "タケオ！ 声が聞こえる！？"
+		},
+		"返事はない。波の音だけが、長く ふたりの間を流れた。",
+		"やがて黒いしぶきは、何事もなかったように タケオの体へ消えていった。",
+		{
+			name: "タケオ",
+			voice: "takeo_108",
+			text: "……あれ？ おれ、いま……"
+		},
+		{
+			name: "あなた",
+			text: "黒いものに つかまってたんだ。覚えてないの？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_109",
+			text: "……いや、何も。心配かけて すまない。"
+		},
+		"タケオは笑った。けれど、その目は一度だけ 深い海のほうを見ていた。"
+	],
+	// ステージ4の海へ入る前に、カニ軍団が食料を集めている理由を短く示す。
+	stage4Intro: [
+		{
+			name: "あなた",
+			text: "この島の海、あちこちに 食料の箱が 流されてる……。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_103",
+			text: "カニ軍団が 近くの島から 食べ物を取り上げてるらしい。カニロードの城へ 運んでるんだと。"
+		},
+		{
+			name: "あなた",
+			text: "食べ物を独り占めしてるなら、止めないと！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_104",
+			text: "おう。ただし、相手は荒波とカニだ。おれも一緒に行くぞ。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "タケオへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "一緒に戦おう、タケオ！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "一緒に戦おう、タケオ！"
+					}, {
+						name: "タケオ",
+						voice: "takeo_160",
+						text: "おう！ 背中は任せろ。荒波もカニも、蹴散らしてやるぜ！"
+					}]
+				},
+				{
+					label: "よろしくね、タケオ",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "よろしくね、タケオ。"
+					}, {
+						name: "タケオ",
+						voice: "takeo_161",
+						text: "おう。無理だけはすんなよ。"
+					}]
+				},
+				{
+					label: "カニ、おいしそうだね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "カニ、おいしそうだね。"
+					}, {
+						name: "タケオ",
+						voice: "takeo_162",
+						text: "はっはっは！ 倒してから言えってんだ。……まあ、うまそうなのは認めるけどな。"
+					}]
+				}
+			]
+		})
+	],
+	stage5BossIntro: [
+		"澄みきった水の底に足を踏み入れると、見覚えのある影が ゆらりと揺らめいた。",
+		{
+			name: "海の精霊",
+			text: "よく ここまで たどり着いたね。"
+		},
+		{
+			name: "あなた",
+			text: "えっと……？"
+		},
+		{
+			name: "あなた",
+			text: "スイートポテトに 言われて 来ました。もっと 強くなりたくて……"
+		},
+		{
+			name: "海の精霊",
+			text: "ほう？ 彼女に言われてか……まぁいいだろう。ただし、力は 与えるものじゃない。"
+		},
+		{
+			name: "海の精霊",
+			text: "自分で つかみとるものだ。さあ、わたしを 本気にさせてごらん。"
+		},
+		"海の精霊が まとう水が、ゆっくりと うずを巻きはじめた。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "海の精霊への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "本気でいきます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "本気でいきます！"
+					}, {
+						name: "海の精霊",
+						text: "いい返事だ。その本気、見せてごらん。"
+					}]
+				},
+				{
+					label: "力を試させてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "力を試させてください。お願いします。"
+					}, {
+						name: "海の精霊",
+						text: "うん、素直だね。じゃあ、始めようか。"
+					}]
+				},
+				{
+					label: "水、冷たそう……",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "水、冷たそう……。"
+					}, {
+						name: "海の精霊",
+						text: "ふふ。冷たい水ほど、目が覚めるものだよ。"
+					}]
+				}
+			]
+		})
+	],
+	// 2026/09/14 修正: 「①幻の演出→②応援ビジョン→③カニロードの名前→④しずく→⑤フォーク」と
+	// 短い行数に5つの話題が詰め込まれていて「話の流れが分からない」との指摘を受けて整理。
+	// ・誰の幻だったか(4人の名前)を明記し、応援ビジョンの意味を地の文で直接説明する
+	// ・「カニロード」はステージ4で既に名前が出ている相手なので、初出しではなく
+	//   「この先に待っている、と確認する」形に言い換えて唐突感を減らす
+	// ・2つの贈り物(しずく/フォーク)は、間に地の文の一拍を置いてから渡すことで
+	//   「畳みかけ」で読みづらくなるのを防ぐ
+	stage5BossVictory: [
+		{
+			name: "海の精霊",
+			text: "ふふ……なかなか やるじゃないか。"
+		},
+		{
+			name: "海の精霊",
+			text: "その ひたむきさ、たしかに 見せてもらったよ。"
+		},
+		"海の精霊は そう言うと、静かに うなずいた。",
+		{
+			name: "あなた",
+			text: "ありがとう、海の精霊。……この先には、カニロードが 待ってるんですよね。"
+		},
+		{
+			name: "海の精霊",
+			text: "すぐには難しいでしょう。だから、あなたに力を授けます。"
+		},
+		{
+			name: "海の精霊",
+			text: "これを 持っていきなさい。"
+		},
+		"魔法のフォークを受け取った。",
+		(
+		// 2026/09/11 追加: 「魔法のフォーク」とどめミニゲームの入手経路。
+		{
+			name: "海の精霊",
+			text: "この ふしぎな フォーク。ここぞという 決めどころで、その力を借りて とどめを刺せるはずだ。"
+		}),
+		{
+			name: "あなた",
+			text: "ありがとうございます。大事に 使わせてもらいます。"
+		},
+		"海の精霊は 静かに 波間へ とけていった。"
+	],
+	stage5Intro: [
+		{
+			name: "あなた",
+			text: "タケオを 助けるためにも……もっと 強くならないと。"
+		},
+		{
+			name: "海の精霊",
+			text: "ここは、海の大精霊へ続く試練の入り口。力を望むなら、自分の足でつかみなさい。"
+		},
+		{
+			name: "あなた",
+			text: "わかった。タケオも、島のみんなも守れる力がほしい！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "海の精霊への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "必ず力をつかみます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "必ず力をつかみます！"
+					}, {
+						name: "海の精霊",
+						text: "ふふ、その意気だね。試練の入り口で、待っているよ。"
+					}]
+				},
+				{
+					label: "分かりました",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "分かりました。自分の足で進みます。"
+					}, {
+						name: "海の精霊",
+						text: "うん。焦らず、一歩ずつね。"
+					}]
+				},
+				{
+					label: "泳ぎ、得意じゃないけど……",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "泳ぎ、得意じゃないけど……。"
+					}, {
+						name: "海の精霊",
+						text: "大丈夫。ここは泳ぎの試練じゃないからね。"
+					}]
+				}
+			]
+		})
+	],
+	/**
+	* ステージ5クリア後、島に戻ってきた時に一度だけ再生される演出 (2026/09/13 追加)。
+	* 「タケオ不在のままスイートポテトが案内役をしているのに、そのことに触れないまま
+	* 話が進むのが唐突」との指摘を受けて追加。takeoCurseAftermathで仄めかしただけだった
+	* 「あんない役の交代」を、ここではっきりセリフで確定させる。
+	* ステージ6(次のステージ)が解放済み = ステージ5クリア済みの目印として使う。
+	*/
+	stage5SweetPotatoGuideStart: [
+		"しまに もどると、港で スイートポテトが まっていた。",
+		{
+			name: "スイートポテト",
+			text: "……おかえり。海の精霊の ちから、うけとれたみたいだね。"
+		},
+		{
+			name: "あなた",
+			text: "うん。……でも、タケオは まだ 見つからない。"
+		},
+		{
+			name: "スイートポテト",
+			text: "そう……。あせらなくて いいよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "タケオが もどってくるまでの あいだ、わたしが かわりに あんないする。"
+		},
+		{
+			name: "あなた",
+			text: "あなたが……？"
+		},
+		{
+			name: "スイートポテト",
+			text: "うん。お店番より 得意ってわけじゃ ないけど……ひとりで 行かせるよりは、いいでしょ♪"
+		},
+		{
+			name: "スイートポテト",
+			text: "つぎの しまも用心して 進んでね……"
+		},
+		{
+			name: "あなた",
+			text: "ありがとう、スイートポテト。"
+		}
+	],
+	/**
+	* ステージ4クリア後、島でタケオが姿を消し、海の深淵の気配に圧倒される
+	* 一連の演出 (2026/07/28 追加、2026/09/14 再編: 展開の唐突さを解消し丁寧な心理描写と動機付けを追加)。
+	* showDialogueOnce('seenTakeoCurseAftermath', STORY.takeoCurseAftermath, ...) から呼ぶ。
+	*/
+	takeoCurseAftermath: [
+		"カニ軍団のしまを攻略し、しまへ 戻ってきた。",
+		"だが、迎えに出てきたタケオのようすは、いつもと明らかに違っていた。",
+		"胸元を強くおさえ、息を荒げながら、遠くの海をじっと見つめている。",
+		{
+			name: "あなた",
+			text: "タケオ……？ だいじょうぶ？ どこかケガでもしたの？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_110",
+			text: "ただ……カニ軍団のしまを越えたあたりから、胸の奥が 妙に疼きやがるんだ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_111",
+			text: "……すまねぇ。ちょっと ひとりで 海を見てくる。心配すんな。"
+		},
+		"そう言い残すと、タケオは 呼びとめる声にも耳を貸さず、足早に 港の船へと向かってしまった。",
+		"残されたのは、静まりかえった 島の中央広場だけだった。",
+		{
+			name: "スイートポテト",
+			text: "……どうしたの……？"
+		},
+		{
+			name: "あなた",
+			text: "スイートポテト……！ タケオのことが心配なの……"
+		},
+		{
+			name: "スイートポテト",
+			text: "大丈夫！彼はこれでも漁師だったのよ。並大抵のことは問題ないと思うよ。"
+		},
+		{
+			name: "あなた",
+			text: "でも……やっぱり心配だ……"
+		},
+		{
+			name: "スイートポテト",
+			text: "うーん……それじゃ……"
+		},
+		{
+			name: "スイートポテト",
+			text: "この先の海に眠る「海の精霊」のしまへ 行ってみて。"
+		},
+		{
+			name: "あなた",
+			text: "海の精霊？"
+		},
+		{
+			name: "スイートポテト",
+			text: "海の精霊の試練を受けることができる場所なの♪"
+		},
+		{
+			name: "スイートポテト",
+			text: "試練を乗り越えると見違えるほど強くなるなんて噂もね……"
+		},
+		{
+			name: "あなた",
+			text: "海の精霊……！ わかった、すぐに行ってみる！"
+		},
+		{
+			name: "スイートポテト",
+			text: "うん。タケオが 戻るまでは、わたしが お店の合間に 島を案内してあげるから。気をつけてね！"
+		}
+	],
+	// 2026/08/15 追加: ステージ6クリア(=ステージ7解放)直後、スイートポテトが一言だけ
+	// 顔を出して次の島の注意点を予告する。「次は釣り竿がないとクリアできない」ことを
+	// ネタバレしすぎない範囲でそれとなく伝える演出。
+	// 2026/08/16 追加: ステージ6(魚介のしま) 1階、釣りゲートに気づく直前の一幕。
+	stage6FloorOneMood: [
+		{
+			name: "あなた",
+			text: "お、潮の香り！ さすが 魚介のしまって感じだ。"
+		},
+		"潮は90秒で満ち引きする。干潮で小部屋の道が開き、満潮で橋が使えるらしい。",
+		{
+			name: "あなた",
+			text: "この先……あれ？ なんだか水路が 大きな網で ふさがれてるぞ。"
+		},
+		"網の向こうには、キラキラした魚の影が いくつも見える。",
+		{
+			name: "あなた",
+			text: "なるほど……ここは 魚を釣らないと、先に進めないみたいだ。"
+		},
+		"えさ箱を確認すると、まだ 十分な量が残っていた。",
+		{
+			name: "あなた",
+			text: "よし、つりざお、忘れずに持ってきてよかった！ さっそく やってみよう。"
+		},
+		{
+			name: "あなた",
+			text: "釣りのコツは、タケオに 教わったんだ。……今ごろ どこにいるんだろう。無事だといいけど。"
+		}
+	],
+	// 2026/08/16 追加: ステージ6 2階、うに大王の気配を感じる一幕。
+	stage6FloorTwoMood: [
+		{
+			name: "あなた",
+			text: "ふぅ、なんとか 1かいは 突破できたぞ。……水が だんだん 深くなってきたな。"
+		},
+		"奥のほうから、低いうなり声のようなものが 響いてくる。",
+		{
+			name: "あなた",
+			text: "うに大王……港のおかみさんが 言ってた、とにかく硬いってやつか。"
+		},
+		{
+			name: "あなた",
+			text: "気を引きしめて、行こう。"
+		}
+	],
+	stage6BossIntro: [
+		"広い水底のホールの中央に、無数のトゲを持つ 巨大なうにの姿があった。",
+		{
+			name: "うに大王",
+			text: "ほう……このワシの間まで 迷いこんできたか、小さき客人よ。"
+		},
+		{
+			name: "あなた",
+			text: "うに大王……船に積む食料を わけてほしくて 来たんだ。"
+		},
+		{
+			name: "うに大王",
+			text: "フン。噂は 聞いておる。だが他は許してもわしは許さん！！！"
+		},
+		{
+			name: "うに大王",
+			text: "……この殻を 割れるだけの覚悟が、お前にあるか？"
+		},
+		{
+			name: "あなた",
+			text: "やってみないと わからないよ！"
+		},
+		"うに大王が トゲを逆立て、ゆっくりと 身構えた。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "うに大王への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "殻を割る覚悟はあります！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "殻を割る覚悟はあります！"
+					}, {
+						name: "うに大王",
+						text: "ほう……言葉だけじゃねえことを、見せてみろ！"
+					}]
+				},
+				{
+					label: "食料を分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "食料を 分けてください。"
+					}, {
+						name: "うに大王",
+						text: "分け合うのは勝ってからだ！ まずはこの殻を破ってみろ！"
+					}]
+				},
+				{
+					label: "とげ、痛そうですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "とげ、痛そうですね。"
+					}, {
+						name: "うに大王",
+						text: "当たり前だ！ わしのとげは伊達じゃねえ！"
+					}]
+				}
+			]
+		})
+	],
+	// 2026/08/16 修正: 従来はスイートポテトの一言カメオのみだったが、
+	// その前に本来あるべき うに大王本人の決着会話を追加した。
+	stage6BossVictory: [
+		{
+			name: "うに大王",
+			text: "……ば、ばかな。この 硬い殻が……破られるとはな。"
+		},
+		{
+			name: "うに大王",
+			text: "フフ……見事だ。中身まで しっかり味わっていくといい。"
+		},
+		"大きな殻が ゆっくりと開き、中から たっぷりの海の幸が あふれ出た。",
+		"こうして、船に乗せる食料を また ひとつ 手に入れた。",
+		{
+			name: "スイートポテト",
+			text: "……お疲れさま。うに大王、ちゃんと 倒したみたいだね。"
+		},
+		{
+			name: "あなた",
+			text: "うん、なんとか。……タケオ、まだ 帰ってこないね。"
+		},
+		{
+			name: "スイートポテト",
+			text: "そうだね。……ちょっと心配かも……"
+		},
+		{
+			name: "スイートポテト",
+			text: "次の島も気をつけて。"
+		}
+	],
+	// 2026/08/16 追加: ステージ7(焼肉のしま) 1階、熱気に面食らう一幕。
+	stage7FloorOneMood: [
+		{
+			name: "あなた",
+			text: "うわ、あつっ……！ なんだこの熱気……"
+		},
+		"肌が じりじりと 焼けるように熱い。",
+		{
+			name: "あなた",
+			text: "早く進まないと、荷物が傷んじゃうかも。"
+		},
+		"かばんの中の食材が、心なしか もう しんなりし始めている気がする。",
+		{
+			name: "あなた",
+			text: "よし、なるべく寄り道せずに、まっすぐ 奥を目指そう！"
+		}
+	],
+	// 2026/08/16 追加: ステージ7 2階、溶岩ステーキ王の匂いに気づく一幕。
+	stage7FloorTwoMood: [
+		{
+			name: "あなた",
+			text: "これが……溶岩ステーキ王の匂い、なのかな。おなかが 鳴りそうだ。"
+		},
+		"地面がうっすらと熱を持ち、靴の裏が じわりと 温かい。",
+		{
+			name: "あなた",
+			text: "それにしても……たまらなく お腹が すいてきたな。"
+		},
+		{
+			name: "あなた",
+			text: "……タケオがいたら、目を 輝かせそうな匂いだ。早く 見つけて、一緒に 食べたいな。"
+		},
+		{
+			name: "あなた",
+			text: "……気を引きしめて、いこう。長居は禁物だって言われてたし。"
+		}
+	],
+	stage7BossIntro: [
+		"溶岩の照り返しがまばゆい、焼き場のようなホールの奥に、湯気を上げる 巨大な肉の王がいた。",
+		{
+			name: "溶岩ステーキ王",
+			text: "でででででーーーんだー。"
+		},
+		{
+			name: "あなた",
+			text: "わわ！すごい熱気だ……！"
+		},
+		{
+			name: "溶岩ステーキ王",
+			text: "なんだお前？ ちっこいだー"
+		},
+		{
+			name: "溶岩ステーキ王",
+			text: "極上の一品であるわしに、何の用じゃー？"
+		},
+		{
+			name: "溶岩ステーキ王",
+			text: "む……？ お前の顔、うまそうな匂いだー。"
+		},
+		{
+			name: "あなた",
+			text: "た、食べ物じゃ ないよ！？"
+		},
+		{
+			name: "溶岩ステーキ王",
+			text: "ふはは、冗談だ。……いや、半分は 本気だー。"
+		},
+		{
+			name: "溶岩ステーキ王",
+			text: "きめた！おまえを食ってやる！"
+		},
+		{
+			name: "あなた",
+			text: "こっちだって負けないぞ！"
+		},
+		"溶岩ステーキ王の体から、ゆらりと 陽炎のような熱気が 立ちのぼった。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "溶岩ステーキ王への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "負けないぞ！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "負けないぞ！"
+					}, {
+						name: "溶岩ステーキ王",
+						text: "がはは！ いい目だ！ 焼き加減はレアでいくぞ！"
+					}]
+				},
+				{
+					label: "食料を分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "食料を 分けてください。"
+					}, {
+						name: "溶岩ステーキ王",
+						text: "分ける？ まずは俺を倒してから言え！"
+					}]
+				},
+				{
+					label: "いい匂い……お腹すいた",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "いい匂い……お腹すいた。"
+					}, {
+						name: "溶岩ステーキ王",
+						text: "なにっ！？ 俺を食う気か！ ……まあ、うまそうなのは認める！"
+					}]
+				}
+			]
+		})
+	],
+	stage7BossVictory: [
+		{
+			name: "溶岩ステーキ王",
+			text: "……ぐ、うう。この わしが……焼き負けるとは……。"
+		},
+		"溶岩ステーキ王の体から、香ばしい湯気とともに 肉汁があふれ出す。",
+		{
+			name: "あなた",
+			text: "ふう……あっつい。でも、すっごく いい匂い……！"
+		},
+		{
+			name: "溶岩ステーキ王",
+			text: "そんなぁぁぁぁ！"
+		},
+		{
+			name: "あなた",
+			text: "……。"
+		},
+		{
+			name: "あなた",
+			text: "いただきます……"
+		},
+		"こうして、船に乗せる食料を また ひとつ 手に入れた。",
+		"あなたは 火照った体を冷ますように、涼しい風の吹く出口へと 急いだ。",
+		{
+			name: "スイートポテト",
+			text: "……お疲れさま！ ステーキ王、倒したんだね。"
+		},
+		{
+			name: "あなた",
+			text: "うん。……ねえ、スイートポテト。タケオのこと、なにか 聞いてない？"
+		},
+		{
+			name: "スイートポテト",
+			text: "ううん、こっちには まだ 何も。……でも、シャッフルさんが 気にかけてくれてるから、大丈夫だよ。"
+		},
+		{
+			name: "あなた",
+			text: "シャッフルさん……？"
+		},
+		{
+			name: "スイートポテト",
+			text: "あ！そういえば紹介してなかったね！あなたが食料を運んでくれたおかげで島に新しくお店ができたの！"
+		},
+		{
+			name: "スイートポテト",
+			text: "「食材合成屋」っていうお店だよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "食べ物を 2体かけあわせると、あたらしい 食べ物が うまれるの。ちょっと おもしろいでしょ？"
+		},
+		{
+			name: "スイートポテト",
+			text: "空いている時間に 寄ってみてね！"
+		}
+	],
+	// 2026/08/16 追加: ステージ8(パン屋さんの島) 1階、のんびりした空気に触れる一幕。
+	stage8FloorOneMood: [
+		{
+			name: "あなた",
+			text: "わあ、焼きたてパンの匂い……！ ふわっとして、優しい香りだ。"
+		},
+		{
+			name: "あなた",
+			text: "なんだか、ここは今までの島より のんびりした感じがするな。"
+		},
+		{
+			name: "あなた",
+			text: "タケオにも、この匂いを かがせてあげたかったな……。今ごろ、どこで 何を してるんだろう。"
+		},
+		{
+			name: "あなた",
+			text: "よし、気をつけながら 進もう。"
+		}
+	],
+	// 2026/08/16 追加: ステージ8 2階、寝息に気づく一幕。
+	stage8FloorTwoMood: [
+		{
+			name: "あなた",
+			text: "……あれ、なんだか スゥ……スゥ……って、寝息みたいな音が聞こえる。"
+		},
+		"通路の奥から、規則正しい大きな寝息が 響いてくる。",
+		{
+			name: "あなた",
+			text: "パン屋のおじいさんが言ってた「大あくびフランスパン将軍」……もしかして、寝てるのかな？"
+		},
+		{
+			name: "あなた",
+			text: "……まぁ行ってみるか！"
+		}
+	],
+	stage8BossIntro: [
+		"広間の中央、こんもりとした フランスパンの山の上で、大きな将軍が すやすやと 眠っていた。",
+		{
+			name: "あなた",
+			text: "（おっきい……！ でも、本当に 寝てるだけみたいだ）"
+		},
+		"あなたは そっと 将軍に近づいた。",
+		{
+			name: "大あくびフランスパン将軍",
+			text: "ふわぁぁぁ……あ？ ……ん？ 誰かおるのか？"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "……あれ？ お前、さっきまで見てた夢に 出てきた気が するんだが……気のせいか。"
+		},
+		{
+			name: "あなた",
+			text: "ゆ、夢……？ 夢に出てきたって……？"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "ふわぁ……近ごろ、妙な夢ばかり 見るんだ。海の底から、何か にじみ出てくるような……まあ、寝ぼけてるだけだろう。"
+		},
+		{
+			name: "あなた",
+			text: "あ、起こしちゃった……！ ええと、船に乗せる食料を 分けてほしくて……"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "ふわぁ……眠りを 妨害されると腹立つなぁ〜"
+		},
+		{
+			name: "あなた",
+			text: "ご、ごめんね！ でも、パンも欲しいんだ！"
+		},
+		"大あくびフランスパン将軍は 大きくあくびをすると、ゆっくりと 立ち上がった。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "大あくびフランスパン将軍への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "起こしてごめんなさい。でも勝負してください！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "起こしてごめんなさい。でも勝負してください！"
+					}, {
+						name: "大あくびフランスパン将軍",
+						text: "ふわぁ……律儀だねぇ。じゃあ、ちょっとだけ本気出すよ……。"
+					}]
+				},
+				{
+					label: "パンを分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "パンを 分けてください。"
+					}, {
+						name: "大あくびフランスパン将軍",
+						text: "ん〜……勝ったらね……。"
+					}]
+				},
+				{
+					label: "一緒に寝てもいいですか？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "一緒に寝てもいいですか？"
+					}, {
+						name: "大あくびフランスパン将軍",
+						text: "いいよぉ……って、寝たら勝負にならないじゃん……。"
+					}]
+				}
+			]
+		})
+	],
+	stage8BossVictory: [
+		{
+			name: "大あくびフランスパン将軍",
+			text: "ふわぁ……まいった、まいった。こりゃ、ワシの負けだな。"
+		},
+		{
+			name: "あなた",
+			text: "ふぅ……！ なんとか勝てた……。ごめんね、寝てたのに起こしちゃって。"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "気にするな。……それより、お前さんも 例の話、聞いておるか？"
+		},
+		{
+			name: "あなた",
+			text: "例の話？"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "ふわぁ……ワシも 眠りが浅くてな。うろ覚えだが……"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "謎の漁師が 食べ物を占領しているという噂じゃ"
+		},
+		{
+			name: "あなた",
+			text: "謎の漁師……？ もしかしてタケオのこと！？"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "わしは知らぬ。それよりもわしは眠る"
+		},
+		{
+			name: "あなた",
+			text: "分かった……"
+		},
+		{
+			name: "大あくびフランスパン将軍",
+			text: "そうそう……船に乗せられる分は全部 持っていくといい。……気をつけて行くんだぞ。"
+		},
+		{
+			name: "あなた",
+			text: "ありがとう、フランスパン将軍……ゆっくり 休んでね。"
+		},
+		"将軍は また大きなあくびをすると、パンの山に もたれて 目をとじた。",
+		"こうして、船に乗せる食料を また ひとつ 手に入れた。",
+		{
+			name: "イカ商人",
+			text: "……いよっ、お疲れさま！ 大あくびフランスパン将軍にも 勝ったんだって？"
+		},
+		{
+			name: "イカ商人",
+			text: "イカした 戦いっぷりだったんじゃない？"
+		},
+		{
+			name: "イカ商人",
+			text: "ダイヤショップのほうも、相変わらず 営業中だから。"
+		},
+		{
+			name: "イカ商人",
+			text: "それじゃ、また お店で待ってるよ〜！"
+		}
+	],
+	// ステージ5〜9のボス会話は実装済み。ここでは主人公の口調を全ステージで揃える。
+	// 2026/07/27 以降: ボスだけでなく { name: 'あなた', text: '…' } で主人公(ぼく口調)のセリフも挟むようにした。
+	/**
+	* 2026/08/16 全面改訂: これまでプレースホルダーだったカニロード戦の会話を、正式に書き足した。
+	* 直前のアリーナ(setupStage9Arena(4))で タケオを倒し、少し正気を取り戻したタケオが
+	* ゲスト参戦してくれている状態で(stage9-takeo-joinの直後)この会話が流れる想定。
+	*/
+	stage9BossIntro: [
+		"玉座の間の奥、深い海の底とつながっているかのような 暗い水底に、カニロードが 静かに待っていた。",
+		{
+			name: "カニロード",
+			text: "……ここまで 来たか、ちいさき者よ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_116",
+			text: "……カニロード。おれを 操っていたのは、お前で 間違いないな。"
+		},
+		{
+			name: "カニロード",
+			text: "ふ……お前が 正気を取り戻すとはな。この城の主として、少々 誤算だった。"
+		},
+		{
+			name: "あなた",
+			text: "タケオを 元に戻して！"
+		},
+		{
+			name: "カニロード",
+			text: "……わしは ただ、深い海の底から 命じられるまま 動いていただけよ。"
+		},
+		{
+			name: "あなた",
+			text: "（……あれ、カニロードの 甲羅の上で、黒い虫みたいなのが うごめいてる……？）"
+		},
+		{
+			name: "カニロード",
+			text: "食べ物を独占すれば島一帯を支配できるしな……カッカ"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_117",
+			text: "……行くぞ。今度こそ、おれとあんたの決着をつける。"
+		},
+		{
+			name: "カニロード",
+			text: "カッカッカ。"
+		},
+		"カニロードが 巨大なハサミを構え、静かな水底に 波紋が広がった。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "カニロードへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "食べ物の独占はやめろ！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "食べ物の独占はやめろ！"
+					}, {
+						name: "カニロード",
+						text: "カッカッカ！ 小僧が何を言う！"
+					}]
+				},
+				{
+					label: "島の食べ物を返してください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "島の食べ物を 返してください。"
+					}, {
+						name: "カニロード",
+						text: "返す？ 力なき者に、返す理由はない。カッカ。"
+					}]
+				},
+				{
+					label: "笑い方が独特だね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "笑い方が独特だね。"
+					}, {
+						name: "カニロード",
+						text: "カッカッカ！ ……褒め言葉として受け取っておこう。"
+					}]
+				}
+			]
+		})
+	],
+	/**
+	* 2026/08/16 更新: カニロード撃破直後、その場(ボスの間)で流れる決着の会話。
+	* タケオがゲスト参戦している前提のため、彼のリアクションも挟む。
+	* ここではまだ「島に帰ってきた」演出はしない(それは島に戻ってから
+	* checkStage9EndingEvent() 経由で改めて再生する、ポストクレジット方式のため)。
+	*/
+	stage9BossVictory: [
+		"カニロードの 巨大な体が、ぐらりと かたむく。",
+		{
+			name: "カニロード",
+			text: "……ば、ばかな……この わしが……ちっぽけな 旅人ひとりに……"
+		},
+		{
+			name: "カニロード",
+			text: "ぐ、う……深い 海の底で、ずっと ひとりで まもってきた この城が……"
+		},
+		"その言葉を最後に、カニロードの体から 力が抜けていった。",
+		{
+			name: "タケオ",
+			voice: "takeo_118",
+			text: "……終わった、のか。"
+		},
+		{
+			name: "あなた",
+			text: "タケオ……！ 一緒に戦ってくれて、ありがとう。頭のほうは、もう大丈夫？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_119",
+			text: "……だいぶ 楽になった。だが、まだ 完全には……戻りきれてない気がする。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_120",
+			text: "すまん……もう少しだけ、島には戻れそうにない。おれのことは 気にせず、先に進んでくれ。"
+		},
+		{
+			name: "あなた",
+			text: "そんな……！ でも……わかった。絶対に、また会おうね。"
+		},
+		"タケオの姿は、そう言い残すと 静かに 波間へ とけるように 消えていった。",
+		{
+			name: "あなた",
+			text: "（……深いところから、なにかの声。まだ何かが 終わってない気がする）"
+		},
+		{
+			name: "あなた",
+			text: "とにかく……これで、島々の危機は ひとまず 遠ざかったはずだ。"
+		},
+		"あなたは 静かに息をつくと、城の外へ足を向けた。"
+	],
+	// 2026/08/14 追加: ステージ3(フルーツパーラーのしま) 1階に入った直後の一幕。
+	// 「あまみ/みなもと」の世界の謎ではなく、島の食べ物を探す旅の、軽い一幕を置く(2026/11/30: 主人公の記憶探しの設定は廃止)。
+	stage3FloorOneMood: [{
+		name: "あなた",
+		text: "うわ、南国っぽいところだ！"
+	}, {
+		name: "あなた",
+		text: "……とりあえず 船に積む食べ物を探そう！"
+	}],
+	stage3FloorTwoMood: [{
+		name: "あなた",
+		text: "よし、先に進もう。"
+	}],
+	stage3BossIntro: [
+		"広間には見たこともないほど大きなフルーツの山が積まれ、その頂に鎮座する将軍の姿があった。",
+		{
+			name: "マスクメロン将軍",
+			text: "ほう……そなたが、羊羹将軍を下したという 旅人か。"
+		},
+		{
+			name: "あなた",
+			text: "うん。今度は この島の食べ物を、船に積ませてもらいに来たんだ。"
+		},
+		{
+			name: "マスクメロン将軍",
+			text: "フルーツしまの誇り、そう容易くは渡せぬ。……だが、良い覚悟をした目を しておるな。"
+		},
+		{
+			name: "マスクメロン将軍",
+			text: "よかろう。その腕前、確かめさせてもらう。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "マスクメロン将軍への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "フルーツ島の食べ物を守ります！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "フルーツ島の食べ物を守ります！"
+					}, {
+						name: "マスクメロン将軍",
+						text: "その目、嘘はないな。ならば全力で試そう。"
+					}]
+				},
+				{
+					label: "船の食料を分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "船に乗せる食料を 分けてください。"
+					}, {
+						name: "マスクメロン将軍",
+						text: "頼み方としては上等だ。だが、試練は試練だ。"
+					}]
+				},
+				{
+					label: "メロン、網目がかっこいいですね！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "メロン、網目がかっこいいですね！"
+					}, {
+						name: "マスクメロン将軍",
+						text: "ふ……ふむ。網目は誇りだ。……褒めても手加減はせぬぞ。"
+					}]
+				}
+			]
+		})
+	],
+	stage3BossVictory: [
+		{
+			name: "マスクメロン将軍",
+			text: "……参った。羊羹将軍が下されたというのも、うなずける強さだ。"
+		},
+		{
+			name: "マスクメロン将軍",
+			text: "フルーツてんこ盛りだ！"
+		},
+		{
+			name: "マスクメロン将軍",
+			text: "……ひとつ忠告しておこう。近ごろ、海の底から 妙な気配が にじみ出ておる。カニどもの騒ぎも、あれと 無関係では あるまい。"
+		},
+		{
+			name: "あなた",
+			text: "海の底の気配……羊羹将軍も、カニに気をつけろって 言ってた。"
+		},
+		"あなたは フルーツをたっぷり積んだ船を見送った。",
+		{
+			name: "あなた",
+			text: "よし、次の島に行こう。"
+		}
+	],
+	/**
+	* 2026/08/16 追加: ステージ9クリア後、島に戻ってきてから再生する「本編エンディング」。
+	* checkStage9EndingEvent() (island.js) から一度きりで呼ばれる。
+	* ここで「島に帰ってきた、めでたしめでたし」まできっちり完走させ、
+	* エンディングとしての重みを削がないようにする(ポストクレジットへの前振り)。
+	*/
+	stage9HomecomingEnding: [
+		"カニロードとの 長い戦いを終え、あなたは 静かな島へと 帰ってきた。",
+		{
+			name: "あなた",
+			text: "ただいま……！ やっと 帰ってこれた。"
+		},
+		{
+			name: "スイートポテト",
+			text: "……おかえり。カニロード、たおしたんだね。噂は もう届いてるよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "島のみんなも、これで やっと 安心して眠れるって。"
+		},
+		{
+			name: "あなた",
+			text: "うん。……タケオのことは、まだ 気がかりだけど。"
+		},
+		{
+			name: "スイートポテト",
+			text: "……そうね。でも、いまは この勝利を 喜びましょう！"
+		},
+		"島じゅうの人たちが、あなたの帰りを 祝ってくれた。",
+		"甘い匂いが、島いっぱいに 広がっていく。",
+		{
+			name: "あなた",
+			text: "ふぅ……。長い旅だったな。……でも、これで一段落だ。"
+		},
+		"こうして、あなたの ぼうけんは── ひとまず、めでたし めでたし。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "スイートポテトへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "タケオのことも、必ず何とかする",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "タケオのことも、必ず何とかする。"
+					}, {
+						name: "スイートポテト",
+						text: "……うん。あなたなら、きっと。今日はまず、ゆっくり休んでね。"
+					}]
+				},
+				{
+					label: "ありがとう。ただいま",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう。ただいま。"
+					}, {
+						name: "スイートポテト",
+						text: "おかえりなさい。温かいごはん、用意してあるわよ。"
+					}]
+				},
+				{
+					label: "お腹すいた……",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "お腹すいた……。"
+					}, {
+						name: "スイートポテト",
+						text: "ふふっ、相変わらずね。はい、とっておきのごはんよ。"
+					}]
+				}
+			]
+		})
+	],
+	/**
+	* 2026/08/16 追加: 上のエンディング完走後、少し間を置いてから再生する
+	* ポストクレジット演出。潮が急に引き、地鳴りとともに浜辺に祭壇(ステージ10)が
+	* 浮かび上がる場面。runStage9PostCredits() (island.js) から呼ばれ、
+	* 開始と同時に triggerFieldRumble() / triggerScreenFlashGlobal() を鳴らす。
+	*/
+	stage9PostCredits: [
+		"祝いの声も落ち着き、島に 静かな夜が おとずれた頃。",
+		"ふと、浜辺のほうから 潮の匂いが 強くなった気がした。",
+		"── ザザ……ザザザ……ザァァァ……",
+		"波が、まるで 何かに 吸いこまれるように、沖へ沖へと 急に引いていく。",
+		"つづいて、足の裏に にぶい 地鳴りが つたわってきた。",
+		{
+			name: "あなた",
+			text: "な、なんだ……！？ 地面が……。"
+		},
+		"引いた波の跡、あらわになった砂の上に── 見たこともない 古い祭壇が、ゆっくりと 姿を現した。",
+		{
+			name: "あなた",
+			text: "……あれは、いったい……。"
+		},
+		"祭壇の奥、暗がりの向こうから、かすかに 何かの気配が こちらを見ている気がした。",
+		"旅の終わりだと 思っていたのに── どうやら、まだ 続きが あるらしい。"
+	],
+	// ステージ11(？？？) — おにぎりロードの挑戦(サブストーリー)
+	// カニロード撃破の噂を聞いたおにぎりロードが、力試しを申し込んでくる章。
+	// 本当の黒幕は菌王ビブリオ大王のみ。その「仮の姿」が寄生虫で、タケオへの
+	// 黒いしぶきやカニロードへの寄生は、仮の姿の菌王のしわざだった。
+	// 正体はステージ17の最終決戦まで明かさない。
+	stage11BossIntro: [
+		"暗い回廊の奥から、香ばしい海苔の匂いが ただよってきた。",
+		{
+			name: "おにぎりロード",
+			text: "カニロードが 食べ物の独占をやめたと聞いた。ならば、わしが独占だな。"
+		},
+		{
+			name: "あなた",
+			text: "そんなことはさせない！"
+		},
+		{
+			name: "おにぎりロード",
+			text: "負けても、恨みはしない。そしてもっと食べてわし自身が強くなる"
+		},
+		{
+			name: "おにぎりロード",
+			text: "いざ、いただきます……ではなく、勝負といこう！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "おにぎりロードへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "島の食べ物を守る！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "島の食べ物を守る！"
+					}, {
+						name: "おにぎりロード",
+						text: "良い心意気だ。ならば真っ向から勝負しよう！"
+					}]
+				},
+				{
+					label: "おにぎり、分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "おにぎり、分けてください。"
+					}, {
+						name: "おにぎりロード",
+						text: "分け合うのは勝負の後だ。まずは腕試しだ！"
+					}]
+				},
+				{
+					label: "具はなんですか？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "具はなんですか？"
+					}, {
+						name: "おにぎりロード",
+						text: "ふふ……勝てば教えてやろう。具は秘密の楽しみだ。"
+					}]
+				}
+			]
+		})
+	],
+	stage11BossVictory: [
+		{
+			name: "おにぎりロード",
+			text: "……見事だ。カニロードを越えた者の力、しかと味わった。"
+		},
+		{
+			name: "あなた",
+			text: "これで、もう島の食べ物を奪う人はいなくなるね。"
+		},
+		{
+			name: "おにぎりロード",
+			text: "……ふむ。しかし、独占は嘘でただ単におぬしと戦いたかっただけなんじゃがな"
+		},
+		{
+			name: "あなた",
+			text: "えっ！？ それならそうと先に言ってよ！"
+		},
+		{
+			name: "おにぎりロード",
+			text: "……すまぬすまぬ、本気のおぬしと戦いたくてな"
+		}
+	],
+	/**
+	* 2026/08/16 追加: ステージ12(不気味な森)の入り口で流れる、タケオとの再会シーン。
+	* stage9BossVictory「絶対に、また会おうね」/「まだ完全には……戻りきれてない気がする」
+	* の伏線をここで回収する。単なる「財布を落とした」という導入だけだと、これまでの
+	* タケオの物語(操られる→自力で抗う→島を離れる)と繋がりが無かったため、
+	* 「まだ抜けきらない何かの気配を辿ってきた」という、彼自身の続きの物語として書き直した。
+	* 財布のくだりは、タケオらしい締まらないオチとして軽い笑いに残してある。
+	*/
+	// 2026/08/17 追加: ステージ13「スイートポテトの記憶」。
+	// 無口な店員として振る舞っていた彼女が、自分の過去と向き合い、初めて前に出て戦う章。
+	stage13Intro: [
+		{
+			name: "スイートポテト",
+			text: "……ここから先、私のふるさとなの……"
+		},
+		{
+			name: "あなた",
+			text: "スイートポテトの ふるさと……？ どうして今まで 話してくれなかったの？"
+		},
+		{
+			name: "スイートポテト",
+			text: "実はね……私、ここから逃げるために商人になったの。"
+		},
+		{
+			name: "スイートポテト",
+			text: "私ね、あなたみたいに冒険してたの。でも甘さ勝負で負けちゃって……"
+		},
+		{
+			name: "あなた",
+			text: "ごめん……そうだったんだ……"
+		},
+		{
+			name: "スイートポテト",
+			text: "いいの……！ でも私もそろそろ向き合わなくちゃ！"
+		},
+		{
+			name: "スイートポテト",
+			text: "……じゃあ、行きましょう！ あの甘い匂いの奥に！！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "スイートポテトへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "一緒にいこう。ひとりじゃないよ",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "一緒にいこう。ひとりじゃないよ。"
+					}, {
+						name: "スイートポテト",
+						text: "……ありがとう。あなたがいてくれると、心強いわ。"
+					}]
+				},
+				{
+					label: "うん、行こう",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "うん、行こう。"
+					}, {
+						name: "スイートポテト",
+						text: "……うん。甘い匂いの奥まで、付き合ってね。"
+					}]
+				},
+				{
+					label: "甘い匂い、もうしてるよ",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "甘い匂い、もうしてるよ。"
+					}, {
+						name: "スイートポテト",
+						text: "ふふ……鼻がいいのね。……よし、行きましょう！"
+					}]
+				}
+			]
+		})
+	],
+	stage13FloorIntro: [{
+		name: "スイートポテト",
+		text: "たしか……足元の光をたどれば、祭壇に着くはず。"
+	}, {
+		name: "スイートポテト",
+		text: "てきが出たら、私も戦う。ピンチのときは私も頼ってね♪"
+	}],
+	stage13Midpoint: [{
+		name: "スイートポテト",
+		text: "……それにしても最初のころと比べてあなたって本当に強くなったのね……"
+	}, {
+		name: "あなた",
+		text: "ありがとう……！ いっぱい食べたからかな。ふふっ"
+	}],
+	// 2026/12/02 置き換え: 旧「黒蜜の記憶喰らい」→「ダークモンブラン」(スイートポテトの対抗馬・地雷系)。
+	stage13BossIntro: [
+		"夕焼け色の祭壇に、黒とピンクのクリームをまとった影が立っていた。",
+		{
+			name: "ダークモンブラン",
+			text: "やっと来たのね、スイートポテト♪"
+		},
+		{
+			name: "スイートポテト",
+			text: "久しぶりね、モンブラン"
+		},
+		{
+			name: "ダークモンブラン",
+			text: "甘さ勝負の続きよ。あたしの方が甘いって、今度こそ証明してあげるんだから！"
+		},
+		{
+			name: "スイートポテト",
+			text: "ふふ……そうね。あなたがやられるってことね！"
+		},
+		{
+			name: "ダークモンブラン",
+			text: "ほぅ〜？口も達者になったのね〜 まぁいいわ、ここで終わりにしてあげる♪"
+		},
+		{
+			name: "あなた",
+			text: "スイートポテト、一緒に倒そう！ みんなもついてるから！"
+		},
+		"ダークなクリームが渦を巻き、甘い香りを苦い煙へと変えていく。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "ダークモンブランへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "スイートポテトは渡さない！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "スイートポテトは渡さない！"
+					}, {
+						name: "ダークモンブラン",
+						text: "あらあら、守るつもり？ ふふ、かわいい♪"
+					}]
+				},
+				{
+					label: "話し合いで解決できませんか",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "話し合いで解決できませんか。"
+					}, {
+						name: "ダークモンブラン",
+						text: "話し合い？ 甘いわね。あたしは甘いもの専門だけど♪"
+					}]
+				},
+				{
+					label: "モンブラン、おいしそう",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "モンブラン、おいしそう。"
+					}, {
+						name: "ダークモンブラン",
+						text: "あら、褒め言葉？ ……でも食べちゃダメよ♪"
+					}]
+				}
+			]
+		})
+	],
+	stage13BossVictory: [
+		"黒いクリームがほどけ、祭壇にあたたかな光が戻ってくる。",
+		{
+			name: "ダークモンブラン",
+			text: "……うぅ……あたしの方が甘いはずなのに！！"
+		},
+		{
+			name: "スイートポテト",
+			text: "あら？ ここに引きこもって甘さが落ちたんじゃない？"
+		},
+		{
+			name: "ダークモンブラン",
+			text: "……むきーっ！！ チクショー！！！"
+		},
+		"ダークなクリームが消えた。",
+		{
+			name: "あなた",
+			text: "スイートポテト、すごく強かったよ！"
+		},
+		{
+			name: "スイートポテト",
+			text: "……うん。怖かった。でも、ひとりじゃなかったから、最後まで立っていられたの。ありがとう♪"
+		},
+		{
+			name: "スイートポテト",
+			text: "もしよかったら……これからも、あなたたちの旅に同行させて。お店も大事だけど、私の居場所は、もうここだけじゃないから。"
+		}
+	],
+	// 2026/12/03 追加: ダークモンブラン加入後の小さな締めシーン。
+	// ステージ13クリア(スイートポテト正式加入)後、ダークモンブランを仲間にした状態で
+	// ステージ13の村に戻ると、一度だけ流れる(maze-stage13.ts の setupStage13 から呼ぶ)。
+	// 「甘さ勝負」の決着を、勝ち負けではなく「これからも並んで立つ」形で締める。
+	stage13DarkMontBlancReunion: [
+		"── 記憶の島の村。夕焼けの中で、スイートポテトとダークモンブランが並んで立っていた。",
+		{
+			name: "ダークモンブラン",
+			text: "ねえ、スイートポテト。……言っておくけど、甘さ勝負はまだ終わってないんだから。"
+		},
+		{
+			name: "ダークモンブラン",
+			text: "あたしが負けたんじゃないの。今日は、たまたま譲ってあげただけよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "ふふ……うん、知ってる。でも、来てくれて、うれしいよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "私ね……ひとりじゃなかったから、最後まで立っていられたの。今度は、あなたも一緒だよ。"
+		},
+		{
+			name: "ダークモンブラン",
+			text: "……っ。そういうこと言うの、ずるいんだから……！"
+		},
+		{
+			name: "ダークモンブラン",
+			text: "……まあ、いいわ。あんたに勝つその日まで、そばで見張っててあげる♪"
+		},
+		"夕焼け色の空の下、2人の影が、並んで伸びていった。"
+	],
+	// 2026/11/20 追加: 最終章(ステージ14〜16)。食中毒予防の流れ(冷やす→干す→加熱)に重ねた物語。
+	stage14Intro: [
+		{
+			name: "雪国の村人",
+			text: "ひえひえの国へようこそ……と言いたいが、近ごろは寒すぎてな。"
+		},
+		{
+			name: "雪国の村人",
+			text: "「冷やしておけば安心よ」と、キーンとひめが食べ物をぜんぶ氷づけにして回っておる。"
+		},
+		{
+			name: "あなた",
+			text: "冷やせば、食べ物は長持ちするけど……？"
+		},
+		{
+			name: "雪国の村人",
+			text: "うむ。じゃが、みんな眠ったまま目を覚まさんのだ。奥の宮殿を見てきてくれんか。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "雪国の村人への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "宮殿を見てきます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "宮殿を見てきます！"
+					}, {
+						name: "雪国の村人",
+						text: "おお……！ 頼もしい。どうか、みんなを目覚めさせてやってくれ。"
+					}]
+				},
+				{
+					label: "分かりました",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "分かりました。様子を見てきます。"
+					}, {
+						name: "雪国の村人",
+						text: "うむ、頼んだぞ。寒さには気をつけてな。"
+					}]
+				},
+				{
+					label: "雪、冷たいですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "雪、冷たいですね。"
+					}, {
+						name: "雪国の村人",
+						text: "はは。冷たいのは雪だけにしておきたいもんだな。"
+					}]
+				}
+			]
+		})
+	],
+	stage14FloorIntro: ["足元がキンキンに冷えている。吐く息が白い。", {
+		name: "あなた",
+		text: "冷たいものを一気に食べると、あたまがキーンと痛くなるんだよね……。"
+	}],
+	stage14BossIntro: [
+		"氷の宮殿の玉座に、かき氷のドレスをまとった姫が座っていた。",
+		{
+			name: "キーンとひめ",
+			text: "あら、いらっしゃい。冷やしておけば、食べ物は安心でしょう？"
+		},
+		{
+			name: "あなた",
+			text: "冷やしても、菌は死なないって聞いたよ。増えにくくなるだけで……！"
+		},
+		{
+			name: "キーンとひめ",
+			text: "……よく知っているのね。でも、眠らせておけば、誰も困らないわ。"
+		},
+		{
+			name: "キーンとひめ",
+			text: "むかし、この国の食べ物が、ひと晩でぜんぶ傷んでしまったことがあるの。"
+		},
+		{
+			name: "キーンとひめ",
+			text: "もう二度と、誰のお腹も こわさせたくなかった。だから、凍らせたのよ。"
+		},
+		"宮殿じゅうに、キーンと冷たい空気が張りつめる。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "キーンとひめへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "凍らせるだけじゃ、食べ物は救えません",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "凍らせるだけじゃ、食べ物は救えません。"
+					}, {
+						name: "キーンとひめ",
+						text: "……そうね。でも、怖かったの。もう一度、あんな思いはしたくなくて。"
+					}]
+				},
+				{
+					label: "冷やすのは大事です。でも、食べることも大事です",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "冷やすのは大事です。でも、食べることも大事です。"
+					}, {
+						name: "キーンとひめ",
+						text: "……うん。その言葉、少しだけ、心に届いたわ。"
+					}]
+				},
+				{
+					label: "ここ、ちょっと寒いね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "ここ、ちょっと寒いね。"
+					}, {
+						name: "キーンとひめ",
+						text: "ふふ……ごめんなさい。わたしの心みたいに、冷えきってるの。"
+					}]
+				}
+			]
+		})
+	],
+	stage14BossVictory: [
+		"氷のドレスにひびが入り、宮殿にやわらかな光がさしこむ。",
+		{
+			name: "キーンとひめ",
+			text: "キーン……あたまが痛いわ……。冷やすだけじゃ、足りなかったのね……。"
+		},
+		{
+			name: "キーンとひめ",
+			text: "守りたかっただけなのに……みんなを、眠らせてしまっていたなんて。"
+		},
+		{
+			name: "キーンとひめ",
+			text: "この先の砂漠で、高野豆腐将軍が封印の門を守っているわ。あの方が目を覚ましてしまう前に……。"
+		},
+		{
+			name: "あなた",
+			text: "あの方……？ 誰のこと？"
+		},
+		{
+			name: "キーンとひめ",
+			text: "……海の底の……菌の王……。目覚めたら、この島々は……。"
+		},
+		"姫は答えず、氷のかけらになって溶けていった。"
+	],
+	stage15Intro: [
+		{
+			name: "砂漠の旅人",
+			text: "からからの砂漠へようこそ。水は大事に飲むんだぞ。"
+		},
+		{
+			name: "砂漠の旅人",
+			text: "ここでは、食べ物はみんな干して保存する。水気がなければ、傷みにくいからな。"
+		},
+		{
+			name: "あなた",
+			text: "たしかに、干し柿もするめも、日持ちするもんね。"
+		},
+		{
+			name: "砂漠の旅人",
+			text: "ただ、奥の門の将軍だけは別だ。何かを閉じこめるように、ずっと水を拒んでいる……。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "砂漠の旅人への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "門の将軍に話を聞いてきます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "門の将軍に話を聞いてきます！"
+					}, {
+						name: "砂漠の旅人",
+						text: "おお、勇気があるな。水は大事に持っていくんだぞ。"
+					}]
+				},
+				{
+					label: "分かりました",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "分かりました。気をつけて行きます。"
+					}, {
+						name: "砂漠の旅人",
+						text: "うむ。干した食べ物は、日持ちするから持っていきな。"
+					}]
+				},
+				{
+					label: "暑いですね……",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "暑いですね……。"
+					}, {
+						name: "砂漠の旅人",
+						text: "はは。砂漠の暑さは、水のありがたさを教えてくれるのさ。"
+					}]
+				}
+			]
+		})
+	],
+	stage15FloorIntro: ["乾いた風が砂を巻き上げている。ひとつ息をするだけで、のどがからからになる。", {
+		name: "あなた",
+		text: "水がないと、菌は増えられない……だから干すんだね。"
+	}],
+	stage15BossIntro: [
+		"砂の門のまえに、高野豆腐の将軍が仁王立ちしていた。",
+		{
+			name: "高野豆腐将軍",
+			text: "ここは通さぬ。乾かせば、菌は増えぬ。それが、わしの守りじゃ！"
+		},
+		{
+			name: "あなた",
+			text: "増えないだけで、いなくなったわけじゃないよね？"
+		},
+		{
+			name: "高野豆腐将軍",
+			text: "……水さえ与えなければ、永遠に眠り続けるはずだったのだ！"
+		},
+		{
+			name: "高野豆腐将軍",
+			text: "かつて、この門の向こうから 黒い霧が這い出してきた。仲間はみな 傷んで……残ったのは、わしだけだ。"
+		},
+		{
+			name: "高野豆腐将軍",
+			text: "だから水を断った。二度と、あの霧を ふやさぬために！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "高野豆腐将軍への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "水を止めるだけでは、霧は消えません！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "水を止めるだけでは、霧は消えません！"
+					}, {
+						name: "高野豆腐将軍",
+						text: "……若い者の言葉は、耳に痛いな。だが、門は守らねばならぬ！"
+					}]
+				},
+				{
+					label: "水は命です。少しだけ、開けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "水は命です。少しだけ、開けてください。"
+					}, {
+						name: "高野豆腐将軍",
+						text: "命か……。わしも、かつてはそう思っておった。"
+					}]
+				},
+				{
+					label: "高野豆腐、戻すとおいしいよね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "高野豆腐、戻すとおいしいよね。"
+					}, {
+						name: "高野豆腐将軍",
+						text: "な……！ わしを戻す気か！ ……いや、うまいのは認めるが。"
+					}]
+				}
+			]
+		})
+	],
+	stage15BossVictory: [
+		"将軍のからだが、しゅるしゅると水を吸って、ふっくらとやわらかくなる。",
+		{
+			name: "高野豆腐将軍",
+			text: "ひからびたのは、わしのほうだったか……。"
+		},
+		{
+			name: "高野豆腐将軍",
+			text: "水が、こんなにあたたかいものだったとは……思い出したわい。"
+		},
+		{
+			name: "高野豆腐将軍",
+			text: "龍の谷の奥で、ひげ飴の精が最後の封印を守っておる。"
+		},
+		{
+			name: "高野豆腐将軍",
+			text: "菌を本当にやっつけるには、熱が要る。……あとは、おまえたちに託そう。"
+		},
+		"砂の門が、ゆっくりと開いていく。"
+	],
+	stage16Intro: [
+		{
+			name: "谷の見張り番",
+			text: "この谷は、ずっと熱い。あめ細工が溶けないのは、ここが特別な場所だからさ。"
+		},
+		{
+			name: "谷の見張り番",
+			text: "谷の奥には、大昔に「菌の王」を閉じこめた封印がある。熱で、ずっと押さえてきたんだ。"
+		},
+		{
+			name: "あなた",
+			text: "熱で……。加熱すれば、菌はやっつけられるんだね。"
+		},
+		{
+			name: "谷の見張り番",
+			text: "ああ。だが、封印は弱ってきている。最後の守り手が、おまえたちを待っているよ。"
+		},
+		{
+			name: "谷の見張り番",
+			text: "封印が弱るほど、菌の気配は海の底から にじみ出す。島の食べ物が傷みやすくなったのも、そのせいさ。"
+		},
+		{
+			name: "あなた",
+			text: "海の底……。タケオが聞いたっていう声も、きっと……。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "谷の見張り番への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "守り手に会ってきます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "守り手に会ってきます！"
+					}, {
+						name: "谷の見張り番",
+						text: "おお……！ 封印の行く末は、おまえたちにかかっている。頼んだぞ。"
+					}]
+				},
+				{
+					label: "分かりました",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "分かりました。奥へ行ってきます。"
+					}, {
+						name: "谷の見張り番",
+						text: "うむ。熱に気をつけてな。"
+					}]
+				},
+				{
+					label: "あめ、溶けないの不思議だね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "あめ、溶けないの不思議だね。"
+					}, {
+						name: "谷の見張り番",
+						text: "はは。ここは特別な場所さ。……あめ細工、帰りに見ていきな。"
+					}]
+				}
+			]
+		})
+	],
+	stage16FloorIntro: ["赤い灯りが回廊を照らし、金色のあめ細工がきらきらと光る。", {
+		name: "あなた",
+		text: "ここが最後だね。みんなで歩いた旅の、ぜんぶを見せよう！"
+	}],
+	stage16BossIntro: [
+		"谷の最奥で、長いひげを持つ飴の精が待っていた。",
+		{
+			name: "龍のひげ飴の精",
+			text: "ようこそ、龍の谷へ。ここの熱が、ずっと菌王を封じてきたんだ。"
+		},
+		{
+			name: "龍のひげ飴の精",
+			text: "何代も、この谷で 熱を送りつづけてきた。……でも、ひとりきりじゃ、もう支えきれない。"
+		},
+		{
+			name: "龍のひげ飴の精",
+			text: "でも、封印はもう持たない……。おまえたちに任せられるか、試させてもらうよ！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "龍のひげ飴の精への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "封印は、引き継ぎます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "封印は、引き継ぎます！"
+					}, {
+						name: "龍のひげ飴の精",
+						text: "……その言葉、待っていたよ。なら、試させてもらう！"
+					}]
+				},
+				{
+					label: "力を貸してください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "力を貸してください。"
+					}, {
+						name: "龍のひげ飴の精",
+						text: "貸す力は、もう残りわずかだ。だからこそ、試すんだ。"
+					}]
+				},
+				{
+					label: "ひげ、すごいね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "ひげ、すごいね。"
+					}, {
+						name: "龍のひげ飴の精",
+						text: "はは……何代も伸ばしてきたひげだよ。大事にしてるんだ。"
+					}]
+				}
+			]
+		})
+	],
+	stage16BossVictory: [
+		"飴の精のひげが、ふわりとほどけて、光になる。",
+		{
+			name: "龍のひげ飴の精",
+			text: "……合格だ。でも、遅かったかもしれない。"
+		},
+		"谷の奥から、ぶくぶくと、いやな泡の音が聞こえてくる。"
+	],
+	stage16KinPhase1: [
+		{
+			name: "ビブリオ大王",
+			text: "ようやく……封印が、とけた……。"
+		},
+		{
+			name: "ビブリオ大王",
+			text: "われは ビブリオ大王。塩気のある海から生まれ、あっというまに ふえる者……。"
+		},
+		"――ビブリオ大王。それが、ベタベタと広がる この菌の王、「ベタベタ菌王」の 本当の名だった。",
+		{
+			name: "あなた",
+			text: "食べ物を 食中毒の原因になんかさせない！ ここで止める！"
+		},
+		"菌の王が、ベタベタと音を立てて立ちはだかる！"
+	],
+	stage16KinPhase2: [{
+		name: "ベタベタ菌王",
+		text: "ぐぐぐ……ならば、ふえてやる……！ 時間さえあれば、われは無限に……！"
+	}, "ベタベタ菌王は カビを まきちらしながら、谷の奥へ にげだした！"],
+	// 2026/12/02 追加: 追跡パート(mold-chase.ts)で菌王に追いついた時の会話
+	stage16KinPhase2Caught: ["谷の奥で、ようやく 菌王に 追いついた！", "菌王の体が、ぷくぷくとふくらみ、泡をまといはじめた。"],
+	stage16KinPhase3: [
+		{
+			name: "ぷくぷく菌王",
+			text: "まだだ……のこったぬくもりで……！ 熱が足りなければ、われは死なぬ！"
+		},
+		{
+			name: "あなた",
+			text: "だったら、しっかり熱を通すだけだよ！"
+		},
+		"菌王が、のこりびをまとい、怒りに燃えあがる！"
+	],
+	stage16FinalVictory: [
+		"菌王の体が、ぱきぱきとひび割れて、熱に溶けていく。",
+		{
+			name: "のこりび菌王",
+			text: "不覚をとったわい……ぐ……熱に……弱い、のだ……。"
+		},
+		{
+			name: "あなた",
+			text: "食べ物は、きれいに洗って、冷やして、しっかり加熱すれば、ちゃんと安全に食べられるよ。"
+		},
+		"菌王は、さらさらと消えていった。あとには、白くてふわふわしたものが残っている。",
+		{
+			name: "麹の精",
+			text: "ぼくは、いい菌。食べ物をおいしく、ふっくらさせる「発酵」の仲間なんだ。"
+		},
+		{
+			name: "麹の精",
+			text: "悪い菌ばかりじゃないって、わかってくれて、ありがとう。……ぼくも、旅についていっていい？"
+		},
+		{
+			name: "あなた",
+			text: "もちろん！ 一緒に行こう！"
+		},
+		"── 遠く、島のほうで、海の底からにじんでいた気配が、すうっと消えていった。"
+	],
+	// 2026/12/04 追加(eb): ステージ17「最終決戦の間」。ステージ16クリアで解放される最終ステージ。
+	// 菌王の悪事の因果(カニロードを操ったこと、タケオへの黒いしぶき)は、ここで初めて明言する。
+	stage17Intro: [
+		{
+			name: "封印の番人",
+			text: "ここが、最後の封印の間だ。龍の谷の熱で押さえていた菌王が、とうとう目覚めようとしている。"
+		},
+		{
+			name: "封印の番人",
+			text: "近ごろは、島の食べ物も傷みやすくなってな……。封印が弱るたび、菌の気配が海の底からにじみ出していたんだ。"
+		},
+		{
+			name: "封印の番人",
+			text: "タケオに取りつき、カニロードに寄生して操っていた寄生虫……。あれこそ、菌王の仮の姿だったんだ。"
+		},
+		{
+			name: "あなた",
+			text: "黒いしぶきも、カニロードへの命令も……。やっぱり、全部つながっていたんだね。"
+		},
+		{
+			name: "封印の番人",
+			text: "菌王を倒せるのは、熱だけだ。しっかり加熱して、やっつけてくれ。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "封印の番人への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "菌王を倒してきます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "菌王を倒してきます！"
+					}, {
+						name: "封印の番人",
+						text: "……頼もしい言葉だ。熱を忘れるな。しっかり加熱して、やっつけてくれ。"
+					}]
+				},
+				{
+					label: "分かりました",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "分かりました。行ってきます。"
+					}, {
+						name: "封印の番人",
+						text: "うむ。みんなの食べ物を、守ってやってくれ。"
+					}]
+				},
+				{
+					label: "……ちょっと怖いけど、行くよ",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "……ちょっと怖いけど、行くよ。"
+					}, {
+						name: "封印の番人",
+						text: "怖いと思うのは、当たり前だ。それでも進むのが、勇気というものだ。"
+					}]
+				}
+			]
+		})
+	],
+	stage17FloorIntro: ["カビの胞子が、静かに舞っている。壁も床も、緑色のカビに覆われていた。", {
+		name: "あなた",
+		text: "この奥に、菌王がいるんだね……。みんな、気をつけて。"
+	}],
+	stage17BossIntro: [
+		"封印の間。熱で押さえられていたはずの場所に、あの寄生虫が うごめいていた。",
+		{
+			name: "あなた",
+			text: "あの寄生虫……！ タケオに取りついて、カニロードを操っていた、あの寄生虫だ！"
+		},
+		{
+			name: "寄生虫ビブリオ",
+			text: "よくぞ ここまで来た……。船乗りの男の体は、なかなか 心地よかったぞ……。"
+		},
+		{
+			name: "寄生虫ビブリオ",
+			text: "カニの王に寄生して 操るのも、悪くなかった……。"
+		},
+		{
+			name: "寄生虫ビブリオ",
+			text: "だが、勘違いするな。この姿は、われの仮の姿にすぎん……。"
+		},
+		{
+			name: "あなた",
+			text: "仮の姿……？ どういうこと……？"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "寄生虫ビブリオへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "みんなの食べ物を、これ以上傷ませない！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "みんなの食べ物を、これ以上傷ませない！"
+					}, {
+						name: "寄生虫ビブリオ",
+						text: "……面白い。ならば、われの本当の姿で相手をしよう。"
+					}]
+				},
+				{
+					label: "菌王、話を聞いて",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "菌王、話を聞いて。"
+					}, {
+						name: "寄生虫ビブリオ",
+						text: "聞く耳は持たん。だが、力は認めてやろう。"
+					}]
+				},
+				{
+					label: "……お腹、すいてない？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "……お腹、すいてない？"
+					}, {
+						name: "寄生虫ビブリオ",
+						text: "……ふん。最後の晩餐のつもりか。小僧。"
+					}]
+				}
+			]
+		})
+	],
+	// 2026/12/04 追加(eb): 形態変化のときの会話(戦闘中のログに流す。battle-effects.ts の maybeTransformKinKingForm)。
+	stage17FormChange1: [
+		"寄生虫の体が、ベタベタと広がりはじめた！",
+		{
+			name: "ビブリオ大王",
+			text: "ようやく……封印が、とけた……。"
+		},
+		{
+			name: "ビブリオ大王",
+			text: "われは ビブリオ大王。塩気のある海から生まれ、あっというまに ふえる者……。"
+		},
+		{
+			name: "ビブリオ大王",
+			text: "雪の国の食べ物を傷ませたのも、高野豆腐将軍の仲間を傷ませたのも、みな われの菌だ。"
+		},
+		"――ビブリオ大王。それが、ベタベタと広がる この菌の王、「ベタベタ菌王」の 本当の名だった。",
+		{
+			name: "あなた",
+			text: "食べ物を 食中毒の原因になんかさせない！ ここで止める！"
+		}
+	],
+	stage17FormChange2: [
+		{
+			name: "ベタベタ菌王",
+			text: "ぐぐぐ……ならば、ふえてやる……！"
+		},
+		"菌王の体が、ぷくぷくとふくらみ、泡をまといはじめた！",
+		{
+			name: "ぷくぷく菌王",
+			text: "どう料理してやろうかのう……時間さえあれば、われは無限にふえる……！ その姿が、これだ！"
+		}
+	],
+	stage17FormChange3: [
+		{
+			name: "ぷくぷく菌王",
+			text: "まだだ……のこったぬくもりで……！ 熱が足りなければ、われは死なぬ！"
+		},
+		{
+			name: "あなた",
+			text: "だったら、しっかり熱を通すだけだよ！"
+		},
+		"菌王が、のこりびをまとい、怒りに燃えあがる！",
+		{
+			name: "のこりび菌王",
+			text: "年寄りだと甘く見たな？ のこりびとなって、燃えつきるまで 戦ってやる……！"
+		}
+	],
+	/* 2026/11/30 追加: 最後の食卓。ステージ16クリア後、エンディング(スタッフロール)の直前に1回だけ流す(ending.ts の playEndingIfPending)。
+	・旅の目的(うまいもの探し)を回収し、タケオの「胸の疼き」の決着と、4原則(洗う・冷やす・加熱・発酵)を会話で見せる。 */
+	finalFeast: [
+		"── 島の広場に、あたたかい湯気が立ちのぼっていた。",
+		"長いテーブルには、焼きたてのパン、ほかほかのスープ、冷たいフルーツ……みんなが、席についている。",
+		{
+			name: "タケオ",
+			voice: "takeo_143",
+			text: "よう、おかえり！ ……おっと、まずは 手を洗ってこい。ごはんは それからだ！"
+		},
+		{
+			name: "あなた",
+			text: "はーい！ ちゃんと洗ってきたよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "お肉も お魚も、中まで しっかり 火を通したわ。安心して 食べてね。"
+		},
+		{
+			name: "スイートポテト",
+			text: "デザートは、冷やしておいたわ。おそとに 置きっぱなしは、ダメだものね。"
+		},
+		{
+			name: "ダークモンブラン",
+			text: "あたしの渾身のモンブランも、並べておいたわ。……甘さなら、今日だけは みんなに分けてあげる♪"
+		},
+		{
+			name: "麹の精",
+			text: "ぼくのは、じっくり発酵させた おみそのスープだよ。いい菌の ごちそうさ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_144",
+			text: "……ところでよ。ずっと胸の奥が疼いてたのが、ぴたりと止んでるんだ。おまえらが、やってくれたんだな。"
+		},
+		{
+			name: "あなた",
+			text: "みんなが 力を貸してくれたからだよ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_145",
+			text: "……へへっ。ほら、冷めないうちに 食え食え！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "タケオへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "みんなで食べるごはんが、一番のごちそうだね",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "みんなで食べるごはんが、一番のごちそうだね。"
+					}, {
+						name: "タケオ",
+						voice: "takeo_163",
+						text: "……へへっ。お前さん、いいこと言うじゃねえか。ほら、食え食え！"
+					}]
+				},
+				{
+					label: "いただきます！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "いただきます！"
+					}, {
+						name: "タケオ",
+						voice: "takeo_164",
+						text: "おう！ 冷めないうちに、たんと食え！"
+					}]
+				},
+				{
+					label: "おかわり、ありますか？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "おかわり、ありますか？"
+					}, {
+						name: "タケオ",
+						voice: "takeo_165",
+						text: "はっはっは！ あるに決まってるだろ。今日は無礼講だ！"
+					}]
+				}
+			]
+		}),
+		"── みんなで、手を合わせて。「いただきます！」",
+		{
+			name: "あなた",
+			text: "うまいものを探して来たけど……いちばんのごちそうは、みんなで食べる ごはんだったね。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_146",
+			text: "港の船は、食料も つんで、いつでも 出発できる。……まあ、もう少しだけ、ここで 食っていこうぜ。"
+		},
+		"湯気の向こうで、島の夕日が、ゆっくりと 海にとけていった。"
+	],
+	/* 2026/12/08 追加(全図鑑達成報酬): つかまえられる種を全部集めて島へ戻ったときのお祝いシーン。
+	報酬は強さではなく記念(黄金の図鑑台・称号)なので、その受け渡しを会話で見せる。 */
+	dexCompleteCelebration: [
+		"── 島に戻ると、スイートポテトがずかんをのぞきこんで、目を丸くしていた。",
+		{
+			name: "スイートポテト",
+			text: "ねえ、見て！ ずかんのページ、ぜんぶ埋まってるわ！ つかまえられる子は、みんな仲間になったのね！"
+		},
+		{
+			name: "タケオ",
+			text: "ほほう……海の向こうから山の奥まで、よくもまあ集めきったな。立派なもんだ。"
+		},
+		{
+			choiceTitle: "お祝いへの へんじ",
+			choicePrompt: "なんて答える？",
+			choice: [
+				{
+					label: "みんなのおかげです",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "みんなが力を貸してくれたから、ここまで来られました。ありがとうございます。"
+					}, {
+						name: "タケオ",
+						text: "……かたじけない。お前さんの旅は、みんなの旅でもあったんだな。"
+					}]
+				},
+				{
+					label: "やったー！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "やったー！ ぜんぶ集まったー！"
+					}, {
+						name: "スイートポテト",
+						text: "ふふっ、いい笑顔！ 今日はお祝いに、とっておきのごはんにしましょうね。"
+					}]
+				},
+				{
+					label: "まだまだ集めます！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "まだまだ集めます！ ……あれ、もう全部でした。"
+					}, {
+						name: "タケオ",
+						text: "はっはっは！ その意気だ。集める楽しみは、まだまだ終わらんぞ。"
+					}]
+				}
+			]
+		},
+		{
+			name: "スイートポテト",
+			text: "記念に、黄金の図鑑台を用意したの。島に飾って調べると、旅の曲が聴けるわよ。"
+		},
+		{
+			name: "タケオ",
+			text: "今日からお前さんは「図鑑マスター」だ。……ほら、冷めないうちに食え食え！"
+		},
+		"── ずかんの表紙に、金色の星が きらりと光った。"
+	],
+	// 2026/12/11 追加: タケオが島にもパーティにもいない状態で図鑑が完成した場合は、
+	// いないタケオに祝わせず、島の案内役のスイートポテトだけでお祝いする。
+	dexCompleteCelebrationTakeoAway: [
+		"── 島に戻ると、スイートポテトがずかんをのぞきこんで、目を丸くしていた。",
+		{
+			name: "スイートポテト",
+			text: "ねえ、見て！ ずかんのページ、ぜんぶ埋まってるわ！ つかまえられる子は、みんな仲間になったのね！"
+		},
+		{
+			name: "スイートポテト",
+			text: "海の向こうから山の奥まで、よく集めきったね。ほんとうに立派だよ。"
+		},
+		{
+			choiceTitle: "お祝いへの へんじ",
+			choicePrompt: "なんて答える？",
+			choice: [
+				{
+					label: "みんなのおかげです",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "みんなが力を貸してくれたから、ここまで来られました。ありがとうございます。"
+					}, {
+						name: "スイートポテト",
+						text: "……うん。この旅は、みんなの旅でもあったんだね。"
+					}]
+				},
+				{
+					label: "やったー！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "やったー！ ぜんぶ集まったー！"
+					}, {
+						name: "スイートポテト",
+						text: "ふふっ、いい笑顔！ 今日はお祝いに、とっておきのごはんにしましょうね。"
+					}]
+				},
+				{
+					label: "まだまだ集めます！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "まだまだ集めます！ ……あれ、もう全部でした。"
+					}, {
+						name: "スイートポテト",
+						text: "ふふ、その意気だね。集める楽しみは、まだまだ終わらないよ。"
+					}]
+				}
+			]
+		},
+		{
+			name: "スイートポテト",
+			text: "記念に、黄金の図鑑台を用意したの。島に飾って調べると、旅の曲が聴けるわよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "今日からあなたは「図鑑マスター」だね。……ほら、冷めないうちに食べよう！"
+		},
+		"── ずかんの表紙に、金色の星が きらりと光った。"
+	],
+	// 2026/11/21 追加: イベント第1章「カビた難破船」(ステージ番号101)。テーマは「もったいない」と食べ物のカビ。
+	stage101FloorIntro: [
+		"難破船の中は、ぬるくて湿っぽい。あちこちに青緑のカビがはえている。",
+		{
+			name: "あなた",
+			text: "カビは、見える所だけじゃない。根っこが奥まで入りこんでるんだよね……。"
+		},
+		"食べ残されて、忘れられた食べ物たちが、じっとこちらを見ている気がする。"
+	],
+	stage101BossIntro: [
+		"船長室の扉を開けると、巨大なカビのかたまりが、椅子にふんぞり返っていた。",
+		{
+			name: "カビカビ船長",
+			text: "ようこそ、ワシの船へ。……おまえも、食べ残して、忘れた口か？"
+		},
+		{
+			name: "あなた",
+			text: "ちがう！ 食べ物をムダにしたくなくて、ここまで来たんだ！"
+		},
+		{
+			name: "カビカビ船長",
+			text: "ワシらは、食べてもらえず、忘れられ、カビた者の船だ。今さら、遅いわ！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "カビカビ船長への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "食べ残しを忘れたりしません！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "食べ残しを忘れたりしません！"
+					}, {
+						name: "カビカビ船長",
+						text: "ほう……口だけじゃねえことを、見せてみろ！"
+					}]
+				},
+				{
+					label: "カビの生えた食べ物は、食べられません",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "カビの生えた食べ物は、食べられません。"
+					}, {
+						name: "カビカビ船長",
+						text: "知っておる！ だからこそ、忘れるなと言っておるのだ！"
+					}]
+				},
+				{
+					label: "船、かっこいいですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "船、かっこいいですね。"
+					}, {
+						name: "カビカビ船長",
+						text: "ワシの船を褒めるとは……目が高い。だが勝負は勝負だ！"
+					}]
+				}
+			]
+		})
+	],
+	stage101BossVictory: [
+		{
+			name: "カビカビ船長",
+			text: "ぐ……ワシらも、食べてほしかっただけなのに……。"
+		},
+		{
+			name: "あなた",
+			text: "傷む前に食べる。とっておくなら、冷やす・干す・ぴっちり包む。"
+		},
+		{
+			name: "あなた",
+			text: "それでもカビが見えたら、もったいなくても、食べるのはあきらめるんだ。根は奥まで入っているから。"
+		},
+		"船長の体から、青緑のカビが、さらさらと消えていく。"
+	],
+	stage101FinalVictory: [
+		"船のおくから、きれいな源泉の水が、こんこんとわき出した。",
+		"水の中から、青い筋のはいった黄色いかたまりが、ぴょこんと顔を出した。",
+		{
+			name: "ブルーチーズの精",
+			text: "ぼくもカビの仲間だけど、ブルーチーズは、ちゃんと育てた「いいカビ」なんだ。おいしいカビも、いるんだよ。"
+		},
+		{
+			name: "ブルーチーズの精",
+			text: "食べ物をむだにしない、あなたと一緒に行きたいな。"
+		},
+		{
+			name: "あなた",
+			text: "もちろん！ よろしくね！"
+		}
+	],
+	// 2026/11/21 追加: イベント第2章「忘れられた倉庫」(ステージ番号102)。テーマは「賞味期限と消費期限のちがい」。
+	stage102FloorIntro: ["倉庫の中は、ひんやり薄暗い。棚という棚に、期限の切れた食べ物がずらりと並んでいる。", {
+		name: "あなた",
+		text: "「期限切れ」って、ぜんぶが食べられないわけじゃないんだよね？ でも、おべんとうみたいなのは、あぶない……。"
+	}],
+	stage102BossIntro: [
+		"事務室の机の奥で、ダンボール箱の大佐が、帳面を片手にふんぞり返っていた。",
+		{
+			name: "たな卸し大佐",
+			text: "ようこそ、ワシの倉庫へ。ここの食べ物は、ぜんぶ「期限切れ」だ。……捨てるべきか、食べるべきか、おまえに見分けられるか？"
+		},
+		{
+			name: "あなた",
+			text: "「賞味期限」は、おいしく食べられる目安。「消費期限」は、安全に食べられる期限だよ。"
+		},
+		{
+			name: "たな卸し大佐",
+			text: "ほう、よく知っておる。だが、知っているだけで、守れるかな！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "たな卸し大佐への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "期限を見て、むだにしません！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "期限を見て、むだにしません！"
+					}, {
+						name: "たな卸し大佐",
+						text: "よし、その心意気だ！ だが実践できるかな！"
+					}]
+				},
+				{
+					label: "見分け方、教えてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "見分け方、教えてください。"
+					}, {
+						name: "たな卸し大佐",
+						text: "教えるのは簡単だ。守るのが難しいのだ！"
+					}]
+				},
+				{
+					label: "スタンプ、かわいいですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "スタンプ、かわいいですね。"
+					}, {
+						name: "たな卸し大佐",
+						text: "か、かわいいだと！？ これは威厳のスタンプだ！"
+					}]
+				}
+			]
+		})
+	],
+	stage102BossVictory: [
+		{
+			name: "たな卸し大佐",
+			text: "ワシは……期限を見ずに、しまいこんだだけだった……。"
+		},
+		{
+			name: "あなた",
+			text: "缶づめや卵みたいな「賞味期限」のものは、きちんと保存していれば、期限が少しすぎても食べられることがあるんだ。見た目やにおいで、よく確かめてね。"
+		},
+		{
+			name: "あなた",
+			text: "でも、おべんとうみたいな「消費期限」のものは、過ぎたら食べない。それに、開けたものは、期限にかかわらず早めに食べるのがいちばん！"
+		},
+		"大佐の手から、赤い「期限切れ」のスタンプが、ころんと落ちた。"
+	],
+	// 2026/12/09 追加(会話選択肢の拡大): イベント105ボスの登場会話を新設し、返事を3トーンで選ぶ
+	stage105BossIntro: [
+		"海溝の最奥で、大きな目が こちらを見ていた。",
+		{
+			name: "ギョロリ大王",
+			text: "魚を食べる者が、ここまで来たか……"
+		},
+		{
+			name: "あなた",
+			text: "ギョロリ大王……！"
+		},
+		{
+			name: "ギョロリ大王",
+			text: "ワシら魚は、食べられるために生きているのではない。むだにされるために、なおさらだ"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "ギョロリ大王への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "魚を大切に食べます。むだにはしません！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "魚を大切に食べます。むだにはしません！"
+					}, {
+						name: "ギョロリ大王",
+						text: "……その言葉、本当か試してやろう！"
+					}]
+				},
+				{
+					label: "タケオが魚を集めすぎました。ごめんなさい",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "タケオが魚を集めすぎました。ごめんなさい。"
+					}, {
+						name: "ギョロリ大王",
+						text: "謝る心は認める。だが、うらみは力で鎮めてみせよ！"
+					}]
+				},
+				{
+					label: "目、大きいですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "目、大きいですね。"
+					}, {
+						name: "ギョロリ大王",
+						text: "ワシの目は、魚たちのうらみを見続けてきた目だ！ ……褒めても鎮まらんぞ"
+					}]
+				}
+			]
+		})
+	],
+	// 2026/12/08 追加: イベント「魚のうらみ」(105)。タケオに魚をあげすぎると解放される
+	stage105FinalVictory: [
+		"ギョロリ大王は、大きな目を 細めて 静かになった。魚たちの うらみも、波と一緒に 引いていく。",
+		{
+			name: "ギョロリ大王",
+			text: "……魚を 大切に 食べるなら、うらみは しない。むだに しないでくれよ。"
+		},
+		{
+			name: "あなた",
+			text: "うん。いただきます、の気持ちを 忘れないよ。"
+		}
+	],
+	stage102FinalVictory: [
+		"倉庫のおくから、赤くてしわしわの小さな精が、ころころと転がってきた。",
+		{
+			name: "梅干しの精",
+			text: "わたしは梅干し。塩と時間で、長持ちする。昔の人の、保存の知恵だよ。"
+		},
+		{
+			name: "梅干しの精",
+			text: "期限をちゃんと見て、むだにしないあなたと、一緒に行きたいな。"
+		},
+		{
+			name: "あなた",
+			text: "もちろん！ よろしくね！"
+		}
+	],
+	// 2026/12/03 追加: イベント第3章「おかし工房の市場」(ステージ番号103)。テーマは焼きたての香りと、作りたてのおいしさ。
+	// 2026/12/04 変更(専用化): ボスをステージ8の将軍から専用の「ねむたげフランスパン元帥」へ差し替え、ボス登場会話を追加。
+	stage103BossIntro: [
+		"工房の大窯の前で、ひときわ大きなフランスパンが、勲章を光らせて寝そべっていた。",
+		{
+			name: "ねむたげフランスパン元帥",
+			text: "ふぁぁ……市場の香りは、この元帥が守っている。焼きたての香りを、そう簡単には渡さんぞ……ねむいけど。"
+		},
+		{
+			name: "あなた",
+			text: "将軍より偉い人なんだ！ でも、香りはみんなのものだよ！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "ねむたげフランスパン元帥への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "市場の香りは、みんなのものです！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "市場の香りは、みんなのものです！"
+					}, {
+						name: "ねむたげフランスパン元帥",
+						text: "ふぁ……威勢がいいねぇ。じゃあ、香りを守る力、見せてくれ……。"
+					}]
+				},
+				{
+					label: "香りを分けてください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "香りを 分けてください。"
+					}, {
+						name: "ねむたげフランスパン元帥",
+						text: "ん〜……勝ったら、分けてあげる……たぶん……。"
+					}]
+				},
+				{
+					label: "元帥も眠そうですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "元帥も眠そうですね。"
+					}, {
+						name: "ねむたげフランスパン元帥",
+						text: "ふぁぁ……眠いのは、焼きたての香りのせいだよ……。"
+					}]
+				}
+			]
+		})
+	],
+	stage103FinalVictory: [
+		"大窯の火が静まり、工房いっぱいに甘い香りが広がった。",
+		{
+			name: "ねむたげフランスパン元帥",
+			text: "ふぁぁ……よく焼けたな、君は。ボクの香りは、もう君のものだ。"
+		},
+		{
+			name: "マカロンの精",
+			text: "元帥さまが認めた人なんて、初めて見た！ あたし、屋台のマカロンの精。あなたの旅に ついていきたいな！"
+		},
+		{
+			name: "あなた",
+			text: "ありがとう！ この香り、みんなにも届けるね！"
+		}
+	],
+	// 2026/11/25 追加: イベント第4章「星くず宇宙ステーション」。テーマは保存と温度管理。
+	// 2026/12/04 変更(専用化): ボスをステージ6のうに大王から専用の「冷凍庫の番人」へ差し替え。
+	stage104FloorIntro: [
+		"ドッキングゲートを抜けると、青白い床に星の光が流れていた。",
+		{
+			name: "あなた",
+			text: "ここは食べ物を宇宙まで運ぶステーションみたい。冷たくして、しっかり包んでいるんだね。"
+		},
+		"管制室の奥、冷凍庫の扉の前で、霜をまとった大きな番人がこちらを見つめている。"
+	],
+	stage104BossIntro: [
+		"中央管制室の冷凍庫の前では、霜の冠をかぶった番人が、扉を守るように立っていた。",
+		{
+			name: "冷凍庫の番人",
+			text: "この冷凍庫は、わたしが守る。凍らせれば、食べ物は永遠に新鮮なはず……開けることは許さん！"
+		},
+		{
+			name: "あなた",
+			text: "冷やすと長持ちするけど、止まるのは「増えること」だけ。早く食べることも大事なんだよ！"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "冷凍庫の番人への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "凍らせるだけでは、食べ物は救えません！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "凍らせるだけでは、食べ物は救えません！"
+					}, {
+						name: "冷凍庫の番人",
+						text: "……何を言う。凍らせれば、永遠に新鮮なはずだ！"
+					}]
+				},
+				{
+					label: "冷やすのは大事です。でも、食べることも",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "冷やすのは大事です。でも、食べることも。"
+					}, {
+						name: "冷凍庫の番人",
+						text: "食べる……。忘れていた言葉だ。だが、開けることは許さん！"
+					}]
+				},
+				{
+					label: "冷凍庫、寒そう",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "冷凍庫、寒そう。"
+					}, {
+						name: "冷凍庫の番人",
+						text: "寒いのは、守る者の宿命だ。……震えてなどいない。"
+					}]
+				}
+			]
+		})
+	],
+	stage104BossVictory: [
+		{
+			name: "冷凍庫の番人",
+			text: "凍らせるだけでは、時間を止められぬのか……。"
+		},
+		{
+			name: "あなた",
+			text: "保存するときは、表示を確認して、温度を守って、できるだけ早く食べようね。"
+		},
+		"宇宙ステーションの警告ランプが、やさしい青に変わった。"
+	],
+	stage104FinalVictory: [
+		"管制室の保管庫から、きらきら光る保存食のカプセルが転がってきた。",
+		{
+			name: "シャーベットの精",
+			text: "番人さんをとめた人、すごい！ あたし、冷凍庫生まれのシャーベットの精。冷たいお菓子のことなら任せて。ついていっていい？"
+		},
+		{
+			name: "あなた",
+			text: "うん、ついてきて！ 星の旅も楽しいけれど、食べ物は時間と温度を忘れないのがいちばんだね。"
+		},
+		"ステーションの窓いっぱいに、青い星くずが流れていった。"
+	],
+	stage12TakeoReunion: [
+		{
+			name: "？？？",
+			voice: "takeo_150",
+			text: "……よお。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_127",
+			text: "ひさしぶりだな。……って、そんな驚いた顔すんなよ。"
+		},
+		{
+			name: "あなた",
+			text: "タケオ！？ ほ、ほんとに 戻ってきてくれたの！？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_128",
+			text: "おう。「絶対 また会おう」って 言ったろ？ 約束は 守る主義でな。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_129",
+			text: "……つっても、まだ 本調子ってわけでも ないんだけどな。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_130",
+			text: "頭の奥に、まだ 何かひっかかってる感じが 抜けなくてよ。その気配を たどってきたら、この森に行き着いたんだ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_131",
+			text: "気配の出どころは、海の底の……ずっと深いところだ。ここは、その通り道にすぎねぇ気がする。"
+		},
+		{
+			name: "あなた",
+			text: "じゃあ、この森の奥に……まだ タケオを 苦しめてるものが いるかもしれないってこと？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_132",
+			text: "……たぶんな。だから 今度は、ちゃんと 自分の足で 決着つけに来た。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_133",
+			text: "あー……それと、締まらねぇ話だが、このへんで 財布も落としてる気がするんだよな。"
+		},
+		{
+			name: "あなた",
+			text: "もう……ふふっ、タケオさんらしいや。"
+		},
+		{
+			name: "あなた",
+			text: "手伝うからね！ 今度は こっちが、タケオを 守る番だから。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_134",
+			text: "ヘヘッ、頼もしくなったじゃねぇか。……よし、行くぞ。"
+		},
+		{
+			name: "あなた",
+			text: "……あれ、いま 木の向こうで、黒いのが うごめいたような……"
+		},
+		"木々のすきまから、なにかの視線を感じる……"
+	],
+	/**
+	* 2026/08/16 追加: 部屋1(松明の間)の壁の古い文字を見た直後、タケオが反応する一言。
+	* ここで「彼がこの森に呼ばれる理由がある」ことをもう一段はっきりさせる。
+	*/
+	stage12Room1TakeoUnease: [{
+		name: "タケオ",
+		voice: "takeo_121",
+		text: "……この文字、なんでか 見覚えがある気がするな。うまく 思い出せねぇけど。"
+	}],
+	/**
+	* 2026/08/16 追加: 部屋2(落ち葉の回廊)入口。既存の「なんだかいやな予感」に、
+	* カニロード戦(stage9)の経験と結びつく一言を足し、恐怖の正体をぼんやり示唆する。
+	*/
+	stage12Room2TakeoDread: [{
+		name: "タケオ",
+		voice: "takeo_122",
+		text: "……って財布はどこだ？"
+	}],
+	/**
+	* 2026/08/16 追加: ステージ12ボス「マロンライダー」戦前。getBossIntroLines(12)経由で
+	* enemy.isBoss===trueのタイミングに自動で呼ばれる(battle-ui.js側の既存の仕組みをそのまま利用)。
+	* タケオを蝕んでいたものの正体(の一端)として位置づける。
+	*/
+	stage12BossIntro: [
+		"森の一番奥、木々さえも寄りつかない 暗い空き地に、けものに乗った 小さな影があった。",
+		{
+			name: "タケオ",
+			voice: "takeo_135",
+			text: "……こいつだ！財布を持っているのはこいつだ！"
+		},
+		{
+			name: "マロンライダー",
+			text: "……なんだ！？このガマガエルのイカした財布は俺様のだ！！！"
+		},
+		{
+			name: "あなた",
+			text: "タケオの財布を返せ！"
+		},
+		{
+			name: "マロンライダー",
+			text: "うるせぇ！この財布は拾った俺様の戦利品だ！返してほしけりゃ、力ずくで奪ってみろ！！！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_136",
+			text: "悪いが力ずくでも返してもらうぞ！"
+		},
+		(
+		// 2026/12/10 追加: タケオが支援役として一緒に戦う流れに合わせた一言(無音配線・撮り直し台本へ追記済み)
+		{
+			name: "タケオ",
+			voice: "takeo_177",
+			text: "俺も一緒に戦う！ 傷ついたらおべんとうを出すから、遠慮すんな！"
+		}),
+		"マロンライダーの乗った けものが、うなり声とともに 身がまえた。",
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "マロンライダーへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "財布を返せ！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "タケオの財布を返せ！"
+					}, {
+						name: "マロンライダー",
+						text: "へっ、言うじゃねえか。奪ってみろ！"
+					}]
+				},
+				{
+					label: "拾ったものは返してください",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "拾ったものは 返してください。"
+					}, {
+						name: "マロンライダー",
+						text: "うるせぇ！ 拾ったもんは俺の戦利品だ！"
+					}]
+				},
+				{
+					label: "その財布、似合ってないよ",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "その財布、似合ってないよ。"
+					}, {
+						name: "マロンライダー",
+						text: "な、なんだと！？ ガマガエルの財布は渋いだろ！"
+					}]
+				}
+			]
+		})
+	],
+	/**
+	* 2026/08/16 追加: ステージ12ボス撃破後。getBossVictoryLines(12)経由で自動再生。
+	* タケオの「頭の奥のひっかかり」が晴れる=物語上の彼の一区切りとして着地させ、
+	* ついでに「財布」のオチも回収する(マロンライダーの乗る けものの足元に落ちていた、という軽いギャグ)。
+	*/
+	stage12BossVictory: [
+		"マロンライダーの姿が、煙のように 薄れて 消えていく。",
+		"足元の落ち葉をかき分けると、すっかり色あせた 古い財布が 転がっていた。",
+		{
+			name: "タケオ",
+			voice: "takeo_137",
+			text: "お、おおっ！？ やっぱり俺の財布だったか……。"
+		},
+		{
+			name: "あなた",
+			text: "ふふっ"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_138",
+			text: "……ただ、頭の奥の ひっかかりは、まだ 消えちゃいない。気配の 出どころは、この森じゃ なかったみたいだ。"
+		},
+		{
+			name: "あなた",
+			text: "そっか……。でも、今度は ひとりじゃ ないよ。決着は、みんなで つけよう。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_139",
+			text: "悪い、悪い。……よし！ これで 心置きなく、また 一緒に 旅ができるな。"
+		},
+		{
+			name: "あなた",
+			text: "うん！ また よろしくね、タケオ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_140",
+			text: "……決めた。これからは お前たちの仲間として、最後まで ついていくぜ。"
+		},
+		(
+		// 2026/12/10 追加: 一緒に戦ったことへの一言(無音配線・撮り直し台本へ追記済み)
+		{
+			name: "タケオ",
+			voice: "takeo_178",
+			text: "おべんとう、役に立ったか？ ……一緒に戦えて、よかったぜ。"
+		}),
+		{
+			name: "システム",
+			text: "タケオが なかまに くわわった！"
+		}
+	],
+	/* -------------------------------------------------------
+	タケオさん (島の案内役NPC。2026/07/26 追加)
+	見た目は気のいい漁師のおじさんだが、将来ボスになる予定なので
+	ヒントの端々に「何か知っていそうな」含みを少しずつ混ぜてある。
+	------------------------------------------------------- */
+	// 2026/08/13 全面改訂: オープニングの「？？？」と初対面する場面。船が出せない理由と、
+	// ステージ1限定でタケオが一時的に同行することを、ここでまとめて説明する。
+	takeoFirstMeeting: [
+		{
+			name: "？？？",
+			voice: "takeo_149",
+			text: "そういえば あんたに 自己紹介してなかったな。おれは タケオ！"
+		},
+		{
+			name: "あなた",
+			text: "はじめまして！ うまいものを探して旅してたんだけど、嵐で船が……流れ着いちゃって。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_001",
+			text: "そりゃ災難だったな。……で、さっき 船に行こうとしてただろ？ あの船は ちゃんと動くんだが……いま 出発するのは ムリだ！"
+		},
+		{
+			name: "あなた",
+			text: "えっ！？ 動くのに、どうしてですか？"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_002",
+			text: "この島、食べ物がぜんぜん無いんだよ！ 腹がへっては 戦ができぬ、ってな。"
+		},
+		{
+			name: "あなた",
+			text: "そ、それは大変だ……！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_003",
+			text: "……ただ、この島に来たばかりの お前を 一人でいかせるのは 心配だな。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_004",
+			text: "よし！ 最初は 俺もついていこう！"
+		},
+		{
+			name: "あなた",
+			text: "本当ですか！？"
+		},
+		(
+		// 2026/12/06: 「弁当につめる」改名で文言変更。takeo_005/006 は再録音まで voice.ts 側で無音
+		{
+			name: "タケオ",
+			voice: "takeo_005",
+			text: "おう！ 大丈夫だ！ 食べ物を 弁当につめて仲間にもできるからな！"
+		}),
+		{
+			name: "タケオ",
+			voice: "takeo_006",
+			text: "まずは そこらの森か海で、食べ物になる生き物を 弁当につめてみようぜ！"
+		}
+	],
+	takeoHintsEarly: [
+		[{
+			name: "タケオ",
+			voice: "takeo_021",
+			text: "ケーキのしまの奥に、あまいもんがありそうだな"
+		}],
+		[{
+			name: "タケオ",
+			voice: "takeo_022",
+			text: "宝箱は奥の方に隠れとることが多い。よう探すんだぞ。"
+		}],
+		[{
+			name: "タケオ",
+			voice: "takeo_023",
+			text: "安心しな！最初は俺がついていくからな！"
+		}],
+		[{
+			name: "タケオ",
+			voice: "takeo_024",
+			text: "なかまが増えたら、パーティの並び順も見直してみるといいぞ。"
+		}]
+	],
+	takeoHintsMid: [[{
+		name: "タケオ",
+		voice: "takeo_025",
+		text: "わがしのしまにも 渡れるようになったか。気をつけて行くんだぞ。"
+	}]],
+	takeoHintsLate: [
+		[{
+			name: "タケオ",
+			voice: "takeo_026",
+			text: "ここまで来るとは、たいしたもんだ。"
+		}],
+		[{
+			name: "タケオ",
+			voice: "takeo_027",
+			text: "お前になら、話してもいいかもしれんな。いや……まだ早いか。まぁ話すことも特にないがな"
+		}],
+		[{
+			name: "タケオ",
+			voice: "takeo_028",
+			text: "海の底には、まだ誰も知らんことが 眠っておるものだ。"
+		}]
+	],
+	// 2026/12/03 追加: ムキムキマン(船の整備士)の会話。タケオが紹介する(初回のみ)。
+	// mukimukiIntroTakeo: タケオが島にいるときの紹介。mukimukiIntroSelf: タケオが島を
+	// 離れたあと(ステージ4の後日談のあと)の自己紹介。mukimukiBeforeTakeo: タケオに
+	// まだ会っていないときに話しかけた場合(フラグは立てず、タケオの紹介は後日に残す)。
+	mukimukiIntroTakeo: [
+		{
+			name: "タケオ",
+			voice: "takeo_077",
+			text: "あ、紹介するよ。こいつが船の整備士、ムキムキマンだ！"
+		},
+		{
+			name: "ムキムキマン",
+			text: "おう！ 俺がムキムキマンだ！ この船の面倒は 俺にまかせな！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_078",
+			text: "船のことなら、あいつに聞けば間違いない。……筋肉のことは聞くなよ？"
+		},
+		{
+			name: "ムキムキマン",
+			text: "筋肉のことも聞いていいぞ！ 船も筋肉も、磨けば光るんだ！"
+		}
+	],
+	mukimukiIntroSelf: [{
+		name: "ムキムキマン",
+		text: "おう、新入りか。俺はムキムキマン。船の整備士だ！"
+	}, {
+		name: "ムキムキマン",
+		text: "この船の面倒は俺が見てる。タケオは今いないが、船のことなら俺に聞け！"
+	}],
+	mukimukiBeforeTakeo: [{
+		name: "ムキムキマン",
+		text: "おう、新入りか。俺はムキムキマン。船の整備士だ！"
+	}, {
+		name: "ムキムキマン",
+		text: "タケオにまだ会ってないのか？ まずはあいつに話を聞くんだな。船のことは、そのあと俺に聞け！"
+	}],
+	mukimukiLines: [
+		[{
+			name: "ムキムキマン",
+			text: "船の調子はバッチリだ！ ……たまに、きしむ音がするのが気になるがな。"
+		}],
+		[{
+			name: "ムキムキマン",
+			text: "筋肉は裏切らない。船も同じだ。毎日磨いてりゃ、嵐だってへっちゃらさ！"
+		}],
+		[{
+			name: "ムキムキマン",
+			text: "この船、けっこう古いんだ。でもな、俺の手にかかれば まだまだ現役だぜ！"
+		}],
+		[{
+			name: "ムキムキマン",
+			text: "島が広がったら、もっといい船着き場を作ってやるよ。……そのうちな。"
+		}],
+		[{
+			name: "ムキムキマン",
+			text: "タケオとは長い付き合いだ。あいつ、昔はもっとムキムキだったんだぜ？"
+		}]
+	],
+	// きなこNPCの会話は 2026/12/08 のNPC撤去で削除した(レシピはタケオ経由)。
+	// 2026/12/03 追加: 島の拡張D(ムキムキマンに2000G払って島を広げる)。
+	mukimukiExpansionOffer: [{
+		name: "ムキムキマン",
+		text: "おう！ ちょうどいいところに来たな。島をもっと広げたくないか？"
+	}, {
+		name: "ムキムキマン",
+		text: "俺の腕にかかれば、島の外側を 2000コイン で広げてやれるぜ！ 新しいデコスポットも増えるぞ！"
+	}],
+	mukimukiExpansionBuilding: [{
+		name: "ムキムキマン",
+		text: "よーし、まかせとけ！ 今から工事を始めるぞ！"
+	}, {
+		name: "ムキムキマン",
+		text: "（ガンガン！ ドンドン！）……おう、見てろよ。島が広がるぞ！"
+	}],
+	mukimukiExpansionDone: [
+		{
+			name: "ムキムキマン",
+			text: "完成だ！ 島が広がったぞ！"
+		},
+		{
+			name: "ムキムキマン",
+			text: "外側に新しいデコスポットが3か所できた。好きな家具を置いてみな！"
+		},
+		{
+			name: "ムキムキマン",
+			text: "ついでに船も整備しといたぜ。帆を大きくして、旗も立派なのに替えたからな！"
+		}
+	],
+	// 2026/12/03 追加(da): ムキムキマンの仲間化ルート。タンパク質の仲間10体を
+	// 全員集めたら1対1のボス戦に挑戦でき、勝つと仲間になる。
+	// %MISSING% は話しかけ側で未収集のタンパク質仲間の名前に置換する。
+	mukimukiProteinHint: [
+		{
+			name: "ムキムキマン",
+			text: "おう、聞いたか？ 俺はな、たんぱく質の仲間を10体そろえたヤツとだけ、勝負するんだ。"
+		},
+		{
+			name: "ムキムキマン",
+			text: "あと %MISSING% が足りねえな。そいつらを仲間にして、また来い！"
+		},
+		{
+			name: "ムキムキマン",
+			text: "たんぱく質の仲間ってのは、カニマンやハンバーグ小僧みたいな、筋肉のもとになるヤツらだぜ。"
+		}
+	],
+	mukimukiChallengeOffer: [
+		{
+			name: "ムキムキマン",
+			text: "おお……！ たんぱく質の仲間10体、全部そろえたな！"
+		},
+		{
+			name: "ムキムキマン",
+			text: "約束だ。俺と1対1で勝負だ！ 勝ったら、俺がお前の仲間になってやる！"
+		},
+		{
+			name: "ムキムキマン",
+			text: "ただし、仲間は連れて行けねえ。お前ひとりで来い。負けても、何度でも挑めるぜ！"
+		}
+	],
+	mukimukiChallengeStart: [{
+		name: "ムキムキマン",
+		text: "よーし、かかってこい！ 俺の筋肉、なめんなよ！"
+	}],
+	mukimukiChallengeWin: [{
+		name: "ムキムキマン",
+		text: "……ぐっ！ 負けた……！"
+	}, {
+		name: "ムキムキマン",
+		text: "約束は約束だ。今日から俺も、お前の仲間だ！ 船の整備も、戦いも、まかせとけ！"
+	}],
+	mukimukiJoinedLines: [
+		[{
+			name: "ムキムキマン",
+			text: "仲間になったからには、手を抜かねえぞ！ 筋肉は裏切らないからな！"
+		}],
+		[{
+			name: "ムキムキマン",
+			text: "船の整備も戦いも、どっちも俺の仕事だ。どんどん頼ってくれ！"
+		}],
+		[{
+			name: "ムキムキマン",
+			text: "たんぱく質をしっかり食って、筋肉を育てるんだぜ！"
+		}]
+	],
+	// 2026/12/03 追加: ログインボーナス7日目の紹介。7日目のダイヤ5はそのまま残し、
+	// 受け取ったときにタケオがイベントステージを紹介する。
+	loginBonusDay7Intro: [
+		{
+			name: "タケオ",
+			voice: "takeo_064",
+			text: "7日目だな！ 毎日来てくれて、ありがとうよ！"
+		},
+		(
+		// 2026/12/07: オアシス削除に伴い文面を変更。旧ボイス(takeo_065/066)は旧文面のため
+		// 再録音まで無音の扱いにしている (配線自体は残す。voice.ts の無音集合を参照)
+		{
+			name: "タケオ",
+			voice: "takeo_065",
+			text: "実はな、いい知らせがある。海の向こうには「イベントステージ」って場所があるんだ。"
+		}),
+		{
+			name: "タケオ",
+			voice: "takeo_066",
+			text: "カビ海賊の難破船とか、変わった場所ばかりらしい。クリアすると野いちごや木の実が手に入るそうだ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_067",
+			text: "ステージ選択の「イベント」タブから行けるから、気が向いたら寄ってみな！"
+		}
+	],
+	// 2026/08/02 追加、2026/08/03 復元: 釣った魚をタケオに渡した時の反応(好感度が上がるほどセリフが変わる)
+	takeoFishGiftEarly: [{
+		name: "タケオ",
+		voice: "takeo_035",
+		text: "お、魚か！ありがとよ。……お前、なかなか見所あるな。"
+	}],
+	takeoFishGiftMid: [{
+		name: "タケオ",
+		voice: "takeo_036",
+		text: "また持ってきてくれたのか。……おれも、もらい甲斐があるってもんよ。"
+	}],
+	takeoFishGiftLate: [{
+		name: "タケオ",
+		voice: "takeo_037",
+		text: "……何度も何度も、律儀なやつだ。悪い気はせんな。"
+	}],
+	// 2026/10/13 追加: レア魚(ブリ・マグロなど)を渡した時の特別なセリフ。
+	// %FISH% は getTakeoFishGiftLines() 内で実際の魚名に置換する。
+	takeoFishGiftRare: [{
+		name: "タケオ",
+		voice: "takeo_038",
+		text: "%FISH%だと……！？こいつは珍しい。……お前、相当やるな。"
+	}],
+	// 2026/12/05 追加(会話選択肢パイロット④): 魚を贈ったとき、反応会話の前に差し込む選択肢。
+	// どの返事でも好感度(takeoAffinity)の増え方は同じで、変わるのは会話だけ。
+	// マイルストーン到達時は出さない(節目の会話をそのまま主役にする)。
+	takeoFishGiftChoice: [{
+		name: "タケオ",
+		voice: "takeo_031",
+		text: "おっ、その魚……まさか、おれにくれるのか？"
+	}, {
+		choiceTitle: "タケオへの へんじ",
+		choicePrompt: "なんて言って渡す？",
+		choice: [
+			{
+				label: "いつものお礼です、どうぞ",
+				tone: "serious",
+				lines: [{
+					name: "あなた",
+					text: "いつも助けてくれるお礼です。受け取ってください。"
+				}, {
+					name: "タケオ",
+					voice: "takeo_032",
+					text: "かたじけない……！ 旅の相棒に、そう言ってもらえるとはな。"
+				}]
+			},
+			{
+				label: "食べきれないので、どうぞ",
+				tone: "normal",
+				lines: [{
+					name: "あなた",
+					text: "たくさん釣れて、食べきれないんです。よかったら、どうぞ。"
+				}, {
+					name: "タケオ",
+					voice: "takeo_033",
+					text: "おお、ありがたい！ 今夜の味噌汁が楽しみじゃ。"
+				}]
+			},
+			{
+				label: "特大サイズですよ！",
+				tone: "funny",
+				lines: [{
+					name: "あなた",
+					text: "見てください、この大きさ！ 特大サイズですよ！"
+				}, {
+					name: "タケオ",
+					voice: "takeo_034",
+					text: "ほほう、見事な大きさじゃ！ ありがたく頂くぞ。"
+				}]
+			}
+		]
+	}],
+	// 2026/08/19 追加: 好感度がTAKEO_RECRUIT_FISH_THRESHOLDに初めて到達した瞬間だけの特別な会話。
+	// (正式加入とは別。あくまで「魚を渡し続けたご褒美」の一回きりイベント)
+	takeoAffinityMilestone: [{
+		name: "タケオ",
+		voice: "takeo_039",
+		text: "お前……よくもまあ、これだけ魚を運んでくれたな。"
+	}, {
+		name: "タケオ",
+		voice: "takeo_040",
+		text: "礼だ、受け取っとけ。……次会う時も、期待しとるぞ。"
+	}],
+	// タケオが恒久的な仲間になる瞬間の会話
+	takeoRecruited: [
+		{
+			name: "タケオ",
+			voice: "takeo_141",
+			text: "……決めた。お前についていくとするか。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_142",
+			text: "海のことなら おれに任せろ。荒れた海の読み方も、腐った魚の見分け方もな。"
+		},
+		{
+			name: "システム",
+			text: "タケオが なかまに くわわった！"
+		}
+	],
+	/* -------------------------------------------------------
+	スイートポテト ステージ2村での初登場 (2026/08/14 追加)
+	どうぐや開店前、行商人として一度だけ挨拶し、きずぐすりを1つ渡す。
+	2回目以降は短いヒント行をランダムに返す(タケオのヒント行と同じ形式)。
+	------------------------------------------------------- */
+	stage2MeetSweetPotato: [
+		{
+			name: "スイートポテト",
+			text: "……あなた、タケオの言ってた子だ。"
+		},
+		{
+			name: "あなた",
+			text: "え、タケオさんの知り合いですか？"
+		},
+		{
+			name: "スイートポテト",
+			text: "……うん。行商で島々まわってるの。今度、あなたの島に道具屋でも開こうかと思ってて。"
+		},
+		{
+			name: "スイートポテト",
+			text: "……はい、これ。おまけ。"
+		},
+		{
+			name: "システム",
+			text: "きずぐすりを 1つ もらった！"
+		},
+		"スイートポテトは そう言うと、道具箱を しまいなおして 立ち去っていった。"
+	],
+	stage2SweetPotatoHints: [[{
+		name: "スイートポテト",
+		text: "……この先の森、羊羹将軍の手下が うろついてるみたい。気をつけて。"
+	}]],
+	sweetPotatoIslandAfterJoin: [
+		{
+			name: "スイートポテト",
+			text: "……おかえり。今日は、お店番じゃなくて……仲間として、あなたを迎えたかったの。"
+		},
+		{
+			name: "あなた",
+			text: "お店も旅も、どっちもスイートポテトだよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "……ふふ。じゃあ、帰ってこられる場所を、ちゃんと守らなきゃね。"
+		}
+	],
+	takeoWithSweetPotato: [[{
+		name: "タケオ",
+		voice: "takeo_029",
+		text: "スイートポテト、無理して笑ってねぇか？"
+	}, {
+		name: "スイートポテト",
+		text: "……少しだけ。でも、今は隣にいてくれるから大丈夫。"
+	}], [{
+		name: "スイートポテト",
+		text: "タケオさん、魚の見分け方……今度、教えてください。"
+	}, {
+		name: "タケオ",
+		voice: "takeo_030",
+		text: "おう。お前さんには特別に、いい魚の見分け方を教えてやるよ。"
+	}]],
+	// 2026/08/14 追加: 食材合成屋が解放されて初めて近づいたときの説明会話
+	fusionShopExplainTakeo: [
+		{
+			name: "タケオ",
+			voice: "takeo_051",
+			text: "お前がここまで ずいぶん探検して回ったからな……その頑張りが、こんな新しい店まで 呼び込んだのかもな。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_052",
+			text: "おっ、ここが新しくできた「食材合成屋」だ！ シャッフルさんってやつが 仕切ってるお店だぜ。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_053",
+			text: "なかまを 2体えらんで かけあわせると、あたらしいなかまが 1体うまれるんだと。"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_054",
+			text: "ただし、かけあわせた2体は そのまま いなくなっちまう。プレゼントで 育てた分も 引き継がれないから、よく考えて選べよ！"
+		},
+		{
+			name: "タケオ",
+			voice: "takeo_055",
+			text: "運が良けりゃ レア度の高いやつも うまれてくるらしいぜ。一回 試してみるといい！"
+		}
+	],
+	fusionShopExplainSweetPotato: [
+		{
+			name: "スイートポテト",
+			text: "あなたが ここまで がんばって探検したから、こんな店まで できたのかもね。"
+		},
+		{
+			name: "スイートポテト",
+			text: "……ここが 新しくできた「食材合成屋」だよ。シャッフルさんが お店番をしてるみたい。"
+		},
+		{
+			name: "スイートポテト",
+			text: "なかまを 2体えらんで かけあわせると、あたらしいなかまが うまれるんだって。"
+		},
+		{
+			name: "スイートポテト",
+			text: "かけあわせた 2体は いなくなっちゃうから……よく考えて えらんでね。プレゼントで 育てた分も 引き継がれないんだって。"
+		},
+		{
+			name: "スイートポテト",
+			text: "たまに、すごく強い子が うまれることも あるんだって。ふふ、たのしみだね。"
+		}
+	],
+	// 2026/08/14 追加: 食材合成屋に初めて入ったとき、シャッフルさん本人による自己紹介+お店の説明
+	// (コイン消費量はFUSION_COST_COINSを直接埋め込みたいので、実際の行はgetFusionShopMerchantIntroLines()で組み立てる)
+	fusionShopMerchantIntro: [
+		{
+			name: "シャッフルさん",
+			text: "いらっしゃい〜！ わたし この食材合成屋の店番、シャッフルや！"
+		},
+		{
+			name: "シャッフルさん",
+			text: "なんでも かきまぜて 新しいものを うみだすのが とくいなの。なかまだって、その通り！"
+		},
+		{
+			name: "シャッフルさん",
+			text: "カウンターで なかまを 2体えらんで かけあわせると、あたらしいなかまが 1体うまれるんだ。"
+		},
+		{
+			name: "シャッフルさん",
+			text: "__FUSION_COST_LINE__"
+		},
+		{
+			name: "シャッフルさん",
+			text: "さあさあ、どんな子が うまれるか、いっしょに ためしてみよっか！"
+		}
+	],
+	// 2026/08/14 追加: どうぐやに初めて入ったとき、スイートポテト本人による自己紹介+お店の説明
+	itemShopMerchantIntro: [
+		{
+			name: "スイートポテト",
+			text: "……いらっしゃい。ここの お店番をしてる、スイートポテトです。"
+		},
+		{
+			name: "スイートポテト",
+			text: "きずぐすりや 蘇生アイテム、MPのくすり、つりざおなんかを 置いてるよ。"
+		},
+		{
+			name: "スイートポテト",
+			text: "装備してる頭防具や 服も、いらなくなったら ここで売れるからね。"
+		},
+		{
+			name: "スイートポテト",
+			text: "旅の途中で こまったことがあったら、いつでも のぞいてね。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "スイートポテトへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "よろしくお願いします！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "よろしくお願いします！"
+					}, {
+						name: "スイートポテト",
+						text: "ふふ、元気ね。困ったらいつでも寄ってね。"
+					}]
+				},
+				{
+					label: "ありがとう",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう。"
+					}, {
+						name: "スイートポテト",
+						text: "どういたしまして。旅の無事を祈ってるわ。"
+					}]
+				},
+				{
+					label: "試食、ありますか？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "試食、ありますか？"
+					}, {
+						name: "スイートポテト",
+						text: "あら、食いしん坊さん。……おまけに、飴をひとつどうぞ。"
+					}]
+				}
+			]
+		})
+	],
+	// 2026/08/14 追加: ダイヤショップに初めて入ったとき、イカ商人本人による自己紹介+お店の説明
+	diamondShopMerchantIntro: [
+		{
+			name: "イカ商人",
+			text: "いらっしゃい〜！ ここは ダイヤ専門の ちょっと特別なお店、イカ商人だよ！"
+		},
+		{
+			name: "イカ商人",
+			text: "ここでは 「もういっかい！」っていう、弁当につめるのに しっぱいしたとき その場でもう一度 なげなおせる特別なアイテムを 売ってるんだ。"
+		},
+		{
+			name: "イカ商人",
+			text: "ダイヤは なかなか手に入らないから、ここぞという時に つかってね。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "イカ商人への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "大事に使います！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "大事に使います！"
+					}, {
+						name: "イカ商人",
+						text: "うんうん、その心意気だよ！ ここぞという時にね。"
+					}]
+				},
+				{
+					label: "分かりました",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "分かりました。"
+					}, {
+						name: "イカ商人",
+						text: "よしよし。ダイヤは貴重だからね〜。"
+					}]
+				},
+				{
+					label: "イカ、おいしそう",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "イカ、おいしそう。"
+					}, {
+						name: "イカ商人",
+						text: "ぼ、ぼくは食べ物じゃないよ！ 商人だよ！"
+					}]
+				}
+			]
+		})
+	]
+};
+/** 魚をタケオに渡した時の会話行を、好感度(渡した回数)に応じて返す (2026/08/02 追加、2026/08/03 復元) */
+function getTakeoFishGiftLines(affinity, rareFishName) {
+	// 2026/10/13 追加: レア魚(ブリ・マグロなど)が渡された時は専用セリフを優先する
+	if (rareFishName && STORY.takeoFishGiftRare) {
+		return STORY.takeoFishGiftRare.map((line) => ({
+			...line,
+			text: line.text.replace("%FISH%", rareFishName)
+		}));
+	}
+	if (affinity <= 2) return STORY.takeoFishGiftEarly;
+	if (affinity <= 4) return STORY.takeoFishGiftMid;
+	return STORY.takeoFishGiftLate;
+}
+/** 配列からランダムに1つ選ぶ */
+function pickRandomStoryLine(arr) {
+	return arr[Math.floor(Math.random() * arr.length)];
+}
+/** タケオさんに話しかけたときの会話行を返す (初対面/進行度に応じて変わる) */
+function getTakeoLines() {
+	if (typeof storyFlags !== "undefined" && storyFlags.sweetPotatoJoined && STORY.takeoWithSweetPotato) {
+		return pickRandomStoryLine(STORY.takeoWithSweetPotato);
+	}
+	if (!storyFlags.metTakeo) {
+		storyFlags.metTakeo = true;
+		if (typeof window.saveGame === "function") window.saveGame(false);
+		return STORY.takeoFirstMeeting;
+	}
+	// 2026/12/08 付け替え: きなこNPC撤去に伴い、レシピ「きなこだんご」は
+	// タケオに話しかけたときに一度だけ教わる形にした(metKinako を「贈り物済み」印に流用)。
+	if (!storyFlags.metKinako) {
+		storyFlags.metKinako = true;
+		if (typeof window.unlockRecipe === "function") window.unlockRecipe("きなこだんご", "タケオに教わった");
+		if (typeof window.saveGame === "function") window.saveGame(false);
+	}
+	const stagesList = window.STAGES;
+	const stage2Unlocked = typeof stagesList !== "undefined" && !!stagesList.find((s) => s.no === 2 && s.unlocked);
+	if (!stage2Unlocked) return pickRandomStoryLine(STORY.takeoHintsEarly);
+	const stage3Unlocked = typeof stagesList !== "undefined" && !!stagesList.find((s) => s.no === 3 && s.unlocked);
+	if (!stage3Unlocked) return pickRandomStoryLine(STORY.takeoHintsMid);
+	return pickRandomStoryLine(STORY.takeoHintsLate);
+}
+/** ムキムキマンに話しかけたときの会話行を返す (ランダムに1行) */
+function getMukimukiLines() {
+	return pickRandomStoryLine(STORY.mukimukiLines);
+}
+/** 2026/12/03 追加(da): 仲間になった後のムキムキマンの会話行を返す (ランダムに1行) */
+function getMukimukiJoinedLines() {
+	return pickRandomStoryLine(STORY.mukimukiJoinedLines);
+}
+/**
+* ムキムキマンへの初回の話しかけで出す紹介会話を決める (2026/12/03 追加)。
+* @returns null なら紹介は済みで通常会話へ。once=false のときはフラグを立てずに
+*          その場の会話だけ流す(タケオにまだ会っていない場合。タケオの紹介は後日に残す)。
+*/
+function getMukimukiIntroLines(flags) {
+	if (!flags || flags.seenMukimukiIntro) return null;
+	// 2026/12/03 修正(小バグ): タケオに会う前の自己紹介も一度だけにする。
+	// 以前は once:false でフラグが立たず、タケオに会うまで毎回同じ紹介が流れた。
+	// タケオに会ったあとの紹介(seenMukimukiIntro)は別フラグなので、そちらは今まで通り流れる。
+	if (!flags.metTakeo) return flags.seenMukimukiBeforeTakeo ? null : {
+		lines: STORY.mukimukiBeforeTakeo,
+		once: false
+	};
+	if (!flags.seenTakeoCurseAftermath) return {
+		lines: STORY.mukimukiIntroTakeo,
+		once: true
+	};
+	return {
+		lines: STORY.mukimukiIntroSelf,
+		once: true
+	};
+}
+/** 初回だけ島・戦闘のチュートリアルを表示する。 */
+let takeoIslandTutorialInProgress = false;
+function showTakeoIslandTutorial() {
+	if (typeof storyFlags === "undefined" || storyFlags.seenTakeoIslandTutorial || takeoIslandTutorialInProgress) return false;
+	takeoIslandTutorialInProgress = true;
+	const lockEl = document.getElementById("takeo-tutorial-lock");
+	if (lockEl) lockEl.classList.add("active");
+	if (typeof window.saveGame === "function") window.saveGame(false);
+	showDialogue(STORY.takeoIslandTutorial, () => {
+		storyFlags.seenTakeoIslandTutorial = true;
+		takeoIslandTutorialInProgress = false;
+		if (lockEl) lockEl.classList.remove("active");
+		if (typeof window.saveGame === "function") window.saveGame(false);
+		// 2026/08/17 変更: 短い操作説明の後は、施設を実際に歩いて回る実習ツアーへつなげる
+		// (旧仕様: 港だけへの単発誘導)
+		if (typeof window.startIslandTutorialTour === "function") window.startIslandTutorialTour();
+	});
+	return true;
+}
+/**
+* ステージ2村でスイートポテトに話しかけたときの会話行を返す (2026/08/14 追加)。
+* 初対面時のみ自己紹介+きずぐすり贈呈、2回目以降はランダムなヒント行を返す。
+*/
+function getStage2SweetPotatoLines() {
+	if (!storyFlags.metSweetPotatoStage2) {
+		storyFlags.metSweetPotatoStage2 = true;
+		if (typeof window.consumables !== "undefined") window.consumables.potion++;
+		if (typeof window.updateInventoryUI === "function") window.updateInventoryUI();
+		if (typeof window.saveGame === "function") window.saveGame(false);
+		return STORY.stage2MeetSweetPotato;
+	}
+	return pickRandomStoryLine(STORY.stage2SweetPotatoHints);
+}
+/**
+* 店が解放されたあと、島に戻って最初に流れる紹介会話 (2026/10/23 追加)。
+* 以前は解放を小さなトースト(クリア画面の最中)で知らせるだけで、島に戻ると建物が黙って増えていた。
+* 話し手は、タケオが島にいる間はタケオ、ステージ4の「呪いの後日談」で島を離れたあとは(食材合成屋の説明と同じく)
+* スイートポテト。ステージ4クリア直後に開くダイヤショップは、ちょうどこの切り替わりの時期にあたる。
+* 方角は、島の広場を手前(主人公の後ろのカメラ)から見たもの: どうぐや=右手 / 食材合成屋=左手 / ダイヤショップ=奥。
+*/
+// 2026/12/06 変更(タケオのボイス): takeo側の各行に台本ID(voice)を付けた
+const SHOP_REVEAL_TEXT = {
+	itemShop: {
+		takeo: [
+			{
+				text: "おっ、広場の右手に 新しい店が できてるぞ！ 光の柱が 立ってるだろ？",
+				voice: "takeo_043"
+			},
+			{
+				text: "あれが「どうぐや」だ。回復薬や 釣りの道具、島のかざりを コインで 買えるらしい。",
+				voice: "takeo_044"
+			},
+			{
+				text: "いらなくなった 装備は 売ることも できるみたいだぜ。さっそく のぞいてみろよ！",
+				voice: "takeo_045"
+			}
+		],
+		sweet: [
+			"……広場の右手に、新しいお店が できてるよ。光の柱が 立ってるところ。",
+			"あれが「どうぐや」。回復薬や 釣りの道具、島のかざりが コインで 買えるんだって。",
+			"いらなくなった 装備は 売ることも できるみたい。ちょっと のぞいてみよっか。"
+		]
+	},
+	diamondShop: {
+		takeo: [
+			{
+				text: "お、見ろよ。広場の奥に 見なれない店が できてるぞ！ 光の柱の ところだ。",
+				voice: "takeo_046"
+			},
+			{
+				text: "あれは「ダイヤショップ」。ダイヤを使って 買い物する、ちょっと特別な店らしい。",
+				voice: "takeo_047"
+			},
+			(
+			// 2026/12/06: 「弁当につめる」改名で文言変更。takeo_048 は再録音まで voice.ts 側で無音
+			{
+				text: "弁当につめるのに しっぱいしても その場でもう一度 なげなおせる「もういっかい！」が 売ってるんだと。ダイヤは貴重だから、ここぞという時に 使えよ！",
+				voice: "takeo_048"
+			})
+		],
+		sweet: [
+			"……広場の奥に、見なれないお店が できてるよ。光の柱の ところ。",
+			"あれが「ダイヤショップ」。ダイヤで 買い物をする、ちょっと特別なお店なんだって。",
+			"弁当につめるのに しっぱいしても その場でもう一度 なげなおせる「もういっかい！」が 売ってるみたい。ダイヤは貴重だから、ここぞという時に ね。"
+		]
+	},
+	fusionShop: {
+		takeo: [{
+			text: "広場の左手に 新しい店が できてるぞ！ 光の柱が 立ってる所だ。",
+			voice: "takeo_049"
+		}, {
+			text: "あれは「食材合成屋」。近づいたら、くわしく 教えてやるよ。",
+			voice: "takeo_050"
+		}],
+		sweet: ["……広場の左手に、新しいお店が できてるよ。光の柱の ところ。", "あれは「食材合成屋」。近づいたら、わたしが くわしく 説明するね。"]
+	}
+};
+/** 店の紹介会話を返す。タケオがまだ島にいればタケオ、いなければスイートポテトが話す */
+function getShopRevealLines(shopId) {
+	const t = SHOP_REVEAL_TEXT[shopId];
+	if (!t) return [];
+	const takeoAway = typeof storyFlags !== "undefined" && !!storyFlags.seenTakeoCurseAftermath;
+	const name = takeoAway ? "スイートポテト" : "タケオ";
+	if (takeoAway) return t.sweet.map((text) => ({
+		name,
+		text
+	}));
+	return t.takeo.map((e) => ({
+		name,
+		text: e.text,
+		voice: e.voice
+	}));
+}
+/**
+* 食材合成屋が解放されたとき、初めて近づいたタイミングで1度だけ表示する説明会話。
+* (2026/08/14 追加) 基本はタケオが説明するが、タケオがすでに島を離れている
+* (storyFlags.seenTakeoCurseAftermath === true) 場合は、代わりにスイートポテトが説明する。
+*/
+function getFusionShopExplainLines() {
+	const takeoAway = typeof storyFlags !== "undefined" && storyFlags.seenTakeoCurseAftermath;
+	if (takeoAway) {
+		return STORY.fusionShopExplainSweetPotato;
+	}
+	return STORY.fusionShopExplainTakeo;
+}
+/**
+* 食材合成屋に初めて入ったときの、シャッフルさんの自己紹介+お店の説明会話を返す。
+* (2026/08/14 追加) コイン消費量(FUSION_COST_COINS)を実際の値に差し込んで返す。
+*/
+function getFusionShopMerchantIntroLines() {
+	const cost = typeof window.FUSION_COST_COINS !== "undefined" ? window.FUSION_COST_COINS : 80;
+	return STORY.fusionShopMerchantIntro.map((line) => {
+		if (line.text === "__FUSION_COST_LINE__") {
+			return {
+				name: line.name,
+				text: `コインを ${cost}枚もらうかわりに、かけあわせた2体は いなくなっちゃうから……そこだけ 注意してね！ プレゼントで 育てた分も 引き継がれないからね！`
+			};
+		}
+		return line;
+	});
+}
+/** ステージ番号からボス戦前の会話行を取得する。無ければnull */
+function getBossIntroLines(stageNo) {
+	return STORY[`stage${stageNo}BossIntro`] || null;
+}
+/**
+* ステージ10のEXボス用の短い導入(2026/12/03 追加)。
+* EXボスは繰り返し戦う相手なので、登場演出＋ボスの一行だけにする。
+* 会話はEXボスごとに初回のみ(showDialogueOnce のフラグは battle-ui.ts 側で exIdx ごとに分ける)。
+*/
+function getExBossIntroLines(exIdx) {
+	const ex = typeof EX_STAGES !== "undefined" ? EX_STAGES[exIdx] : null;
+	if (!ex) return [];
+	// 2026/12/09 追加(会話選択肢の拡大): 試練ボスの登場時も3トーンで返事を選ぶ
+	return [{
+		name: ex.name,
+		text: "怒りの姿で、もう一度 戦わせてもらうぞ！"
+	}, {
+		choiceTitle: ex.name + "への へんじ",
+		choicePrompt: "なんて返事する？",
+		choice: [
+			{
+				label: "全力でいきます！",
+				tone: "serious",
+				lines: [{
+					name: "あなた",
+					text: "全力でいきます！"
+				}, {
+					name: ex.name,
+					text: "ほう……その覚悟、試してやろう！"
+				}]
+			},
+			{
+				label: "よろしくお願いします",
+				tone: "normal",
+				lines: [{
+					name: "あなた",
+					text: "よろしくお願いします。"
+				}, {
+					name: ex.name,
+					text: "うむ。礼儀正しい挑戦者は、歓迎するぞ。"
+				}]
+			},
+			{
+				label: "怒りの姿、かっこいい！",
+				tone: "funny",
+				lines: [{
+					name: "あなた",
+					text: "怒りの姿、かっこいい！"
+				}, {
+					name: ex.name,
+					text: "な……！ 褒めても、手加減はせんぞ！"
+				}]
+			}
+		]
+	}];
+}
+window.getExBossIntroLines = getExBossIntroLines;
+/** ステージ番号からボス撃破後の会話行を取得する。無ければnull */
+function getBossVictoryLines(stageNo) {
+	return STORY[`stage${stageNo}BossVictory`] || null;
+}
+/**
+* 各ステージの村人セリフ (2026/08/05 ステージ1試作 → 2026/08/10 ステージ2〜8へ展開)
+* ステージ入口付近に立つ村人が、そのステージの背景ストーリーを語る。
+* ステージ9(カニロードの城)はボスラッシュ構成で「村」に相当する場所がないため対象外。
+* ステージ10・11は入口用の村会話を持たないため、この表の対象外。
+*/
+const STAGE_VILLAGE_DIALOGUES = {
+	1: [
+		{
+			name: "村の老人",
+			text: "ああ……よそから来たお客さんかい。最近ここでは……"
+		},
+		{
+			name: "村の老人",
+			text: "島の奥で、バースデーケーキ王とかいう大きなケーキの怪物が幅を利かせておってな。"
+		},
+		{
+			name: "村の老人",
+			text: "甘いものを片っ端から独り占めしてしまって、わしらの分がまるで残らんのじゃ。"
+		},
+		{
+			name: "村の老人",
+			text: "すまんが、若いの。奥を見てきてくれんか。"
+		},
+		(
+		// 2026/12/05 追加(会話選択肢パイロット①): 頼みへの返事を3トーンで選ぶ。村の流れは変えない。
+		{
+			choiceTitle: "村の老人への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "まかせてください！ 必ず何とかします",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "まかせてください！ 必ず何とかします。"
+					}, {
+						name: "村の老人",
+						text: "おお……！ 力強い言葉じゃ。村のみんなも安心するじゃろう。"
+					}]
+				},
+				{
+					label: "分かりました。見てきます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "分かりました。奥を見てきます。"
+					}, {
+						name: "村の老人",
+						text: "うむ、頼んだぞ。無理だけはするなよ。"
+					}]
+				},
+				{
+					label: "帰りにケーキ、もらえますか？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "分かりました！ ……帰りにケーキ、もらえますか？"
+					}, {
+						name: "村の老人",
+						text: "はっはっは！ 元気な若者じゃ。無事に帰ってきたら、村の自慢のケーキをごちそうしよう。"
+					}]
+				}
+			]
+		})
+	],
+	2: [
+		{
+			name: "わがし屋の女将",
+			text: "あら、旅の人かい。この先の和菓子の森には近づかないほうがいいよ。"
+		},
+		{
+			name: "わがし屋の女将",
+			text: "羊羹将軍とかいう偉そうな将軍気取りがね、森の奥にどっしり構えてるのさ。困った困った。"
+		},
+		{
+			name: "わがし屋の女将",
+			text: "見た目は地味だけど、あれで結構しぶといよ。"
+		},
+		{
+			name: "わがし屋の女将",
+			text: "まあ、行くなとは言わないさ。気をつけて行っといで。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "わがし屋の女将への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "気をつけて行ってきます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "気をつけて行ってきます！"
+					}, {
+						name: "わがし屋の女将",
+						text: "いい返事だね。無事に帰ったら、お茶でも淹れてあげるよ。"
+					}]
+				},
+				{
+					label: "ありがとうございます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとうございます。"
+					}, {
+						name: "わがし屋の女将",
+						text: "うんうん。無理はしないでおいで。"
+					}]
+				},
+				{
+					label: "羊羹、一切れください！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "羊羹、一切れください！"
+					}, {
+						name: "わがし屋の女将",
+						text: "はっはっは！ 帰ってきたら、とびきりのを切ってあげるよ。"
+					}]
+				}
+			]
+		})
+	],
+	3: [
+		{
+			name: "南国のおばあ",
+			text: "おや？ちっこいのがやってきたね。"
+		},
+		{
+			name: "南国のおばあ",
+			text: "奥にマスクメロン将軍が居座っていてね。あれは大物だよ。"
+		},
+		{
+			name: "南国のおばあ",
+			text: "皮の下でじっくり甘さを溜め込んでるような、老獪な奴さ。侮らないほうがいい。"
+		},
+		{
+			name: "南国のおばあ",
+			text: "気をつけて行っておいで。……ついでにお土産、期待してるよ。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "南国のおばあへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "お土産、持って帰ります！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "お土産、持って帰ります！"
+					}, {
+						name: "南国のおばあ",
+						text: "頼もしいねぇ。待ってるよ。"
+					}]
+				},
+				{
+					label: "気をつけます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "気をつけます。"
+					}, {
+						name: "南国のおばあ",
+						text: "うん、それでいい。ゆっくりおいで。"
+					}]
+				},
+				{
+					label: "メロン、甘そうですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "メロン、甘そうですね。"
+					}, {
+						name: "南国のおばあ",
+						text: "甘いよぉ。でも将軍のは、そう簡単にはいかないよ。"
+					}]
+				}
+			]
+		})
+	],
+	4: [
+		{
+			name: "年老いた漁師",
+			text: "この先は荒波の海だ。カニ軍団の縄張りに入ることになる。"
+		},
+		{
+			name: "年老いた漁師",
+			text: "奴らの親玉、ケガ二マンってのがいてな。あれだけはまともにやり合うと痛い目を見る。"
+		},
+		{
+			name: "年老いた漁師",
+			text: "綱橋で進むしかないが……"
+		},
+		{
+			name: "年老いた漁師",
+			text: "ここいらの海は、俺も長年見てきたが……近頃、なんだか妙な気配がすることがあるんだ。気のせいならいいがな。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "年老いた漁師への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "カニ軍団を止めてきます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "カニ軍団を止めてきます！"
+					}, {
+						name: "年老いた漁師",
+						text: "……若い者は強いな。海が荒れたら、無理するなよ。"
+					}]
+				},
+				{
+					label: "気をつけて行きます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "気をつけて行きます。"
+					}, {
+						name: "年老いた漁師",
+						text: "うむ。妙な気配には、くれぐれも注意しろ。"
+					}]
+				},
+				{
+					label: "魚、釣れましたか？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "魚、釣れましたか？"
+					}, {
+						name: "年老いた漁師",
+						text: "はは、今日は坊主だ。お前さんが帰る頃には釣っておくよ。"
+					}]
+				}
+			]
+		})
+	],
+	5: [
+		{
+			name: "先代の修行者",
+			text: "よく来たね。ここは海の精霊の修行場、いわば試練の場だよ。"
+		},
+		{
+			name: "先代の修行者",
+			text: "ここに出るものは、弁当につめることはできない……ただの力試しの相手さ。"
+		},
+		{
+			name: "先代の修行者",
+			text: "精霊自身と向き合う頃には、きっと今の自分より少し強くなっているはずだ。"
+		},
+		{
+			name: "先代の修行者",
+			text: "気負わず、行っておいで。ここでの経験は、この先もきっと役に立つ。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "先代の修行者への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "精霊に認められるよう頑張ります！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "精霊に認められるよう頑張ります！"
+					}, {
+						name: "先代の修行者",
+						text: "その意気だ。心を整えて行くんだよ。"
+					}]
+				},
+				{
+					label: "行ってきます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "行ってきます。"
+					}, {
+						name: "先代の修行者",
+						text: "うん。焦らず、自分のペースでね。"
+					}]
+				},
+				{
+					label: "修行、きつそうですね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "修行、きつそうですね。"
+					}, {
+						name: "先代の修行者",
+						text: "はは。きつい分だけ、強くなるよ。"
+					}]
+				}
+			]
+		})
+	],
+	6: [
+		{
+			name: "港のおかみさん",
+			text: "いらっしゃい。この島は魚がうまいけど、まずは腕試しさせてもらうよ。"
+		},
+		{
+			name: "港のおかみさん",
+			text: "つりざお、ちゃんと持ってるかい？ 持ってないと先には進めないからね。"
+		},
+		{
+			name: "港のおかみさん",
+			text: "奥にはうに大王が構えてる。あれはとにかく硬い、じっくり腰を据えてかかりな。"
+		},
+		{
+			name: "港のおかみさん",
+			text: "まずは一匹、しっかり釣ってから行きな。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "港のおかみさんへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "一匹釣って、うに大王に挑みます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "一匹釣って、うに大王に挑みます！"
+					}, {
+						name: "港のおかみさん",
+						text: "いいねぇ、その意気だ！ 腰を据えてかかりな。"
+					}]
+				},
+				{
+					label: "つりざお、持ってます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "つりざお、持ってます。"
+					}, {
+						name: "港のおかみさん",
+						text: "よしよし。まずは一匹、しっかり釣っておいで。"
+					}]
+				},
+				{
+					label: "魚、ください！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "魚、ください！"
+					}, {
+						name: "港のおかみさん",
+						text: "あはは、自分で釣るのが一番うまいんだよ。"
+					}]
+				}
+			]
+		})
+	],
+	7: [
+		{
+			name: "炭焼き職人",
+			text: "おお、旅の人か。この先は熱気がすごいから、覚悟しときな。"
+		},
+		{
+			name: "炭焼き職人",
+			text: "溶岩グリルの熱でな、持ち物の傷みも普段よりずっと早くなる。長居は禁物だ。"
+		},
+		{
+			name: "炭焼き職人",
+			text: "奥には溶岩ステーキ王がどっしり構えてる。あれの一撃は洒落にならんぞ。"
+		},
+		{
+			name: "炭焼き職人",
+			text: "手早く決めて、さっさと島に戻ってくるのが賢いやり方だ。気をつけてな。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "炭焼き職人への へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "手早く決めて帰ります！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "手早く決めて帰ります！"
+					}, {
+						name: "炭焼き職人",
+						text: "そうだ、その調子だ。長居は禁物だぞ。"
+					}]
+				},
+				{
+					label: "気をつけます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "気をつけます。"
+					}, {
+						name: "炭焼き職人",
+						text: "うむ。熱にやられたら、すぐ戻るんだぞ。"
+					}]
+				},
+				{
+					label: "ステーキ、焼けますか？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "ステーキ、焼けますか？"
+					}, {
+						name: "炭焼き職人",
+						text: "はは！ 王様のステーキは、そう簡単には焼けないぞ。"
+					}]
+				}
+			]
+		})
+	],
+	8: [
+		{
+			name: "パン屋のおじいさん",
+			text: "やあ、いらっしゃい。焼きたての匂い、たまらんだろう？"
+		},
+		{
+			name: "パン屋のおじいさん",
+			text: "この島の奥にはな、大あくびフランスパン将軍ってのが寝そべっとる。"
+		},
+		{
+			name: "パン屋のおじいさん",
+			text: "普段はのんびりしとるが、起こすと途端に手強くなるから気をつけてな。"
+		},
+		{
+			name: "パン屋のおじいさん",
+			text: "まあ、腹ごしらえはできとるかい？ しっかり準備して行くんだぞ。"
+		},
+		(
+		// 2026/12/09 追加(会話選択肢の拡大): 返事を3トーンで選ぶ。戦闘・数値・解放には影響しない。
+		{
+			choiceTitle: "パン屋のおじいさんへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "しっかり準備して行きます！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "しっかり準備して行きます！"
+					}, {
+						name: "パン屋のおじいさん",
+						text: "うむ、頼もしい。腹ごしらえも忘れるなよ。"
+					}]
+				},
+				{
+					label: "行ってきます",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "行ってきます。"
+					}, {
+						name: "パン屋のおじいさん",
+						text: "気をつけてな。焼きたてを用意して待っとるよ。"
+					}]
+				},
+				{
+					label: "パン、ください！",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "パン、ください！"
+					}, {
+						name: "パン屋のおじいさん",
+						text: "はっはっは！ 帰ってきたら、焼きたてをごちそうしよう。"
+					}]
+				}
+			]
+		})
+	]
+};
+/** そのステージの村人セリフを返す。無ければnull */
+function getVillageDialogueLines(stageNo) {
+	return STAGE_VILLAGE_DIALOGUES[stageNo] || null;
+}
+window.dialogueQueue = dialogueQueue;
+window.dialogueOpen = dialogueOpen;
+window.dialogueChoiceOpen = false;
+window.isDialogueChoiceLine = isDialogueChoiceLine;
+window.openDialogueChoice = openDialogueChoice;
+window.showDialogue = showDialogue;
+window.advanceDialogue = advanceDialogue;
+window.storyFlags = storyFlags;
+window.showDialogueOnce = showDialogueOnce;
+window.scopedStoryTimeout = scopedStoryTimeout;
+window.STORY = STORY;
+window.getTakeoFishGiftLines = getTakeoFishGiftLines;
+window.pickRandomStoryLine = pickRandomStoryLine;
+window.getTakeoLines = getTakeoLines;
+window.showTakeoIslandTutorial = showTakeoIslandTutorial;
+window.getStage2SweetPotatoLines = getStage2SweetPotatoLines;
+window.getFusionShopExplainLines = getFusionShopExplainLines;
+window.getShopRevealLines = getShopRevealLines;
+/**
+* 初めて装備を手に入れたときの案内 (2026/12/03 zip cn 追加)。
+* 主人公は頭・服・足の3つを装備できること、パーティ画面の「そうび変更」から
+* 装備できることを、2〜3行で教える。店の紹介と同じく、タケオがすでに島を
+* 離れている(ステージ4の後日談)場合は、代わりにスイートポテトが話す。
+*/
+// 2026/12/06 変更(タケオのボイス): takeo側の各行に台本ID(voice)を付けた
+const EQUIP_GUIDE_TEXT = { equip: {
+	takeo: [
+		{
+			text: "おっ、そうびを 手に入れたな！",
+			voice: "takeo_056"
+		},
+		{
+			text: "主人公は 頭・服・足の 3つを 装備できるんだ。強い装備ほど 攻撃力や HP が 上がるぞ。",
+			voice: "takeo_057"
+		},
+		{
+			text: "パーティ画面で 主人公をえらんで、「そうび変更」を 押してみろよ。",
+			voice: "takeo_058"
+		}
+	],
+	sweet: [
+		"……そうびを 手に入れたね。",
+		"主人公は あたま・からだ・あしの 3つを 装備できるよ。強い装備ほど こうげきりょくや HP が 上がるんだ。",
+		"パーティ画面で 主人公をえらんで、「そうび変更」を 押してみて。"
+	]
+} };
+/** 装備の案内の会話行を返す。タケオがまだ島にいればタケオ、いなければスイートポテトが話す */
+function getEquipGuideLines() {
+	const takeoAway = typeof storyFlags !== "undefined" && !!storyFlags.seenTakeoCurseAftermath;
+	const name = takeoAway ? "スイートポテト" : "タケオ";
+	if (takeoAway) return EQUIP_GUIDE_TEXT.equip.sweet.map((text) => ({
+		name,
+		text
+	}));
+	return EQUIP_GUIDE_TEXT.equip.takeo.map((e) => ({
+		name,
+		text: e.text,
+		voice: e.voice
+	}));
+}
+/**
+* 初めて装備を手に入れたとき、一度だけ案内の会話を出す (2026/12/03 zip cn 追加)。
+* 判定は「装備を1つ以上持っている」ことだけなので、宝箱・店・合成・イベントの
+* どの入手経路でも出る。新しい storyFlags のキー(見たことが無ければ未定義=偽)なので、
+* 既存のセーブでも、装備を持っていて案内をまだ見ていなければ出る。
+* 戦闘中は出さない。会話が終わるまで showDialogueOnce がフラグを立てるので、
+* 2回目以降は出ない。会話中の二重呼び出しは equipGuideInProgress で防ぐ。
+*/
+let equipGuideInProgress = false;
+function maybeShowEquipGuide() {
+	if (typeof storyFlags === "undefined" || storyFlags.seenTakeoEquipGuide || equipGuideInProgress) return false;
+	if (typeof playerEquipInventory === "undefined" || !Array.isArray(playerEquipInventory) || playerEquipInventory.length === 0) return false;
+	if (typeof window !== "undefined" && window.battleState) return false;
+	if (typeof showDialogueOnce !== "function") return false;
+	equipGuideInProgress = true;
+	showDialogueOnce("seenTakeoEquipGuide", getEquipGuideLines(), () => {
+		equipGuideInProgress = false;
+	});
+	return true;
+}
+window.maybeShowEquipGuide = maybeShowEquipGuide;
+window.getFusionShopMerchantIntroLines = getFusionShopMerchantIntroLines;
+window.getBossIntroLines = getBossIntroLines;
+window.getBossVictoryLines = getBossVictoryLines;
+window.STAGE_VILLAGE_DIALOGUES = STAGE_VILLAGE_DIALOGUES;
+window.getVillageDialogueLines = getVillageDialogueLines;

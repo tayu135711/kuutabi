@@ -1,0 +1,1599 @@
+let audioCtx = null;
+function readStoredAudioVolume(key, fallback) {
+	try {
+		const raw = localStorage.getItem(key);
+		// 2026/10/16 修正: 保存値が無い(初回起動)時、Number(null) が 0 になって「有効な値」と扱われ、
+		// 音楽も効果音も 0% で始まっていた(既定値の 0.4 / 0.5 に戻らなかった)。保存値が無い/空の時は既定値を使う。
+		// (本人が「0%」にした場合は '0' が保存されるので、そちらは0のまま尊重される)
+		if (raw === null || raw.trim() === "") return fallback;
+		const value = Number(raw);
+		return Number.isFinite(value) ? Math.min(1, Math.max(0, value)) : fallback;
+	} catch {
+		return fallback;
+	}
+}
+let sfxVolume = readStoredAudioVolume("capture-rpg-sfx-volume", .5);
+let bgmVolume = readStoredAudioVolume("capture-rpg-bgm-volume", .4);
+// 2026/12/10 修正(設定の効き点検): ミュートも音量と同じく端末に保存する。
+// 今までは再読み込みのたびにミュートが外れ、「オフにしたのに鳴る」状態になっていた。
+let audioMuted = (() => {
+	try {
+		return localStorage.getItem("capture-rpg-audio-muted") === "1";
+	} catch {
+		return false;
+	}
+})();
+function ensureAudioCtx() {
+	if (!audioCtx) {
+		const Ctx = window.AudioContext || window.webkitAudioContext;
+		if (!Ctx) return null;
+		audioCtx = new Ctx();
+	}
+	// 2026/12/11 修正(離席復帰): iOS等では離席・割り込みで 'interrupted' になる。
+	// suspended だけ見ていると再開できず、SEもボイスも無音のままになるため両方再開する。
+	if (audioCtx.state === "suspended" || audioCtx.state === "interrupted") {
+		try {
+			const p = audioCtx.resume();
+			if (p && typeof p.catch === "function") p.catch(() => {});
+		} catch {}
+	}
+	return audioCtx;
+}
+// 初回のユーザー操作でAudioContextを起動する (iOS Safariなどはユーザー操作なしで音を鳴らせないため)
+[
+	"click",
+	"touchstart",
+	"keydown"
+].forEach((evt) => {
+	window.addEventListener(evt, () => {
+		ensureAudioCtx();
+		preloadSeSamples();
+	}, {
+		once: true,
+		passive: true
+	});
+});
+/* ---------------------------------------------------------
+実音源SE (2026/12/08 追加): KenneyのCC0効果音パックから選んだ音を
+audio/se/*.mp3 として同梱し、Web Audioで再生する。出どころは
+docs/se-credits.md の台帳に記録する。読み込みが終わるまでは
+従来の合成音にフォールバックするので、無音にはならない。
+--------------------------------------------------------- */
+const SE_SAMPLE_PATHS = {
+	cursor: "audio/se/cursor.mp3",
+	select: "audio/se/select.mp3",
+	confirm: "audio/se/confirm.mp3",
+	confirm2: "audio/se/confirm2.mp3",
+	back: "audio/se/back.mp3",
+	denied: "audio/se/denied.mp3",
+	latch: "audio/se/latch.mp3",
+	metalClick: "audio/se/metal_click.mp3",
+	coins1: "audio/se/coins1.mp3",
+	coins2: "audio/se/coins2.mp3",
+	pickup: "audio/se/pickup.mp3",
+	drop: "audio/se/drop.mp3",
+	creak: "audio/se/creak.mp3",
+	// 効果音ラボ分 (2026/12/08、.binはXORエンコード済みmp3。台帳 docs/se-credits.md)
+	katanaSwing: "audio/se/katana_swing.bin",
+	iai: "audio/se/iai.bin",
+	katanaMulti: "audio/se/katana_multi.bin",
+	punchLight1: "audio/se/punch_light1.bin",
+	punchLight2: "audio/se/punch_light2.bin",
+	punchHeavy1: "audio/se/punch_heavy1.bin",
+	punchHeavy2: "audio/se/punch_heavy2.bin",
+	punchHeavy3: "audio/se/punch_heavy3.bin",
+	punchRobot: "audio/se/punch_robot.bin",
+	shield: "audio/se/shield.bin",
+	healMagic: "audio/se/heal_magic.bin",
+	gaugeHeal: "audio/se/gauge_heal.bin",
+	cure: "audio/se/cure.bin",
+	eat: "audio/se/eat.bin",
+	shipWhistle: "audio/se/ship_whistle.bin",
+	shipCrash: "audio/se/ship_crash.bin",
+	// 2026/12/10 追加(敵船の気づき表示): 効果音ラボ「警告音1」
+	enemyNotice: "audio/se/enemy_notice.bin",
+	warpSe: "audio/se/warp.bin",
+	// 2026/12/09 効果音見直し: 属性技の質感を属性に合った実音源へ差し替え
+	fireMagic: "audio/se/fire_magic.bin",
+	waterSplash: "audio/se/water_splash.bin",
+	leafRustle: "audio/se/leaf_rustle.bin",
+	fleeSe: "audio/se/flee.bin",
+	fall: "audio/se/fall.bin",
+	paper: "audio/se/paper.bin",
+	collapse: "audio/se/collapse.bin",
+	birdsMorning: "audio/se/birds_morning.bin",
+	crowEvening: "audio/se/crow_evening.bin",
+	vSummon: "audio/se/v_summon.bin",
+	vOldmanTaunt: "audio/se/v_oldman_taunt.bin",
+	vCookTaunt: "audio/se/v_cook_taunt.bin",
+	vTroublesome: "audio/se/v_troublesome.bin",
+	vOldmanDefeat: "audio/se/v_oldman_defeat.bin",
+	vVillain: "audio/se/v_villain.bin",
+	vDodge: "audio/se/v_dodge.bin",
+	// 2026/12/10 追加(音): 菌王のセリフと声の一致。ため時は「食らい尽くせ！」、
+	// 覚醒復活は「ぐおっ！」「手加減せんかい！」をセリフの場面に合わせて追加した。
+	vDevour: "audio/se/v_devour.bin",
+	vRoar: "audio/se/v_roar.bin",
+	vNoMercy: "audio/se/v_no_mercy.bin",
+	// 2026/12/10 変更(音): トレーナーの声を性別と一致させる付け替え。
+	// 元素材のキャラ帰属(効果音ラボ公式)で判定し、名前も実態に合わせた。
+	vGirlDefeat: "audio/se/v_girl_defeat.bin",
+	vBoyDefeat1: "audio/se/v_boy_defeat1.bin",
+	vBoyDefeat2: "audio/se/v_boy_defeat2.bin",
+	vFrustrated: "audio/se/v_frustrated.bin",
+	vLadyDefeat: "audio/se/v_lady_defeat.bin",
+	vGirlWin: "audio/se/v_girl_win.bin",
+	vBoyWin1: "audio/se/v_boy_win1.bin",
+	vBoyWin2: "audio/se/v_boy_win2.bin",
+	vGreetBoy: "audio/se/v_greet_boy.bin",
+	vGreetBoy2: "audio/se/v_greet_boy2.bin",
+	vGreetGirl: "audio/se/v_greet_girl.bin",
+	vGreetGirl2: "audio/se/v_greet_girl2.bin",
+	vNotYet: "audio/se/v_notyet.bin",
+	pluck1: "audio/se/pluck1.mp3",
+	pluck2: "audio/se/pluck2.mp3",
+	step0: "audio/se/step0.mp3",
+	step1: "audio/se/step1.mp3",
+	step2: "audio/se/step2.mp3",
+	step3: "audio/se/step3.mp3",
+	step4: "audio/se/step4.mp3",
+	step5: "audio/se/step5.mp3",
+	step6: "audio/se/step6.mp3",
+	step7: "audio/se/step7.mp3",
+	step8: "audio/se/step8.mp3",
+	step9: "audio/se/step9.mp3"
+};
+const seSampleBuffers = new Map();
+const seSampleLoading = new Map();
+function loadSeSample(name) {
+	const path = SE_SAMPLE_PATHS[name];
+	if (!path || seSampleBuffers.has(name) || seSampleLoading.has(name)) return;
+	const ctx = ensureAudioCtx();
+	if (!ctx || typeof fetch !== "function") return;
+	const p = fetch(path).then((r) => {
+		if (!r.ok) throw new Error("se fetch " + r.status);
+		return r.arrayBuffer();
+	}).then((buf) => {
+		// 2026/12/08: 効果音ラボ分はBGMと同じXORエンコード(.bin)で同梱し、ここで復号する
+		if (path.endsWith(".bin")) {
+			const bytes = new Uint8Array(buf);
+			for (let i = 0; i < bytes.length; i++) bytes[i] = (bytes[i] ?? 0) ^ ENCODED_BGM_KEY.charCodeAt(i % ENCODED_BGM_KEY.length);
+			return ctx.decodeAudioData(bytes.buffer);
+		}
+		return ctx.decodeAudioData(buf);
+	}).then((decoded) => {
+		seSampleBuffers.set(name, decoded);
+	}).catch(() => {/* 読めなければ合成音フォールバックのまま */}).finally(() => {
+		seSampleLoading.delete(name);
+	});
+	seSampleLoading.set(name, p);
+}
+function preloadSeSamples() {
+	Object.keys(SE_SAMPLE_PATHS).forEach(loadSeSample);
+}
+// 2026/12/11 追加(音の仕上げ): 同じ実音源が鳴っている最中に再び鳴らすと、
+// 前の音が残ったまま重なって濁る(多段ヒット表示・全体攻撃の連続着弾など)。
+// 同名の音は前の再生を短くフェードして止めてから鳴らし直す(音の奪い合い)。
+// 声素材(v〜)は onEnded でダッキングを戻すため、止めた側の onEnded は呼ばない
+// (呼び出し側の世代トークンでも二重に守っている)。
+const activeSampleVoices = new Map();
+function stealSampleVoice(name) {
+	const prev = activeSampleVoices.get(name);
+	if (!prev) return;
+	activeSampleVoices.delete(name);
+	try {
+		const ctx = ensureAudioCtx();
+		if (ctx) {
+			const now = ctx.currentTime;
+			prev.gain.gain.cancelScheduledValues(now);
+			prev.gain.gain.setValueAtTime(prev.gain.gain.value, now);
+			prev.gain.gain.linearRampToValueAtTime(1e-4, now + .015);
+			prev.src.stop(now + .02);
+		} else {
+			prev.src.stop();
+		}
+	} catch {}
+}
+/** 実音源を鳴らす。鳴らせたら true、まだ読み込めていなければ false (呼び出し側が合成音へフォールバック) */
+function playSample(name, gainScale = .6, rateJitter = 0, delay = 0, opts) {
+	if (audioMuted) return true;
+	const ctx = ensureAudioCtx();
+	if (!ctx) return false;
+	const buffer = seSampleBuffers.get(name);
+	if (!buffer) {
+		loadSeSample(name);
+		return false;
+	}
+	stealSampleVoice(name);
+	const src = ctx.createBufferSource();
+	src.buffer = buffer;
+	if (rateJitter > 0) src.playbackRate.value = 1 + (Math.random() * 2 - 1) * rateJitter;
+	const gain = ctx.createGain();
+	gain.gain.value = Math.max(1e-4, opts && typeof opts.absoluteGain === "number" ? opts.absoluteGain : gainScale * sfxVolume);
+	src.connect(gain).connect(ctx.destination);
+	const voice = {
+		src,
+		gain
+	};
+	activeSampleVoices.set(name, voice);
+	src.onended = () => {
+		if (activeSampleVoices.get(name) === voice) activeSampleVoices.delete(name);
+		if (opts && opts.onEnded) opts.onEnded();
+	};
+	src.start(ctx.currentTime + delay);
+	return true;
+}
+/**
+* 単発の音を鳴らす
+* @param freq     周波数(Hz)
+* @param duration 長さ(秒)
+* @param type     波形 'sine'|'square'|'triangle'|'sawtooth'
+* @param startGain 音量(0〜1程度)
+* @param delay    再生開始までの遅延(秒)
+*/
+function beep(freq, duration, type = "square", startGain = .2, delay = 0) {
+	if (audioMuted) return;
+	const ctx = ensureAudioCtx();
+	if (!ctx) return;
+	const t0 = ctx.currentTime + delay;
+	const osc = ctx.createOscillator();
+	const gain = ctx.createGain();
+	osc.type = type;
+	osc.frequency.setValueAtTime(freq, t0);
+	gain.gain.setValueAtTime(1e-4, t0);
+	gain.gain.linearRampToValueAtTime(Math.max(1e-4, startGain * sfxVolume), t0 + .012);
+	gain.gain.exponentialRampToValueAtTime(1e-4, t0 + duration);
+	osc.connect(gain).connect(ctx.destination);
+	osc.start(t0);
+	osc.stop(t0 + duration + .03);
+}
+/** 周波数がなめらかに変化する音 (「にげる」等のスイープ音に使う) */
+function sweep(freqFrom, freqTo, duration, type = "square", startGain = .2, delay = 0) {
+	if (audioMuted) return;
+	const ctx = ensureAudioCtx();
+	if (!ctx) return;
+	const t0 = ctx.currentTime + delay;
+	const osc = ctx.createOscillator();
+	const gain = ctx.createGain();
+	osc.type = type;
+	osc.frequency.setValueAtTime(freqFrom, t0);
+	osc.frequency.exponentialRampToValueAtTime(Math.max(20, freqTo), t0 + duration);
+	gain.gain.setValueAtTime(1e-4, t0);
+	gain.gain.linearRampToValueAtTime(Math.max(1e-4, startGain * sfxVolume), t0 + .012);
+	gain.gain.exponentialRampToValueAtTime(1e-4, t0 + duration);
+	osc.connect(gain).connect(ctx.destination);
+	osc.start(t0);
+	osc.stop(t0 + duration + .03);
+}
+/**
+* ノイズ(ザーッという音)を鳴らす。水しぶき・風切り音のように「音程のない音」用 (2026/10/13 追加: 釣りの効果音)。
+* フィルターの周波数を freqFrom→freqTo へなめらかに動かすと、水がはねる/吹き抜ける感じになる。
+* @param type 'lowpass'=こもった音(水しぶき) / 'bandpass'・'highpass'=シャッという風切り音
+*/
+function noiseBurst(duration, freqFrom, freqTo, type = "lowpass", startGain = .2, delay = 0) {
+	if (audioMuted) return;
+	const ctx = ensureAudioCtx();
+	if (!ctx) return;
+	const t0 = ctx.currentTime + delay;
+	const len = Math.max(1, Math.floor(ctx.sampleRate * duration));
+	const buf = ctx.createBuffer(1, len, ctx.sampleRate);
+	const data = buf.getChannelData(0);
+	for (let i = 0; i < len; i++) data[i] = Math.random() * 2 - 1;
+	const src = ctx.createBufferSource();
+	src.buffer = buf;
+	const filter = ctx.createBiquadFilter();
+	filter.type = type;
+	filter.frequency.setValueAtTime(freqFrom, t0);
+	filter.frequency.exponentialRampToValueAtTime(Math.max(40, freqTo), t0 + duration);
+	const gain = ctx.createGain();
+	gain.gain.setValueAtTime(1e-4, t0);
+	gain.gain.linearRampToValueAtTime(Math.max(1e-4, startGain * sfxVolume), t0 + .01);
+	gain.gain.exponentialRampToValueAtTime(1e-4, t0 + duration);
+	src.connect(filter).connect(gain).connect(ctx.destination);
+	src.start(t0);
+	src.stop(t0 + duration + .03);
+}
+/** 指定した周波数を、耳につかない範囲(既定±7%)でわずかにランダムにずらす。
+*  2026/09/11 追加: hit()等の高頻度SFXが毎回寸分違わず同じ音程で鳴ると、
+*  連打しているうちに機械的でチープに聞こえてくる(音のマンネリ化)。
+*  合成音源(発振器)ならではの利点として、freq自体を毎回わずかに揺らすだけで
+*  実音源のピッチベンドに相当する効果を安価に得られる。 */
+function jitterFreq(freq, pct = .07) {
+	return freq * (1 + (Math.random() * 2 - 1) * pct);
+}
+/** 属性音の直近の発火時刻(属性ごと)。二重発火の抑制に使う */
+const lastElementCastAt = {};
+/** 効果音まとめ。SFX.hit() のように呼ぶ */
+const SFX = {
+	cursor() {
+		if (!playSample("cursor", .35)) beep(jitterFreq(440, .03), .035, "square", .09);
+	},
+	/** 主人公以外の会話用。意味のある音声ではなく、短い「ほにゃ」系の声チップ。 */
+	dialogueBlip(pitch = 0) {
+		const base = 245 + Math.max(-55, Math.min(80, pitch));
+		beep(jitterFreq(base, .035), .055, "triangle", .075);
+		beep(jitterFreq(base * 1.28, .04), .045, "sine", .045, .035);
+	},
+	// 2026/09/14 修正: 「はい/いいえ」確認ダイアログ(港の乗船確認・どうぐや入店確認など、
+	// ゲーム中いちばん頻繁に開く確認ダイアログ)のたびにこのmenu()が鳴るが、square波の
+	// 鋭いbeepがスマホのスピーカーだと「プルプルプルル」という電話の呼び出し音のように
+	// 聞こえるという報告を受けて調整。前回(09-13)はTTSのrate/pitchを疑って直したが、
+	// 確認ダイアログの文言はTTS(speakDialogueLine)を通していないため無関係だった。
+	// 本命はこちらの単発square波beepと判断し、triangle波の2音チャイムに差し替えて
+	// 電子ブザーっぽさを削った(実機未検証、変わらなければ引き続き要調査)。
+	menu() {
+		if (!playSample("confirm", .45)) {
+			beep(660, .05, "triangle", .13);
+			beep(880, .06, "triangle", .1, .045);
+		}
+	},
+	cancel() {
+		if (!playSample("back", .45)) beep(320, .06, "square", .12);
+	},
+	/** 押せないボタン・選べない項目の「禁止」音 (2026/12/08 追加) */
+	denied() {
+		if (!playSample("denied", .5)) {
+			beep(185, .09, "square", .14);
+			beep(185, .09, "square", .12, .1);
+		}
+	},
+	// 2026/10/22 更新: 命中音は戦闘中もっとも頻繁に鳴るため、ダメージ量で
+	// 軽い/中くらい/重いを聞き分けられるようにする。会心時は呼び出し側の
+	// critHit()を優先し、通常hitを重ねない。
+	// 引数なしの既存呼び出しと静的検査との互換性を保つ基本音。
+	hit() {
+		if (!playSample(Math.random() < .5 ? "punchLight1" : "punchLight2", .55, .06)) beep(jitterFreq(150), .09, "square", .22);
+	},
+	hitByDamage(damage = 0, critical = false) {
+		if (critical) return;
+		const tier = damage >= 24 ? "heavy" : damage >= 11 ? "medium" : "light";
+		// 2026/12/08: 効果音ラボのパンチ音へ差し替え (軽い/中/重いの3段階、重いは2種を回す)。
+		// 読み込めていない間は従来の合成音で鳴らす。
+		if (tier === "heavy") {
+			if (!playSample(Math.random() < .5 ? "punchHeavy1" : "punchHeavy3", .7, .05)) {
+				sweep(jitterFreq(310, .06), 105, .2, "square", .3);
+				noiseBurst(.13, 1800, 500, "lowpass", .12);
+			}
+		} else if (tier === "medium") {
+			if (!playSample("punchHeavy2", .6, .06)) {
+				sweep(jitterFreq(225, .07), 125, .15, "square", .24);
+				beep(jitterFreq(520, .06), .055, "triangle", .1, .025);
+			}
+		} else {
+			if (!playSample(Math.random() < .5 ? "punchLight1" : "punchLight2", .5, .07)) {
+				beep(jitterFreq(175, .09), .075, "square", .2);
+				beep(jitterFreq(350, .045), .04, "triangle", .08, .025);
+			}
+		}
+	},
+	hitBig() {
+		if (!playSample("punchHeavy1", .8, .04)) sweep(jitterFreq(280, .05), jitterFreq(90, .1), .18, "square", .28);
+	},
+	// 2026/12/08 追加(音の点検): 缶づめ兵など金属っぽい敵への打撃はロボットパンチ音
+	hitMetal() {
+		if (!playSample("punchRobot", .6, .05)) beep(jitterFreq(190), .09, "square", .2);
+	},
+	defend() {
+		if (!playSample("shield", .6, .03)) beep(jitterFreq(220, .04), .1, "triangle", .18);
+	},
+	// 2026/10/20 追加: 「アクション(攻撃・技)の効果音が出ていない」との指摘で調査。
+	//   attack / critHit / pickup / select / warp は、呼び出す側(戦闘のカメラ・図鑑・迷路)には書いてあったのに、
+	//   このファイルに本体が無く、`typeof SFX.attack === 'function'` の確認で毎回すり抜けて無音になっていた(呼び出しだけ残った死んだコード)。
+	//   本体を足して鳴るようにした。あわせて、技の属性ごとの音(elementCast)と、魔法のフォーク用の音も追加。
+	/** 攻撃の振り(風切り音)。モーションの系統で音を選ぶ。
+	*  2026/12/11 修正(音の仕上げ): 以前は全モーションで刀音が鳴り、平手打ち・爪・
+	*  体当たり等の攻撃でも「剣の音+パンチ音」が重なって聞こえていた。
+	*  刀音は斬撃系(slash/thrust/smash)だけにし、体を使う動きは風切り音の合成音、
+	*  ブレス・弾は属性音/発射音が別にあるので振り音を鳴らさない。 */
+	attack(type = "normal") {
+		if (type === "breath" || type === "bolt") return;
+		if (type === "slash") {
+			if (!playSample("katanaSwing", .48, .05)) noiseBurst(.14, jitterFreq(2400, .08), 700, "bandpass", .15);
+		} else if (type === "thrust") {
+			if (!playSample("iai", .48, .04)) noiseBurst(.11, 3400, 900, "bandpass", .14);
+		} else if (type === "smash") {
+			if (!playSample("katanaMulti", .42, .04)) {
+				noiseBurst(.2, 520, 150, "lowpass", .2);
+				sweep(jitterFreq(150, .06), 70, .17, "triangle", .2);
+			}
+		} else if (type === "clamp") {
+			if (!playSample("metalClick", .5, .06)) noiseBurst(.08, 3600, 1200, "highpass", .12);
+		} else if (type === "bodyslam" || type === "roll" || type === "headbutt") {
+			noiseBurst(.22, 700, 180, "lowpass", .16);
+			sweep(jitterFreq(170, .06), 80, .18, "triangle", .13);
+		} else {
+			// normal / spin / jump / wobble / slap / claw / doubleSlap など体を使う動き
+			noiseBurst(.2, jitterFreq(2300, .08), 650, "bandpass", .13);
+		}
+	},
+	/** 会心の一撃: 重い打撃音+高い金属音 (2026/12/11: 居合音の重ねをやめ、打撃音1系統にそろえた) */
+	critHit() {
+		if (playSample("punchHeavy1", .65, .03)) {
+			beep(1760, .14, "triangle", .12, .09);
+		} else {
+			sweep(900, 180, .13, "square", .26);
+			noiseBurst(.1, 4200, 1500, "highpass", .15);
+			beep(1320, .1, "triangle", .18, .03);
+			beep(1760, .14, "triangle", .14, .09);
+		}
+	},
+	/** 技を放つ音。属性ごとに違う: 炎=燃え上がる / 水=しぶき / 自然=葉ずれ / 光=きらめき / 闇=低い唸り */
+	elementCast(element = "fire") {
+		// 2026/12/11 追加(音の仕上げ): 属性演出は攻撃側と着弾側の両方から呼ばれる経路があり、
+		// 同じ属性音が約250ms差で二重に鳴っていた。同じ属性は400ms以内の再発火を止める。
+		const nowMs = performance.now();
+		if (nowMs - (lastElementCastAt[element] ?? -1e3) < 400) return;
+		lastElementCastAt[element] = nowMs;
+		// 2026/12/08: 属性ごとの質感を実音源で重ねる (炎=斬撃の風 / 水=ガラスのしぶき /
+		// 自然=葉ずれ代わりのページめくり / 光=弦のはじき / 闇=低いきしみ)
+		// 2026/12/09 効果音見直し: 炎=火炎魔法 / 水=水しぶき / 自然=葉ずれ の実音源へ差し替え
+		if (element === "water") playSample("waterSplash", .4);
+		else if (element === "nature") playSample("leafRustle", .4);
+		else if (element === "light") playSample("pluck2", .35);
+		else if (element === "dark") playSample("creak", .35);
+		else playSample("fireMagic", .4);
+		if (element === "water") {
+			sweep(480, 900, .22, "sine", .14);
+			noiseBurst(.3, 1600, 500, "lowpass", .14);
+			beep(jitterFreq(1100, .05), .07, "sine", .1, .12);
+		} else if (element === "nature") {
+			noiseBurst(.26, 3200, 1800, "highpass", .1);
+			[
+				523,
+				659,
+				784
+			].forEach((f, i) => beep(f, .09, "triangle", .11, i * .06));
+		} else if (element === "light") {
+			[
+				1047,
+				1319,
+				1568,
+				2093
+			].forEach((f, i) => beep(f, .12, "sine", .11, i * .05));
+			sweep(600, 2400, .28, "triangle", .07);
+		} else if (element === "dark") {
+			sweep(280, 70, .42, "sawtooth", .16);
+			noiseBurst(.36, 420, 120, "lowpass", .16);
+		} else {
+			noiseBurst(.34, 500, 2400, "bandpass", .18);
+			sweep(180, 540, .3, "sawtooth", .12);
+		}
+	},
+	// 魔法のフォーク: ため(きらめきが駆け上がる) → 投げる(風を切る) → 命中(重い一撃+澄んだ音)
+	forkCharge() {
+		sweep(420, 1500, .65, "triangle", .12);
+		[
+			880,
+			1175,
+			1568
+		].forEach((f, i) => beep(f, .1, "sine", .1, .18 + i * .12));
+	},
+	forkThrow() {
+		noiseBurst(.32, 3600, 900, "bandpass", .17);
+		sweep(1300, 320, .3, "sine", .1);
+	},
+	forkHit() {
+		sweep(jitterFreq(300, .05), 80, .2, "square", .3);
+		noiseBurst(.16, 2800, 700, "bandpass", .16);
+		[1319, 1760].forEach((f, i) => beep(f, .18, "triangle", .14, .05 + i * .07));
+	},
+	// 迷路・図鑑で呼ばれていたが本体が無かったもの
+	pickup() {
+		if (!playSample("pickup", .5, .04)) {
+			beep(jitterFreq(880, .03), .06, "triangle", .13);
+			beep(jitterFreq(1175, .03), .09, "triangle", .12, .05);
+		}
+	},
+	select() {
+		if (!playSample("select", .4)) beep(jitterFreq(520, .03), .06, "triangle", .12);
+	},
+	warp() {
+		if (!playSample("warpSe", .55)) {
+			sweep(300, 1400, .35, "sine", .14);
+			sweep(1400, 300, .3, "triangle", .1, .3);
+		}
+	},
+	// 2026/09/16 追加: 「足音が無い」との指摘を受けて追加。移動中に一定間隔で鳴らす、
+	// ごく短く控えめな「コッ」という低めの音。毎回わずかにピッチを揺らして単調さを消す。
+	footstep() {
+		if (!playSample("step" + Math.floor(Math.random() * 10), .3, .05)) beep(jitterFreq(110, .12), .045, "square", .07);
+	},
+	heal() {
+		if (!playSample("healMagic", .5)) {
+			playSample("pluck1", .45);
+			[
+				523,
+				659,
+				784
+			].forEach((f, i) => beep(f, .14, "sine", .12, i * .07));
+		}
+	},
+	/** MP回復 (2026/12/08 追加、効果音ラボ「ゲージ回復」) */
+	mpHeal() {
+		if (!playSample("gaugeHeal", .5)) {
+			playSample("pluck1", .4);
+			beep(784, .12, "sine", .1);
+			beep(1047, .14, "sine", .1, .07);
+		}
+	},
+	/** 状態治療・復活のくすり (2026/12/08 追加、効果音ラボ「ステータス治療」) */
+	cure() {
+		if (!playSample("cure", .5)) {
+			playSample("pluck1", .4);
+			[
+				659,
+				784,
+				988
+			].forEach((f, i) => beep(f, .12, "sine", .1, i * .06));
+		}
+	},
+	/** 船の出航 (2026/12/08 追加、効果音ラボ「大型船の汽笛」) */
+	shipWhistle() {
+		if (!playSample("shipWhistle", .45)) {
+			sweep(220, 330, .4, "triangle", .12);
+		}
+	},
+	/** 敵船との接触 (2026/12/08 追加、効果音ラボ「船が岩に衝突」) */
+	shipCrash() {
+		if (!playSample("shipCrash", .6)) {
+			noiseBurst(.25, 900, 200, "lowpass", .2);
+		}
+	},
+	/** 敵船がこちらに気づいたときの発見音 (2026/12/10 追加) */
+	enemyNotice() {
+		if (!playSample("enemyNotice", .55)) {
+			beep(1320, .07, "square", .12);
+			beep(1320, .07, "square", .12, .11);
+			beep(1760, .09, "square", .12, .22);
+		}
+	},
+	/** 崩れる音 (最終ボス撃破など) */
+	collapse() {
+		if (!playSample("collapse", .5)) {
+			noiseBurst(.4, 600, 150, "lowpass", .16);
+		}
+	},
+	/** 海図・図鑑を開く紙の音 (2026/12/11: 実測-24.8 LUFSと小さかったため持ち上げた) */
+	page() {
+		if (!playSample("paper", .9, .03)) {
+			noiseBurst(.12, 3e3, 1500, "highpass", .08);
+		}
+	},
+	/** 敵・ボス・トレーナーの声 (2026/12/08 追加、効果音ラボ声素材。nameはSE_SAMPLE_PATHSのv〜) */
+	// 2026/12/08 変更: ボス・トレーナーの声もタケオのボイスと同じ仕組みに乗せる。
+	// ボイス設定(オン/オフ・音量)に連動し、再生中はBGMを下げる(ダッキング)。
+	voice(name) {
+		if (typeof window.isTakeoVoiceEnabled === "function" && !window.isTakeoVoiceEnabled()) return;
+		const vol = typeof window.getVoiceVolume === "function" ? window.getVoiceVolume() : .9;
+		const token = ++voiceDuckToken;
+		const played = playSample(name, .85, 0, 0, {
+			absoluteGain: .85 * vol,
+			onEnded: () => {
+				if (token === voiceDuckToken) setBgmDucking(false);
+			}
+		});
+		if (played) setBgmDucking(true);
+	},
+	captureThrow() {
+		sweep(260, 700, .25, "sine", .15);
+	},
+	// 2026-12-02 追加(お弁当箱の捕獲演出): 箱がゆれるたびの短い「カタッ」という音。
+	captureTick() {
+		if (!playSample("metalClick", .7)) beep(1250, .05, "square", .12);
+	},
+	captureSuccess() {
+		[
+			392,
+			494,
+			659,
+			784
+		].forEach((f, i) => beep(f, .12, "triangle", .2, i * .09));
+	},
+	captureFail() {
+		sweep(320, 120, .28, "sawtooth", .2);
+	},
+	levelUp() {
+		[
+			523,
+			659,
+			784,
+			1047
+		].forEach((f, i) => beep(f, .13, "square", .2, i * .08));
+	},
+	skillReady() {
+		sweep(220, 880, .32, "sawtooth", .16);
+	},
+	// 2026/12/02 追加(戦闘の刷新E・音): ボスの必殺技の前の「ため」の音。低い音から高い音へ
+	// 上がっていく溜めの音(約0.8秒)。forkCharge は捕獲の音、skillReady は技名バナーの音で
+	// 流用すると混乱するため、ボス必殺技の溜め専用に新しく作った。1050msの待ちの間に収まる。
+	bossChargeUp() {
+		sweep(180, 900, .8, "sine", .14);
+		sweep(600, 1800, .8, "triangle", .07);
+		beep(1320, .08, "triangle", .1, .75);
+	},
+	// 2026/12/11 追加: ため攻撃の音。chargeGather=ため開始(光が集まる上昇音)、
+	// chargePulse=ため中の小さな脈動音(少しずつ上がる)、chargeRelease=解放の閃光音、
+	// counterSlash=反撃の切り返し音。ボス必殺の溜め音とは分けて作った
+	chargeGather() {
+		sweep(240, 760, .65, "sine", .12);
+		[
+			523,
+			659,
+			784
+		].forEach((f, i) => beep(f, .09, "triangle", .08, .12 + i * .14));
+		beep(1175, .1, "triangle", .1, .6);
+	},
+	chargePulse(step = 0) {
+		const f = 520 + Math.min(6, Math.max(0, step)) * 45;
+		beep(f, .07, "triangle", .05);
+		beep(f * 1.5, .05, "sine", .03, .04);
+	},
+	chargeRelease() {
+		sweep(900, 1800, .12, "triangle", .14);
+		noiseBurst(.18, 2600, 900, "bandpass", .12);
+		beep(1568, .12, "sine", .1, .05);
+	},
+	counterSlash() {
+		sweep(1400, 500, .09, "sawtooth", .1);
+		beep(2093, .06, "triangle", .08, .02);
+	},
+	// 2026/12/11 追加: まねるの合図音(短い2音)と背水の一撃の着弾音(HPが低いほど強い)
+	mimicCopy() {
+		beep(784, .07, "triangle", .09);
+		beep(1175, .09, "triangle", .1, .08);
+	},
+	desperateStrike(intensity = 0) {
+		const inten = Math.max(0, Math.min(1, intensity));
+		sweep(300 + inten * 300, 900 + inten * 700, .1, "sawtooth", .08 + inten * .07);
+		noiseBurst(.12 + inten * .1, 1800, 700, "bandpass", .07 + inten * .06);
+	},
+	evolve() {
+		[
+			330,
+			415,
+			523,
+			659,
+			880
+		].forEach((f, i) => beep(f, .15, "triangle", .2, i * .09));
+	},
+	// 2026/12/11 調整(音の仕上げ): coins1は実測-23.1 LUFSで他のSE(-16.4前後)より約7dB小さかったため持ち上げた
+	coin() {
+		if (!playSample("coins1", .8, .03)) {
+			beep(jitterFreq(988, .03), .06, "square", .16);
+			beep(jitterFreq(1318, .03), .08, "square", .14, .05);
+		}
+	},
+	chest() {
+		if (playSample("latch", .5)) {
+			playSample("coins1", .55, 0, .12);
+		} else {
+			[
+				440,
+				587,
+				698
+			].forEach((f, i) => beep(f, .1, "sine", .075, i * .07));
+		}
+	},
+	// 2026/12/03 追加: 金の宝箱専用の「ピコーン」。ふつうの宝箱(chest: 440〜698Hzの控えめな3音)とは
+	// はっきり差をつけるため、高い音が一気に跳ね上がる主音(1568→3136Hzのsineスイープ)に、
+	// 駆け上がるきらめき(2093/2637/3136Hz)と最後に残る高い余韻(4186Hz)を重ねた。
+	// 全体で約0.6秒。beep/sweep 経由なので、ミュート・音量設定は他の効果音と同じに効く。
+	goldChest() {
+		playSample("coins2", .75);
+		sweep(1568, 3136, .16, "sine", .13);
+		[
+			2093,
+			2637,
+			3136
+		].forEach((f, i) => beep(f, .14, "sine", .11, .07 + i * .055));
+		beep(4186, .3, "sine", .05, .26);
+	},
+	// 2026/12/03 追加(dh): 動くチョコ壁の音。rumble=壁が上がる前の「ゴゴゴ」という地鳴り(警告用)。
+	// thud=壁がせり上がりきった瞬間の「ドンッ」。どちらも低い音だけにして、戦闘の音と区別する。
+	chocoRumble() {
+		noiseBurst(.55, 320, 70, "lowpass", .16);
+		sweep(jitterFreq(90, .08), 52, .5, "triangle", .13);
+	},
+	chocoThud() {
+		noiseBurst(.16, 700, 180, "lowpass", .22);
+		sweep(jitterFreq(140, .06), 58, .14, "triangle", .22);
+	},
+	// 2026/12/03 追加(dj): 驚き要素5つの音。surprisePop=壁が剥がれる・大群が現れる・
+	// 偽の出口が消えるときの「ポンッ」。pitfallFall=落とし穴に落ちるときの「ヒュ〜ッ」。
+	surprisePop() {
+		sweep(320, 980, .12, "sine", .15);
+		beep(1250, .09, "sine", .1, .1);
+	},
+	pitfallFall() {
+		sweep(920, 170, .55, "sine", .14);
+		beep(88, .16, "sine", .2, .55);
+	},
+	// 2026/12/10 追加: ステージ7の鉄板を踏んだときの「ジューッ」(自前合成のみ)
+	grillSizzle() {
+		noiseBurst(.45, 5200, 2400, "highpass", .14);
+		noiseBurst(.3, 3400, 1800, "bandpass", .08, .05);
+	},
+	// ごほうびのファンファーレ(旧ガチャ音を汎用ジングルとして改名。2026/12/06 ガチャ削除)
+	fanfare() {
+		[
+			300,
+			500,
+			700,
+			900,
+			1200
+		].forEach((f, i) => beep(f, .08, "square", .13, i * .05));
+	},
+	// ピエロのルーレット演出 (2026/12/09 追加: ダブルアップ大刷新)。自前合成のみで外部音源は使わない。
+	// drumroll=近づいたときの短い太鼓の連打、rouletteTick=ルーレットが回る間のカチカチ音。
+	drumroll() {
+		for (let i = 0; i < 14; i++) noiseBurst(.03, 900, 500, "bandpass", .12, i * .045);
+		beep(180, .12, "triangle", .16, .63);
+	},
+	rouletteTick() {
+		beep(1100, .03, "square", .07);
+	},
+	// クイズ専用の正解/不正解音 (2026/12/09 効果音見直し: レベルアップ音・捕獲失敗音の流用をやめた)
+	quizCorrect() {
+		[
+			784,
+			988,
+			1319
+		].forEach((f, i) => beep(f, .11, "triangle", .16, i * .07));
+		beep(1568, .22, "sine", .1, .21);
+	},
+	quizWrong() {
+		beep(220, .14, "triangle", .14);
+		beep(185, .2, "triangle", .12, .13);
+	},
+	// 「タメ」演出用(2026/08/15追加・仕様会議⑩。2026/12/06 ガチャ削除で改名): 段階が多いほど
+	// 駆け上がる音のステップ数と最終到達音の高さが上がり、盛り上がりが伝わるようにしている
+	chargeUp(rarity = 1) {
+		const steps = 4 + rarity * 2;
+		const topFreq = 300 + rarity * 140;
+		for (let i = 0; i < steps; i++) {
+			const f = 260 + (topFreq - 260) * (i / (steps - 1));
+			beep(f, .09, "sine", .09, i * (.32 / steps));
+		}
+	},
+	save() {
+		if (!playSample("confirm2", .45)) {
+			beep(700, .05, "sine", .14);
+			beep(900, .08, "sine", .14, .06);
+		}
+	},
+	bossAppear() {
+		[
+			110,
+			110,
+			146,
+			110
+		].forEach((f, i) => beep(f, .22, "sawtooth", .24, i * .24));
+	},
+	// 2026/12/02 追加(ボス戦の会話演出): ボス登場の短い叫び。低い唸り声のような音。
+	// bossAppear(登場の合図のフレーズ)とは別で、登場演出の着地の瞬間に鳴らす。
+	bossRoar() {
+		sweep(180, 55, .7, "sawtooth", .28);
+		sweep(90, 45, .7, "sawtooth", .2, .05);
+		noiseBurst(.5, 900, 250, "lowpass", .12, .05);
+	},
+	victory() {
+		[
+			523,
+			659,
+			784,
+			1047,
+			1319
+		].forEach((f, i) => beep(f, .16, "square", .18, i * .1));
+	},
+	wipe() {
+		[
+			400,
+			340,
+			280,
+			220
+		].forEach((f, i) => beep(f, .22, "sawtooth", .18, i * .18));
+	},
+	flee() {
+		if (!playSample("fleeSe", .5)) sweep(440, 900, .2, "sine", .14);
+	},
+	fleeSuccess() {
+		sweep(360, 980, .28, "triangle", .16);
+		[
+			784,
+			1047,
+			1319
+		].forEach((f, i) => beep(f, .12, "triangle", .14, .08 + i * .08));
+	},
+	allOutStart() {
+		// 2026/12/08 変更: 全員で一斉にかかる感じに。開始は連続素振り、打撃は素振り+命中、締めは居合+崩れる音
+		// 2026/12/11 修正(音の仕上げ): 開始の合図は刀音ではなく全員の踏み込みの風切り音にそろえた
+		noiseBurst(.22, 900, 180, "lowpass", .16);
+		noiseBurst(.18, 2400, 700, "bandpass", .1, .06);
+		[
+			196,
+			294,
+			392
+		].forEach((f, i) => beep(f, .22, "sawtooth", .16, i * .055));
+	},
+	allOutStrike(index = 0) {
+		// 2026/12/11 修正(音の仕上げ): 振り音と打撃音はモーション側(SFX.attack)と
+		// 被弾演出(triggerHitReaction)が鳴らすため、ここでは音階の合図だけにする。
+		// 以前は刀音+パンチ音をここでも鳴らし、1撃で刀音2回・パンチ2回になっていた。
+		const notes = [
+			330,
+			392,
+			494,
+			587,
+			659,
+			784
+		];
+		const f = notes[Math.abs(index) % notes.length] ?? 330;
+		sweep(f, f * 1.8, .12, "triangle", .11);
+	},
+	allOutFinish() {
+		playSample("iai", .6, .02);
+		playSample("punchHeavy1", .65, .03, .08);
+		playSample("collapse", .3, .02, .1);
+		noiseBurst(.28, 1500, 260, "lowpass", .18);
+		[
+			392,
+			494,
+			659,
+			784,
+			1047
+		].forEach((f, i) => beep(f, i === 4 ? .32 : .11, "triangle", .17, i * .065));
+	},
+	enemyDefeat() {
+		playSample("fall", .55, .04);
+		playSample("drop", .4, .04, .05);
+		sweep(260, 90, .3, "sawtooth", .16);
+		beep(110, .2, "sine", .13, .05);
+	},
+	allyFaint() {
+		sweep(420, 150, .32, "sine", .16);
+		beep(105, .22, "triangle", .13, .08);
+	},
+	// 2026/10/07 追加: 拠点(島)帰還時の「全快ジングル」 (テテテテッ・テッ・テー♪)
+	inn() {
+		const melody = [
+			523.25,
+			587.33,
+			659.25,
+			698.46,
+			783.99,
+			1046.5
+		];
+		melody.forEach((f, i) => {
+			const dur = i === melody.length - 1 ? .45 : .11;
+			const t = i * .105;
+			beep(f, dur, "triangle", .22, t);
+			beep(f * .5, dur, "sine", .15, t);
+		});
+	},
+	// 2026/10/07 追加: ステージクリア時のファンファーレ
+	stageClearFanfare() {
+		const notes = [
+			523.25,
+			659.25,
+			783.99,
+			1046.5,
+			880,
+			1046.5
+		];
+		notes.forEach((f, i) => {
+			const dur = i >= 4 ? .35 : .12;
+			const t = i * .11;
+			beep(f, dur, "square", .22, t);
+			beep(f * .5, dur, "triangle", .16, t);
+		});
+	},
+	// 2026/10/07 追加: 全滅時のゲームオーバーシネマティックSE
+	gameOver() {
+		const notes = [
+			392,
+			369.99,
+			349.23,
+			311.13,
+			261.63
+		];
+		notes.forEach((f, i) => {
+			const t = i * .28;
+			beep(f, .45, "sawtooth", .18, t);
+			beep(f * .5, .5, "sine", .22, t);
+		});
+	},
+	// エンカウント演出 (2026/08/15追加・仕様会議④): 「てれてれてれ…ジャジャーン」
+	encounterJingle() {
+		// てれてれてれ: 軽快な連続ブリップ
+		[
+			700,
+			740,
+			700,
+			760,
+			820
+		].forEach((f, i) => beep(f, .05, "square", .13, i * .075));
+		// ジャジャーン: ブリップの後に低めの和音でズドンと締める
+		const stab = 5 * .075 + .06;
+		[
+			130,
+			164,
+			196
+		].forEach((f) => beep(f, .4, "sawtooth", .22, stab));
+	},
+	// 胃袋・食中毒システム (2026/08/01 追加)
+	// 2026/12/08 変更: 効果音ラボ「お菓子を食べる」へ差し替え (読み込めていない間は従来のもぐもぐ合成音)
+	// 2026/12/11 調整(音の仕上げ): eatは実測-22.3 LUFSで他のSEより約6dB小さかったため持ち上げた
+	eat() {
+		if (!playSample("eat", .95, .03)) [
+			260,
+			300,
+			260,
+			320
+		].forEach((f, i) => beep(f, .07, "triangle", .15, i * .09));
+	},
+	// 2026/10/13 追加: 釣りの効果音(島の釣り場)。水の音はノイズ、アタリ・ピチピチは短いビープで合成する。
+	fishCast() {
+		noiseBurst(.22, 1800, 5e3, "bandpass", .12);
+		sweep(260, 700, .18, "sine", .07);
+	},
+	fishSplash(power = 1) {
+		const p = Math.max(.4, Math.min(2, power));
+		noiseBurst(.18 + .12 * p, 2600, 450, "lowpass", .14 * p);
+		beep(jitterFreq(190, .1), .12, "sine", .1 * p, .02);
+	},
+	fishBite() {
+		beep(988, .07, "triangle", .2);
+		beep(1319, .1, "triangle", .2, .08);
+	},
+	fishJump() {
+		sweep(320, 900, .22, "sine", .13);
+	},
+	fishFlop() {
+		[
+			0,
+			.17,
+			.33,
+			.46,
+			.57
+		].forEach((d, i) => beep(jitterFreq(220 - i * 18, .08), .045, "triangle", .15, d));
+	},
+	fishFail() {
+		sweep(520, 190, .25, "sine", .12);
+	},
+	poisonHit() {
+		sweep(180, 70, .3, "sawtooth", .22);
+	},
+	// スイートポテト専用ボイス・SE
+	sweetPotatoChirp() {
+		sweep(784, 1174, .12, "sine", .16);
+		beep(1318, .08, "sine", .12, .08);
+	},
+	sweetPotatoHappy() {
+		[
+			880,
+			1046,
+			1318,
+			1760
+		].forEach((f, i) => beep(f, .1, "sine", .15, i * .055));
+	},
+	sweetPotatoSad() {
+		[
+			659,
+			523,
+			440
+		].forEach((f, i) => beep(f, .16, "sine", .12, i * .1));
+	}
+};
+/* ---------------------------------------------------------
+BGM (音源ファイルはユーザー側で用意する想定)
+--------------------------------------------------------- */
+// 2026/09/16 修正: 「BGM切り替えがel.src差し替え→即playのハードカットで味気ない」との
+// 指摘を受け、クロスフェード対応に変更。#bgm-player と #bgm-player-2 の2つを交互に使い、
+// 再生中の側をフェードアウトしながら、もう片方に新しい曲をフェードインで重ねる。
+let bgmActiveSlot = 1;
+let bgmFadeToken = 0;
+// 2026/12/11 追加(離席復帰): 「今はBGMが鳴っているべきか」の再生意図。
+// playBgm で立て、stopBgm(意図的な静寂演出)で下ろす。離席中にブラウザ/OSが
+// 再生を止めても、復帰時に意図が立っていれば再開できるようにするため。
+let bgmIntentPlaying = false;
+// HTMLMediaElement.volume は 0〜1 以外を受け付けない。
+// フェードの割り込みやブラウザ側の丸めで一時的に範囲外になっても、
+// その値をそのまま代入して IndexSizeError を起こさないようにする。
+function clampAudioVolume(value) {
+	return Math.min(1, Math.max(0, Number.isFinite(value) ? value : 0));
+}
+function getBgmEl(slot = bgmActiveSlot) {
+	return document.getElementById(slot === 1 ? "bgm-player" : "bgm-player-2");
+}
+// 2026/12/06 追加(タケオのボイス): ボイス再生中はBGMを少し下げる(ダッキング)。
+// 実効音量は常にこの係数を掛けた値にし、曲切り替え・音量変更・ミュートの
+// どの経路でもダッキングが外れないようにする。
+let bgmDuckFactor = 1;
+let voiceDuckToken = 0;
+// 2026/12/08 追加(監視監査): BGMのラウドネスが曲ごとに最大10.45dBばらついていたため、
+// 実測LUFSから -16 LUFS 基準の曲別ゲインを掛ける(音源ファイル自体は変更しない)。
+// HTMLAudioElementのvolumeは1.0が上限のため、基準より小さい曲はそのまま(下げ方向のみ補正)。
+const BGM_TRACK_GAIN = {
+	"autumn_forest.bin": .508,
+	"battle.bin": .372,
+	"boss1.bin": .601,
+	"boss_alt2.bin": .761,
+	"boss_alt3.bin": .496,
+	"box.bin": .598,
+	"desert.bin": .58,
+	"dragon_stage.bin": .82,
+	"final_battle.bin": 1,
+	"forest_plain.bin": .543,
+	"haunted_house.bin": 1,
+	"island.bin": 1,
+	"mysterious_forest.bin": .571,
+	"peaceful_beach.bin": .649,
+	"peaceful_stage.bin": .914,
+	"sail_area1.bin": 1,
+	"sail_area3.bin": 1,
+	"sail_area4.bin": .658,
+	"sea.bin": .462,
+	"shop.bin": .606,
+	"snow_stage.bin": .732,
+	"stage1.bin": .405,
+	"stage_clear.bin": .535,
+	"stage_generic1.bin": .609,
+	"title.bin": .648,
+	"upbeat_area.bin": .481,
+	// 2026/12/09 BGM割り当て修正分: ファイル自体を -9.9 (ボス) / -9.3 (探索) LUFS に
+	// そろえてあるため、-16 LUFS 基準への換算ゲインを足す (足さないと約6dB大きい)
+	"boss6.bin": .496,
+	"boss14.bin": .496,
+	"boss15.bin": .496,
+	"boss103.bin": .496,
+	"boss104.bin": .496,
+	"boss105.bin": .496,
+	"stage7.bin": .462,
+	"stage10.bin": .462,
+	"stage105.bin": .462,
+	"strong_enemy.bin": .496,
+	"ending.bin": .51,
+	"village.bin": .496,
+	"stage9.bin": .505
+};
+let bgmTrackGainFactor = 1;
+function setBgmTrackGainForSrc(src) {
+	if (!src || src.startsWith("blob:")) return;
+	const file = src.split("/").pop() || "";
+	bgmTrackGainFactor = BGM_TRACK_GAIN[file] ?? 1;
+}
+// 2026/12/09 追加(監視監査): BGMのループ継ぎ目の無音ギャップ対策。
+// 曲の頭と末尾にある無音(-50dB以下)を実測し、ループ時は無音区間を飛ばして
+// 継ぎ目なく回す。音源ファイル自体は変更しない(再生位置の制御だけ)。
+// 値は ffmpeg silencedetect(noise=-50dB) の実測。start=最初の音、end=最後の音の終わり。
+const BGM_LOOP_POINTS = {
+	"autumn_forest.bin": {
+		start: .153,
+		end: 106.231
+	},
+	"battle.bin": {
+		start: .297,
+		end: 211.267
+	},
+	"boss1.bin": {
+		start: 0,
+		end: 110.387
+	},
+	"boss_alt2.bin": {
+		start: 0,
+		end: 126.118
+	},
+	"boss_alt3.bin": {
+		start: 0,
+		end: 91.969
+	},
+	"desert.bin": {
+		start: .161,
+		end: 107.987
+	},
+	"dragon_stage.bin": {
+		start: 0,
+		end: 108.406
+	},
+	"forest_plain.bin": {
+		start: .173,
+		end: 150.698
+	},
+	"haunted_house.bin": {
+		start: 0,
+		end: 222.967
+	},
+	"island.bin": {
+		start: .114,
+		end: 81.786
+	},
+	"mysterious_forest.bin": {
+		start: .431,
+		end: 84.779
+	},
+	"peaceful_beach.bin": {
+		start: .662,
+		end: 87.414
+	},
+	"sea.bin": {
+		start: .336,
+		end: 176.52
+	},
+	"snow_stage.bin": {
+		start: .428,
+		end: 94.678
+	},
+	"strong_enemy.bin": {
+		start: 0,
+		end: 156.3
+	},
+	"stage1.bin": {
+		start: .566,
+		end: 180.982
+	},
+	"title.bin": {
+		start: .321,
+		end: 175.796
+	},
+	"ending.bin": {
+		start: 0,
+		end: 120.702
+	},
+	"village.bin": {
+		start: .165,
+		end: 100.064
+	},
+	"stage9.bin": {
+		start: .404,
+		end: 317.456
+	},
+	"upbeat_area.bin": {
+		start: .127,
+		end: 203.985
+	},
+	// 2026/12/11 実測(音の仕上げ): ループ点の無い17曲を silencedetect(-50dB) で再測し、
+	// stage_clear だけ頭0.104秒・末尾0.380秒の無音があったため追加した(他は無音なし)
+	"stage_clear.bin": {
+		start: .104,
+		end: 10.57
+	},
+	// 2026/12/11 実測(しんかい封印海域BGM): Depthborn は頭0.382秒・末尾117.963〜121.063秒の無音。
+	// 曲中の98.2〜99.4秒の静寂は演出のため対象外。
+	"sail_area4.bin": {
+		start: .382,
+		end: 117.963
+	}
+};
+let bgmLoopWatcherStarted = false;
+function bgmLoopPointFor(file) {
+	return BGM_LOOP_POINTS[file] || null;
+}
+function applyBgmLoopPoint(el, file, loop) {
+	const point = loop ? bgmLoopPointFor(file) : null;
+	if (point) {
+		el.loop = false;
+		el.dataset.loopStart = String(point.start);
+		el.dataset.loopEnd = String(point.end);
+	} else {
+		el.loop = loop;
+		delete el.dataset.loopStart;
+		delete el.dataset.loopEnd;
+	}
+	if (!el.dataset.loopHandlerBound) {
+		el.dataset.loopHandlerBound = "1";
+		// タブ非表示中は rAF が止まるため、曲が終わった場合の受け皿
+		el.addEventListener("ended", () => {
+			const end = Number(el.dataset.loopEnd || 0);
+			if (!end) return;
+			// 2026/12/11 修正(離席復帰): stopBgm の意図的な静寂中はループ再開しない。
+			// 非表示中に play() が失敗しても、復帰時の resumeBgmAfterAway が拾う。
+			if (!bgmIntentPlaying) return;
+			el.currentTime = Number(el.dataset.loopStart || 0);
+			el.play().catch(() => {});
+		});
+	}
+	if (!bgmLoopWatcherStarted) {
+		bgmLoopWatcherStarted = true;
+		const tick = () => {
+			const active = getBgmEl();
+			if (active && !active.paused) {
+				const end = Number(active.dataset.loopEnd || 0);
+				if (end > 0 && active.currentTime >= end) {
+					active.currentTime = Number(active.dataset.loopStart || 0);
+				}
+			}
+			requestAnimationFrame(tick);
+		};
+		requestAnimationFrame(tick);
+	}
+}
+function effectiveBgmVolume() {
+	return clampAudioVolume(audioMuted ? 0 : bgmVolume * bgmDuckFactor * bgmTrackGainFactor);
+}
+function setBgmDucking(on) {
+	const next = on ? .35 : 1;
+	if (next === bgmDuckFactor) return;
+	bgmDuckFactor = next;
+	const el = getBgmEl();
+	if (el) fadeBgmVolume(el, effectiveBgmVolume(), on ? 120 : 250, bgmFadeToken, undefined, true);
+}
+window.setBgmDucking = setBgmDucking;
+// 2026/12/06 追加(タケオのボイス): ファイル再生用の Audio 要素はここで作る。
+// 音の生成を audio.ts に集約し、ミュート・音量の扱いを一か所で見られるようにする
+// (test_se_audit が audio.ts 以外の new Audio を禁止している)。
+function createFileAudio(src) {
+	const el = new Audio(src);
+	el.preload = "auto";
+	return el;
+}
+window.createFileAudio = createFileAudio;
+/**
+* 指定した要素のvolumeを、指定ミリ秒かけて目標値へなめらかに変化させる。
+* followEffective=true のときは、目標値を毎フレーム effectiveBgmVolume() で取り直す。
+* 2026/12/10 修正(設定の効き点検): フェード中に音量スライダーを動かすと、開始時点の
+* 目標値で上書きされ続けて変更が消えていた(次の曲切り替えまで古い音量のまま)。
+*/
+function fadeBgmVolume(el, to, duration, token, onDone, followEffective = false) {
+	const from = clampAudioVolume(el.volume);
+	const safeDuration = Math.max(1, duration);
+	const start = performance.now();
+	const step = (now) => {
+		if (token !== bgmFadeToken) return;
+		const t = Math.min(1, Math.max(0, (now - start) / safeDuration));
+		const target = followEffective ? effectiveBgmVolume() : clampAudioVolume(to);
+		el.volume = clampAudioVolume(from + (target - from) * t);
+		if (t < 1) {
+			requestAnimationFrame(step);
+		} else if (onDone) {
+			onDone();
+		}
+	};
+	requestAnimationFrame(step);
+}
+/* ==========================================================
+エンコード済みBGMの復号再生 (2026/12/08 追加)
+PeriTune の楽曲は利用規約に沿い、音源ファイルそのものを配布しない形で
+同梱する。audio/*.bin は mp3 を鍵 'kuutabi-sail-bgm' で XOR エンコードした
+もので、再生時に fetch → 復号 → Blob URL で鳴らす。
+.bin の作り直し: mp3 の各バイトを鍵の繰り返しで XOR するだけ。
+========================================================== */
+const ENCODED_BGM_KEY = "kuutabi-sail-bgm";
+const encodedBgmBlobCache = new Map();
+let encodedBgmToken = 0;
+async function resolveEncodedBgm(path) {
+	const cached = encodedBgmBlobCache.get(path);
+	if (cached) return cached;
+	const res = await fetch(path);
+	if (!res.ok) throw new Error("encoded bgm fetch failed: " + res.status);
+	const buf = new Uint8Array(await res.arrayBuffer());
+	const keyBytes = new TextEncoder().encode(ENCODED_BGM_KEY);
+	for (let i = 0; i < buf.length; i++) {
+		buf[i] = buf[i] ^ keyBytes[i % keyBytes.length];
+	}
+	const url = URL.createObjectURL(new Blob([buf], { type: "audio/mpeg" }));
+	encodedBgmBlobCache.set(path, url);
+	return url;
+}
+/** .bin 形式のBGMを復号して再生する。失敗したら島の曲で代用する。 */
+function playEncodedBgm(path, loop = true, fadeMs = 500) {
+	bgmIntentPlaying = true;
+	setBgmTrackGainForSrc(path);
+	const token = ++encodedBgmToken;
+	resolveEncodedBgm(path).then((url) => {
+		if (token !== encodedBgmToken) return;
+		playBgm(url, loop, fadeMs, path.split("/").pop() || "");
+	}).catch(() => {
+		if (token !== encodedBgmToken) return;
+		// 復号に失敗したら島の曲へ逃がす。ただし島の曲自体が失敗した場合は
+		// 同じ失敗を繰り返す無限ループになるため、そこで諦める。
+		if (typeof BGM_PATHS !== "undefined" && BGM_PATHS.island && path !== BGM_PATHS.island) {
+			playBgm(BGM_PATHS.island, loop, fadeMs);
+		}
+	});
+}
+window.playEncodedBgm = playEncodedBgm;
+/**
+* BGMを再生する。
+* @param src   - 音源ファイルのパス (例: 'audio/island.mp3')。省略時は現在の曲を再開するだけ。
+* @param loop - ループ再生するか (既定true。ステージクリア曲など1回だけ鳴らす場合はfalseを渡す)
+* @param fadeMs - クロスフェードの長さ(ミリ秒)。0を渡すと従来通り即時切り替え。
+*/
+// 2026/12/08 追加: 島の環境音 (朝=スズメ / 夕方〜夜=カラス)。島の曲に切り替わったとき、
+// 10分に1回まで、控えめな音量で一度だけ鳴らす (効果音ラボ素材)。
+let islandAmbienceAt = 0;
+function maybePlayIslandAmbience(src) {
+	try {
+		if (!src || typeof BGM_PATHS === "undefined" || src !== BGM_PATHS.island) return;
+		const now = Date.now();
+		if (now - islandAmbienceAt < 10 * 60 * 1e3) return;
+		const slot = typeof window !== "undefined" && typeof window.getGameTimeSlot === "function" ? window.getGameTimeSlot() : "";
+		if (slot === "morning") {
+			islandAmbienceAt = now;
+			playSample("birdsMorning", .22);
+		} else if (slot === "evening") {
+			islandAmbienceAt = now;
+			playSample("crowEvening", .2);
+		}
+	} catch (e) {}
+}
+function playBgm(src, loop = true, fadeMs = 500, loopKey = "") {
+	bgmIntentPlaying = true;
+	setBgmTrackGainForSrc(src);
+	maybePlayIslandAmbience(src);
+	// .bin(エンコード済み音源)は復号してから鳴らす。呼び出し側は通常のパスと同じ扱いでよい。
+	if (src && src.endsWith(".bin")) {
+		playEncodedBgm(src, loop, fadeMs);
+		return;
+	}
+	encodedBgmToken++;
+	const currentEl = getBgmEl();
+	if (!currentEl) return;
+	const sourceChanged = !!src && currentEl.getAttribute("data-src") !== src;
+	if (!sourceChanged) {
+		// 2026/09/24 修正: BGMの切り替えがおかしい(同じ曲を再開するたびに最初からになる)問題を修正
+		applyBgmLoopPoint(currentEl, loopKey || (src ? src.split("/").pop() || "" : ""), loop);
+		currentEl.volume = effectiveBgmVolume();
+		// if (src) currentEl.currentTime = 0; // ← 同じ曲の場合に最初から再生し直すのをやめる
+		currentEl.play().catch(() => {});
+		return;
+	}
+	bgmFadeToken++;
+	const token = bgmFadeToken;
+	const nextSlot = bgmActiveSlot === 1 ? 2 : 1;
+	const nextEl = getBgmEl(nextSlot);
+	const prevEl = currentEl;
+	const loopFile = loopKey || src.split("/").pop() || "";
+	applyBgmLoopPoint(nextEl, loopFile, loop);
+	nextEl.setAttribute("data-src", src);
+	nextEl.src = src;
+	const loopPoint = loop ? bgmLoopPointFor(loopFile) : null;
+	if (loopPoint && loopPoint.start > 0) {
+		const seekToStart = () => {
+			try {
+				nextEl.currentTime = loopPoint.start;
+			} catch (e) {}
+		};
+		nextEl.addEventListener("loadedmetadata", seekToStart, { once: true });
+		seekToStart();
+	} else {
+		nextEl.currentTime = 0;
+	}
+	nextEl.volume = 0;
+	nextEl.play().catch(() => {});
+	const targetVol = effectiveBgmVolume();
+	if (fadeMs > 0 && !audioMuted) {
+		fadeBgmVolume(nextEl, targetVol, fadeMs, token, undefined, true);
+		fadeBgmVolume(prevEl, 0, fadeMs, token, () => {
+			prevEl.pause();
+		});
+	} else {
+		nextEl.volume = targetVol;
+		prevEl.pause();
+	}
+	bgmActiveSlot = nextSlot;
+}
+/** 現在鳴っているBGMのパスを返す(無ければnull)。画面の開閉でBGMを元に戻すために使う */
+function getCurrentBgmSrc() {
+	const el = getBgmEl();
+	return el ? el.getAttribute("data-src") : null;
+}
+if (typeof window !== "undefined") window.getCurrentBgmSrc = getCurrentBgmSrc;
+function stopBgm() {
+	// 2026/12/11 追加(離席復帰): 意図的な静寂として再生意図を下ろし、復号待ちの
+	// 曲も破棄する(止めた後に復号が終わって鳴り出すのを防ぐ)。
+	bgmIntentPlaying = false;
+	encodedBgmToken++;
+	const a = getBgmEl(1);
+	const b = getBgmEl(2);
+	if (a) a.pause();
+	if (b) b.pause();
+}
+/**
+* 離席・タブ切り替え・長時間放置からの復帰時にBGMを再開する (2026/12/11 追加)。
+* 離席中はブラウザ/OSがメディア再生を止めたり、rAF停止でクロスフェードが
+* 途中で止まったりするため、場面側が playBgm を呼び直さない限り無音のままになる
+* (ステージ8ボス戦で離席→復帰後にBGMが無くなっていた実機報告)。
+* 再生意図(bgmIntentPlaying)が立っているときだけ再開し、stopBgm の静寂演出や
+* 1回だけの曲の終了後は鳴らさない。音量は常に effectiveBgmVolume()
+* (ミュート・音量設定・ダッキング・曲別ゲイン込み)へそろえる。
+* 曲は途中から再開する(頭に戻さない現行方針)。終わっていたループ曲は
+* ループ開始位置へ戻して再開する。BGM管理は playBgm に集約されているため、
+* 探索・船・村・島・通常戦闘・協力・アリーナ・タイトルの全場面に効く。
+*/
+function resumeBgmAfterAway() {
+	ensureAudioCtx();
+	if (!bgmIntentPlaying) return;
+	const el = getBgmEl();
+	if (!el || !el.getAttribute("data-src")) return;
+	const loopEnd = Number(el.dataset.loopEnd || 0);
+	const looping = el.loop || loopEnd > 0;
+	if (el.ended) {
+		if (!looping) {
+			bgmIntentPlaying = false;
+			return;
+		}
+		el.currentTime = Number(el.dataset.loopStart || 0);
+	} else if (loopEnd > 0 && el.currentTime >= loopEnd) {
+		el.currentTime = Number(el.dataset.loopStart || 0);
+	}
+	if (el.paused) {
+		// 離席中に止められた状態: 古いフェードを打ち切り、非アクティブ側を止め、
+		// 音量を実効値へ確定させてから再開する(フェード途中の音量0のままにしない)。
+		bgmFadeToken++;
+		const inactive = getBgmEl(bgmActiveSlot === 1 ? 2 : 1);
+		if (inactive) {
+			inactive.volume = 0;
+			inactive.pause();
+		}
+		el.volume = effectiveBgmVolume();
+		el.play().catch(() => {});
+	} else if (Math.abs(el.volume - effectiveBgmVolume()) > .02) {
+		// 鳴ってはいるが音量が実効値からずれている場合(rAF停止でフェードが止まった等)は
+		// 実効値へそろえる。二重再生はしない。
+		el.volume = effectiveBgmVolume();
+	}
+}
+window.resumeBgmAfterAway = resumeBgmAfterAway;
+// 復帰のきっかけ: 画面表示・フォーカス復帰・bfcache復帰・操作再開。
+// どれも「止まっていたら再開する」だけなので、通常時に何度呼ばれても害はない。
+document.addEventListener("visibilitychange", () => {
+	if (document.visibilityState === "visible") resumeBgmAfterAway();
+});
+window.addEventListener("focus", resumeBgmAfterAway);
+window.addEventListener("pageshow", resumeBgmAfterAway);
+window.addEventListener("pointerdown", resumeBgmAfterAway, { passive: true });
+window.addEventListener("keydown", resumeBgmAfterAway);
+/** ミュート状態を切り替える。効果音・BGM両方に反映される */
+function setAudioMuted(v) {
+	audioMuted = v;
+	window.audioMuted = v;
+	try {
+		localStorage.setItem("capture-rpg-audio-muted", v ? "1" : "0");
+	} catch {}
+	// 2026/12/06 追加(タケオのボイス): ミュートしたら再生中のボイスも止める
+	if (v && typeof window.stopTakeoVoice === "function") window.stopTakeoVoice();
+	// 2026/12/10 追加(設定の効き点検): 主人公の読み上げ(TTS)もミュートで止める
+	if (v && typeof window.stopDialogueSpeech === "function") window.stopDialogueSpeech();
+	bgmFadeToken++;
+	// 2026/09/17 修正(バグ): 打ち切るだけだと、クロスフェードの最中にミュート操作が割り込んだ場合、
+	// フェードアウト中だった非アクティブ側の<audio>要素がpause()も音量確定もされないまま
+	// 取り残されてしまい、「ミュートしたのに古い曲が鳴り続ける」ことがあった
+	// (fadeBgmVolume側はtoken不一致を検知してループを止めるだけで、後始末はしていなかったため)。
+	// アクティブ側は従来どおり音量を確定させ、非アクティブ側(=本来鳴っていてはいけない側)は
+	// ここで無条件にpauseして音量も0に確定させ、確実に片付ける。
+	const activeEl = getBgmEl();
+	if (activeEl) activeEl.volume = effectiveBgmVolume();
+	const inactiveEl = getBgmEl(bgmActiveSlot === 1 ? 2 : 1);
+	if (inactiveEl) {
+		inactiveEl.volume = 0;
+		inactiveEl.pause();
+	}
+}
+/** タイトル画面の設定からBGM/効果音を個別変更する。 */
+function setAudioVolumes(next) {
+	if (typeof next.bgm === "number") bgmVolume = Math.min(1, Math.max(0, next.bgm));
+	if (typeof next.sfx === "number") sfxVolume = Math.min(1, Math.max(0, next.sfx));
+	try {
+		localStorage.setItem("capture-rpg-bgm-volume", String(bgmVolume));
+		localStorage.setItem("capture-rpg-sfx-volume", String(sfxVolume));
+	} catch {}
+	const activeEl = getBgmEl();
+	if (activeEl) activeEl.volume = effectiveBgmVolume();
+}
+window.setAudioVolumes = setAudioVolumes;
+// 2026/09/16 追加: 「ハプティクス(振動)が一切無い」との指摣を受けて追加。
+// スマホでのプレイを想定し、ヒット/捕獲成功/レベルアップ等の節目で軽く振動させる。
+// SFXのミュート設定とは独立させている(振動はサウンドではないため、ミュート中でも鳴らす)。
+// iOS Safariはnavigator.vibrate未対応だが、featureテストで自動的に何もしないだけなので安全。
+function vibrate(pattern) {
+	try {
+		if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+			navigator.vibrate(pattern);
+		}
+	} catch {}
+}
+window.vibrate = vibrate;
+const HAPTICS = {
+	hit: () => vibrate(12),
+	bigHit: () => vibrate([
+		18,
+		24,
+		30
+	]),
+	capture: () => vibrate([
+		14,
+		50,
+		14,
+		50,
+		70
+	]),
+	levelUp: () => vibrate([
+		12,
+		30,
+		12,
+		30,
+		40
+	]),
+	faint: () => vibrate([
+		30,
+		40,
+		60
+	])
+};
+window.HAPTICS = HAPTICS;
+/* ミュートボタン */
+const btnMuteToggle = document.getElementById("btn-mute-toggle");
+if (btnMuteToggle) {
+	// 2026/12/10 追加(設定の効き点検): 保存されたミュート状態にボタンの表示を最初から合わせる
+	btnMuteToggle.textContent = audioMuted ? "オフ" : "オン";
+	btnMuteToggle.addEventListener("click", () => {
+		setAudioMuted(!audioMuted);
+		btnMuteToggle.textContent = audioMuted ? "オフ" : "オン";
+		if (!audioMuted && typeof SFX.cursor === "function") SFX.cursor();
+	});
+}
+const bgmRange = document.getElementById("bgm-volume-range");
+const sfxRange = document.getElementById("sfx-volume-range");
+const bgmValue = document.getElementById("bgm-volume-value");
+const sfxValue = document.getElementById("sfx-volume-value");
+function syncVolumeSettingLabels() {
+	if (bgmRange) {
+		bgmRange.value = String(Math.round(bgmVolume * 100));
+		if (bgmValue) bgmValue.textContent = `${bgmRange.value}%`;
+	}
+	if (sfxRange) {
+		sfxRange.value = String(Math.round(sfxVolume * 100));
+		if (sfxValue) sfxValue.textContent = `${sfxRange.value}%`;
+	}
+}
+syncVolumeSettingLabels();
+bgmRange?.addEventListener("input", () => {
+	setAudioVolumes({ bgm: Number(bgmRange.value) / 100 });
+	syncVolumeSettingLabels();
+});
+sfxRange?.addEventListener("input", () => {
+	setAudioVolumes({ sfx: Number(sfxRange.value) / 100 });
+	syncVolumeSettingLabels();
+});
+// 2026/08/28 追加: const/letがwindowに自動で乗らないバグの一括修正(詳細はconfig.ts参照)
+window.SFX = SFX;
+window.audioMuted = audioMuted;
+// [ui-click-sfx:start]
+// 2026/12/02 追加: ボタンのタップ音（既製品らしく、押すたびに短い音を鳴らす）。
+// 画面全体のクリックを1か所で拾い、ボタン系の要素なら SFX.cursor() を鳴らす。
+// すでに自分の音（menu/select/cursor/cancel）を鳴らしているボタンは、
+// 直前に鳴った音の時刻を見て二重鳴りを防ぐ。ミュート中は beep() 側で鳴らない。
+let lastUiSfxAt = 0;
+[
+	"menu",
+	"select",
+	"cursor",
+	"cancel"
+].forEach((name) => {
+	const orig = SFX[name];
+	if (typeof orig !== "function") return;
+	SFX[name] = (...args) => {
+		lastUiSfxAt = performance.now();
+		orig(...args);
+	};
+});
+document.addEventListener("click", (ev) => {
+	const target = ev.target;
+	const btn = target?.closest?.("button, [role=\"button\"], .btn, input[type=\"button\"], input[type=\"submit\"]");
+	if (!btn) return;
+	if (performance.now() - lastUiSfxAt < 100) return;
+	if (typeof SFX.cursor === "function") SFX.cursor();
+});
+// 2026/12/08 追加: 押せないボタン(disabled等)はclickが発火しないため、
+// pointerdownで拾って「禁止」音を鳴らす。押せるボタンには影響しない。
+document.addEventListener("pointerdown", (ev) => {
+	const target = ev.target;
+	const btn = target?.closest?.("button, [role=\"button\"], .btn, input[type=\"button\"], input[type=\"submit\"]");
+	if (!btn) return;
+	const disabled = btn.disabled === true || btn.getAttribute("aria-disabled") === "true" || btn.classList.contains("disabled");
+	if (!disabled) return;
+	if (performance.now() - lastUiSfxAt < 100) return;
+	lastUiSfxAt = performance.now();
+	if (typeof SFX.denied === "function") SFX.denied();
+});
+// [ui-click-sfx:end]

@@ -1,0 +1,2059 @@
+/* =========================================================
+models-common.js — 共通ヘルパー(石/木/椰子/岩礁/イカダ/宝箱/回復スポット等の環境プリミティブ + そうび見た目反映まわり: 帽子/マフラー/オーラ/アウトライン)。他のmodels-*.jsより必ず先に読み込むこと
+2026/08/11: models.js(4499行)から分割
+========================================================= */
+/* =========================================================
+models.js — Three.js プリミティブによる3Dモデル生成
+依存: THREE (three.min.js)
+読み込み順: config.js → models.js
+========================================================= */
+/* ---------------------------------------------------------
+ユーティリティ: 岩・宝箱
+--------------------------------------------------------- */
+/** 装飾用の岩を生成して返す */
+function makeRock(x, z) {
+	const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(.6 + Math.random() * .4, 0), new THREE.MeshStandardMaterial({
+		color: 9077624,
+		flatShading: true
+	}));
+	rock.position.set(x, .4, z);
+	rock.castShadow = true;
+	return rock;
+}
+/** 装飾用の木を生成して返す (2026/07/25 追加: ステージ2「森」テーマ用) */
+function makeTree(x, z) {
+	const g = new THREE.Group();
+	const trunkMat = new THREE.MeshStandardMaterial({
+		color: 4863008,
+		flatShading: true,
+		roughness: .9
+	});
+	const trunk = new THREE.Mesh(new THREE.CylinderGeometry(.14, .2, 1.1, 7), trunkMat);
+	trunk.position.y = .55;
+	trunk.castShadow = true;
+	g.add(trunk);
+	const leafColors = [
+		3107631,
+		3701304,
+		2579495
+	];
+	for (let i = 0; i < 3; i++) {
+		const leaf = new THREE.Mesh(new THREE.ConeGeometry(.55 - i * .12, .7, 8), new THREE.MeshStandardMaterial({
+			color: leafColors[i % leafColors.length],
+			flatShading: true,
+			roughness: .85
+		}));
+		leaf.position.y = 1.15 + i * .45;
+		leaf.castShadow = true;
+		g.add(leaf);
+	}
+	g.position.set(x, 0, z);
+	const scale = .9 + Math.random() * .4;
+	g.scale.set(scale, scale, scale);
+	g.rotation.y = Math.random() * Math.PI * 2;
+	return g;
+}
+/** 装飾用のヤシの木を生成して返す (2026/07/28 追加: ステージ3「フルーツパーラーのしま」用) */
+function makePalmTree(x, z) {
+	const g = new THREE.Group();
+	const trunkMat = new THREE.MeshStandardMaterial({
+		color: 0xa88450,
+		flatShading: true,
+		roughness: .85
+	});
+	const trunk = new THREE.Mesh(new THREE.CylinderGeometry(.1, .18, 1.7, 6), trunkMat);
+	trunk.position.y = .85;
+	trunk.rotation.z = .08;
+	trunk.castShadow = true;
+	g.add(trunk);
+	const leafMat = new THREE.MeshStandardMaterial({
+		color: 3115594,
+		flatShading: true,
+		roughness: .8,
+		side: THREE.DoubleSide
+	});
+	for (let i = 0; i < 6; i++) {
+		const angle = i / 6 * Math.PI * 2;
+		const leaf = new THREE.Mesh(new THREE.ConeGeometry(.18, .95, 4), leafMat);
+		leaf.position.set(Math.cos(angle) * .15, 1.75, Math.sin(angle) * .15);
+		leaf.rotation.x = Math.PI / 2 - .5;
+		leaf.rotation.z = -angle;
+		g.add(leaf);
+	}
+	// ココナッツの実
+	const coconutMat = new THREE.MeshStandardMaterial({
+		color: 5913630,
+		flatShading: true
+	});
+	for (let i = 0; i < 3; i++) {
+		const nut = new THREE.Mesh(new THREE.SphereGeometry(.09, 6, 6), coconutMat);
+		const angle = i / 3 * Math.PI * 2;
+		nut.position.set(Math.cos(angle) * .16, 1.6, Math.sin(angle) * .16);
+		g.add(nut);
+	}
+	g.position.set(x, 0, z);
+	const scale = .9 + Math.random() * .4;
+	g.scale.set(scale, scale, scale);
+	g.rotation.y = Math.random() * Math.PI * 2;
+	return g;
+}
+/**
+* 海面に浮かぶ岩礁を生成して返す (2026/07/28 追加: ステージ4「カニ軍団のしま」用)
+* 当たり判定つきの障害物として obstacles 配列に登録して使うことを想定。
+*/
+function makeReefRock(x, z) {
+	const g = new THREE.Group();
+	const rockMat = new THREE.MeshStandardMaterial({
+		color: 5925480,
+		flatShading: true,
+		roughness: .9
+	});
+	const rockCount = 2 + Math.floor(Math.random() * 3);
+	for (let i = 0; i < rockCount; i++) {
+		const rock = new THREE.Mesh(new THREE.DodecahedronGeometry(.35 + Math.random() * .35, 0), rockMat);
+		rock.position.set((Math.random() - .5) * .6, .15 + Math.random() * .15, (Math.random() - .5) * .6);
+		rock.rotation.set(Math.random() * Math.PI, Math.random() * Math.PI, Math.random() * Math.PI);
+		rock.castShadow = true;
+		g.add(rock);
+	}
+	// 海藻(緑のとげとげ)を少し生やす
+	const seaweedMat = new THREE.MeshStandardMaterial({
+		color: 4164186,
+		flatShading: true
+	});
+	for (let i = 0; i < 3; i++) {
+		const weed = new THREE.Mesh(new THREE.ConeGeometry(.05, .3, 4), seaweedMat);
+		const angle = Math.random() * Math.PI * 2;
+		weed.position.set(Math.cos(angle) * .4, .1, Math.sin(angle) * .4);
+		weed.rotation.z = (Math.random() - .5) * .6;
+		g.add(weed);
+	}
+	g.position.set(x, 0, z);
+	return g;
+}
+/**
+* イカダの見た目モデルを生成して返す (2026/07/28 追加: ステージ4「カニ軍団のしま」用)
+* プレイヤー/パーティの足元に重ねて表示し、海の上を移動している見た目にする。
+*/
+function buildRaft() {
+	const g = new THREE.Group();
+	const woodMat = new THREE.MeshStandardMaterial({
+		color: 0x9a6a3a,
+		flatShading: true,
+		roughness: .8
+	});
+	for (let i = 0; i < 5; i++) {
+		const log = new THREE.Mesh(new THREE.CylinderGeometry(.13, .13, 1.3, 8), woodMat);
+		log.rotation.z = Math.PI / 2;
+		log.position.set(0, .02, -.5 + i * .25);
+		log.castShadow = true;
+		g.add(log);
+	}
+	// 縛っているロープ(前後2本)
+	const ropeMat = new THREE.MeshStandardMaterial({
+		color: 6965800,
+		flatShading: true
+	});
+	[-.5, .5].forEach((zOff) => {
+		const rope = new THREE.Mesh(new THREE.CylinderGeometry(.03, .03, 1.35, 6), ropeMat);
+		rope.rotation.x = Math.PI / 2;
+		rope.position.set(0, .09, zOff);
+		g.add(rope);
+	});
+	return g;
+}
+function buildChest() {
+	const g = new THREE.Group();
+	const woodMat = new THREE.MeshStandardMaterial({
+		color: 9067050,
+		flatShading: true
+	});
+	const trimMat = new THREE.MeshStandardMaterial({
+		color: 0xd9a13c,
+		flatShading: true
+	});
+	const base = new THREE.Mesh(new THREE.BoxGeometry(1.4, .8, .92), woodMat);
+	base.position.y = .4;
+	base.castShadow = true;
+	g.add(base);
+	const band1 = new THREE.Mesh(new THREE.BoxGeometry(1.48, .12, 1), trimMat);
+	band1.position.y = .4;
+	g.add(band1);
+	// ふた: 奥側(-z)のちょうつがいを軸に開閉できるよう、専用のヒンジグループでラップする
+	// (2026/07/26 追加: 開封モーション用。g.userData.lidHingeを回転させると蓋が開く)
+	const lidHinge = new THREE.Group();
+	lidHinge.position.set(0, .8, -.48);
+	g.add(lidHinge);
+	const lid = new THREE.Mesh(new THREE.BoxGeometry(1.44, .44, .96), woodMat);
+	lid.position.set(0, .22, .48);
+	lid.castShadow = true;
+	lidHinge.add(lid);
+	const band2 = new THREE.Mesh(new THREE.BoxGeometry(1.48, .12, 1), trimMat);
+	band2.position.set(0, .22, .48);
+	lidHinge.add(band2);
+	const lock = new THREE.Mesh(new THREE.BoxGeometry(.2, .28, .12), trimMat);
+	lock.position.set(0, -.1, .98);
+	lidHinge.add(lock);
+	// 宝石飾り
+	const gemMat = new THREE.MeshBasicMaterial({ color: 4907007 });
+	const gem = new THREE.Mesh(new THREE.OctahedronGeometry(.08, 0), gemMat);
+	gem.position.set(0, -.1, 1);
+	lidHinge.add(gem);
+	// 金色の角鉄 (本体側)
+	[
+		[-.68, -.45],
+		[.68, -.45],
+		[-.68, .45],
+		[.68, .45]
+	].forEach(([bx, bz]) => {
+		const corner = new THREE.Mesh(new THREE.BoxGeometry(.14, .88, .14), trimMat);
+		corner.position.set(bx, .44, bz);
+		g.add(corner);
+	});
+	// 2026/12/05 追加(描画削減): 本体側の金具(帯1本+角鉄4つ)は同一マテリアル・
+	// 同一影設定なので1メッシュに結合する(見た目不変)。蓋側はヒンジで開閉する
+	// ため対象外。金箱化の色替えはマテリアル単位で効くので影響しない。
+	if (typeof mergeStaticPropMeshes === "function") mergeStaticPropMeshes(g);
+	g.userData.lidHinge = lidHinge;
+	return g;
+}
+/** 回復地点(いやしのいずみ)メッシュを生成して返す。中央の水晶+浮遊する光の粒で回復スポットとわかるようにする */
+function buildHealSpring() {
+	const g = new THREE.Group();
+	const basinMat = new THREE.MeshStandardMaterial({
+		color: 0x9a8a6a,
+		flatShading: true,
+		roughness: 1
+	});
+	const basin = new THREE.Mesh(new THREE.CylinderGeometry(.62, .7, .16, 12), basinMat);
+	basin.position.y = .08;
+	// 2026/12/11 追加(実機指摘): 影が無いと水盤が浮いて見えた。受け皿に影を落とさせ、床にも受ける。
+	basin.castShadow = true;
+	basin.receiveShadow = true;
+	g.add(basin);
+	const waterMat = new THREE.MeshStandardMaterial({
+		color: 7332048,
+		transparent: true,
+		opacity: .85,
+		roughness: .2
+	});
+	const water = new THREE.Mesh(new THREE.CylinderGeometry(.5, .5, .06, 12), waterMat);
+	water.position.y = .17;
+	g.add(water);
+	const crystalMat = new THREE.MeshBasicMaterial({ color: 0xb0fff0 });
+	const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(.22, 0), crystalMat);
+	crystal.position.y = .5;
+	g.add(crystal);
+	const glowLight = new THREE.PointLight(8388576, 1, 4.5, 2);
+	glowLight.position.y = .55;
+	g.add(glowLight);
+	// 周囲を漂う光の粒(回復スポットの目印。ふわふわアニメーションさせる)
+	const motes = [];
+	for (let i = 0; i < 5; i++) {
+		const mote = new THREE.Mesh(new THREE.SphereGeometry(.045, 6, 6), new THREE.MeshBasicMaterial({ color: 0xe0fff8 }));
+		const angle = i / 5 * Math.PI * 2;
+		mote.position.set(Math.cos(angle) * .55, .35 + Math.random() * .3, Math.sin(angle) * .55);
+		g.add(mote);
+		motes.push(mote);
+	}
+	g.userData.crystal = crystal;
+	g.userData.motes = motes;
+	g.userData.light = glowLight;
+	g.userData.phase = Math.random() * Math.PI * 2;
+	return g;
+}
+/* ---------------------------------------------------------
+ヤシの木 (島マップ用)
+--------------------------------------------------------- */
+function buildPalmTree(x, z, scale) {
+	const g = new THREE.Group();
+	const trunk = new THREE.Mesh(new THREE.CylinderGeometry(.08, .14, 1.8, 6), new THREE.MeshStandardMaterial({ color: 0x9a7a4a }));
+	trunk.position.y = .9;
+	trunk.rotation.z = .12;
+	g.add(trunk);
+	const leafMat = new THREE.MeshStandardMaterial({
+		color: 4173391,
+		flatShading: true
+	});
+	for (let i = 0; i < 6; i++) {
+		const angle = i / 6 * Math.PI * 2;
+		const leaf = new THREE.Mesh(new THREE.ConeGeometry(.16, 1, 4), leafMat);
+		leaf.position.set(Math.cos(angle) * .32, 1.85, Math.sin(angle) * .32);
+		leaf.rotation.x = Math.PI / 2.2;
+		leaf.rotation.y = angle;
+		g.add(leaf);
+	}
+	const coconut = new THREE.Mesh(new THREE.SphereGeometry(.09, 6, 6), new THREE.MeshStandardMaterial({ color: 5913120 }));
+	coconut.position.y = 1.72;
+	g.add(coconut);
+	g.position.set(x, 0, z);
+	g.scale.set(scale, scale, scale);
+	return g;
+}
+/* ---------------------------------------------------------
+進化後モデル (Lv.30到達で見た目が強化される)
+--------------------------------------------------------- */
+/** 進化演出共通パーツ: 足元に属性カラーの光る輪をつける */
+/**
+* 装備の見た目反映: 頭(帽子)・服(マフラー) (2026/08/04 追加、7シートNo.10)
+* 全モンスターモデルに個別で「頭アンカー」を追加するのは大工事になるため、
+* 代わりに「モデル全体のバウンディングボックスの上端」を頭の位置とみなす汎用方式にした。
+* どの低ポリちびキャラも頭部が体の比率の大部分を占めるため、この近似で十分に見栄えする。
+*/
+/** レア度が高いほど付与するきらめきパーティクル(小さな八面体を数個ちりばめる) */
+function addSparkles(g, count, color, radius, yBase) {
+	const mat = new THREE.MeshBasicMaterial({
+		color,
+		transparent: true,
+		opacity: .9
+	});
+	for (let i = 0; i < count; i++) {
+		const ang = i / count * Math.PI * 2 + i * .7;
+		const s = new THREE.Mesh(new THREE.OctahedronGeometry(.018 + i % 2 * .008), mat);
+		s.position.set(Math.cos(ang) * radius, yBase + Math.sin(i * 1.7) * .04, Math.sin(ang) * radius);
+		g.add(s);
+	}
+}
+/**
+* 2026/09/29 追加: 装備アイテムは同じ★(レア度)でも「ボロい/ふつうの/みならいの」のように
+* 3種類の接頭語(EQUIP_PREFIXES、island-shop.ts)からランダムに名付けられるが、見た目は
+* ★(レア度)だけで決まっており、同じ★なら接頭語が違っても全く同じ見た目だった。
+* ここでは接頭語を「見た目のバリエーション」(variantKey)に対応づけ、create*Mesh()が
+* 組んだ後のメッシュの色味だけを変える。形(どの★でどんなデザインか)は変えない
+* (=既存の「★ごとの劇的な見た目変化」という方針はそのまま守る)。
+*/
+const EQUIP_PREFIX_VARIANT = {
+	// ★1
+	"ボロい": "worn",
+	"ふつうの": "base",
+	"みならいの": "novice",
+	// ★2
+	"がんじょうな": "base",
+	"てつの": "iron",
+	"ブロンズ": "bronze",
+	// ★3 (「ぎんの」「シルバー」は同じ意味なので、どちらも★3本来の銀色のまま)
+	"かがやく": "shine",
+	"ぎんの": "base",
+	"シルバー": "base",
+	// ★4 (「きんの」「ゴールド」も同じ意味なので同じバリエーションにまとめる)
+	"まほうの": "base",
+	"きんの": "gold",
+	"ゴールド": "gold",
+	// ★5
+	"でんせつの": "base",
+	"しんぴの": "mystic",
+	"プラチナ": "platinum"
+};
+/** アイテム名(例:「ボロいヘッドギア」)の先頭から接頭語を取り出し、variantKeyに変換する */
+function getEquipVariantKey(itemName) {
+	if (!itemName) return "base";
+	for (const prefix of Object.keys(EQUIP_PREFIX_VARIANT)) {
+		if (itemName.startsWith(prefix)) return EQUIP_PREFIX_VARIANT[prefix];
+	}
+	return "base";
+}
+/**
+* slot(頭/服/足) × rarity(1〜5) × variantKey(worn/novice/iron/bronze/shine/gold/mystic/platinum)
+* ごとの色の差し替え表。create*Mesh側でg.userData.equipVariantMats = { primary, secondary, tertiary? }
+* として渡された材質だけを塗り替える。表に無い組み合わせ(=variantKeyが'base')は無加工。
+*/
+const EQUIP_VARIANT_PALETTE = {
+	// --- ★1: ボロい(使い古した感じ)/みならいの(染めていない素朴な生地) ---
+	"hat1:worn": {
+		primary: 9075304,
+		secondary: 0xd8cfc0
+	},
+	"hat1:novice": {
+		primary: 0xc9a86a,
+		secondary: 0xfff6e0
+	},
+	"scarf1:worn": {
+		primary: 9075304,
+		secondary: 7035978
+	},
+	"scarf1:novice": {
+		primary: 0xc9a86a,
+		secondary: 0xa88a5a
+	},
+	"boots1:worn": {
+		primary: 7035978,
+		secondary: 0xd8cfc0
+	},
+	"boots1:novice": {
+		primary: 0xc9a86a,
+		secondary: 0xfff6e0
+	},
+	// --- ★2: てつの(鉄=グレーの金属)/ブロンズ(青銅色) ---
+	"hat2:iron": {
+		primary: 7041664,
+		secondary: 0x9aa3ad,
+		metalness: .55
+	},
+	"hat2:bronze": {
+		primary: 9067054,
+		secondary: 0xc98a4b,
+		metalness: .5
+	},
+	"scarf2:iron": {
+		primary: 5593953,
+		secondary: 0x9aa3ad,
+		metalness: .5
+	},
+	"scarf2:bronze": {
+		primary: 5913118,
+		secondary: 0xc98a4b,
+		metalness: .45
+	},
+	"boots2:iron": {
+		primary: 7041664,
+		secondary: 0x9aa3ad,
+		metalness: .55
+	},
+	"boots2:bronze": {
+		primary: 9067054,
+		secondary: 0xc98a4b,
+		metalness: .5
+	},
+	// --- ★3: かがやく(既定の銀を、より明るく輝かせる) ---
+	"hat3:shine": {
+		primary: 0xdfe6ea,
+		secondary: 0xffd76a,
+		metalness: .75
+	},
+	"scarf3:shine": {
+		primary: 0xdfe6ea,
+		secondary: 0xffd76a,
+		metalness: .75
+	},
+	"boots3:shine": {
+		primary: 0xdfe6ea,
+		secondary: 0xffd76a,
+		metalness: .75
+	},
+	// --- ★4: きんの/ゴールド(金色) ---
+	"hat4:gold": {
+		primary: 0xd4a017,
+		secondary: 0xf0c04a,
+		metalness: .6
+	},
+	"scarf4:gold": {
+		primary: 0xd4a017,
+		secondary: 0xf0c04a,
+		metalness: .55
+	},
+	"boots4:gold": {
+		primary: 0xd4a017,
+		secondary: 0xf0c04a,
+		metalness: .6
+	},
+	// --- ★5: しんぴの(紫の神秘)/プラチナ(白銀) ---
+	"hat5:mystic": {
+		primary: 9060288,
+		secondary: 0xc79dff,
+		tertiary: 0xc79dff
+	},
+	"hat5:platinum": {
+		primary: 0xd8dee2,
+		secondary: 0xf0f4f6,
+		tertiary: 0xeaf3f6,
+		metalness: .7
+	},
+	"scarf5:mystic": {
+		primary: 6963104,
+		secondary: 0xc79dff
+	},
+	"scarf5:platinum": {
+		primary: 0xf0f4f6,
+		secondary: 0xd8dee2,
+		metalness: .5
+	},
+	"boots5:mystic": {
+		primary: 9060288,
+		secondary: 0xc79dff
+	},
+	"boots5:platinum": {
+		primary: 0xd8dee2,
+		secondary: 0xf0f4f6,
+		metalness: .7
+	}
+};
+/** 装備メッシュ共通の仕上げ。低ポリでも輪郭と陰影がぼやけないよう、実モデルと同じ品質設定に揃える。 */
+function finishEquipmentMesh(g, slot, rarity) {
+	g.userData.equipmentSlot = slot;
+	g.userData.equipmentRarity = rarity;
+	g.traverse((obj) => {
+		if (!obj || !obj.isMesh) return;
+		obj.castShadow = true;
+		obj.receiveShadow = true;
+		const materials = Array.isArray(obj.material) ? obj.material : [obj.material];
+		materials.forEach((material) => {
+			if (!material) return;
+			if ("flatShading" in material) material.flatShading = false;
+			if ("envMapIntensity" in material) material.envMapIntensity = .9;
+			material.needsUpdate = true;
+		});
+	});
+	return g;
+}
+/** 装備の主役になる宝石。小さくても正面の視線を拾うよう、金属台座とセットで作る。 */
+function addEquipmentGem(g, position, color, size = .035) {
+	const mountMat = new THREE.MeshStandardMaterial({
+		color: 5978655,
+		metalness: .65,
+		roughness: .28
+	});
+	const gemMat = new THREE.MeshStandardMaterial({
+		color,
+		metalness: .25,
+		roughness: .16,
+		emissive: color,
+		emissiveIntensity: .08
+	});
+	const mount = new THREE.Mesh(new THREE.TorusGeometry(size * 1.25, size * .18, 6, 12), mountMat);
+	mount.rotation.x = Math.PI / 2;
+	mount.position.set(position.x, position.y, position.z - size * .12);
+	g.add(mount);
+	const gem = new THREE.Mesh(new THREE.OctahedronGeometry(size, 1), gemMat);
+	gem.position.set(position.x, position.y, position.z);
+	g.add(gem);
+}
+/** create*Mesh()が返したグループに対し、接頭語バリエーションぶんの色差し替えを適用する */
+function applyEquipVariant(g, slot, rarity, variantKey) {
+	if (!variantKey || variantKey === "base") return;
+	const tagged = g && g.userData && g.userData.equipVariantMats;
+	if (!tagged) return;
+	const palette = EQUIP_VARIANT_PALETTE[`${slot}${rarity}:${variantKey}`];
+	if (!palette) return;
+	[
+		"primary",
+		"secondary",
+		"tertiary"
+	].forEach((key) => {
+		const mat = tagged[key];
+		const hex = palette[key];
+		if (mat && mat.color && typeof hex === "number") mat.color.setHex(hex);
+	});
+	if (typeof palette.metalness === "number") {
+		["primary", "secondary"].forEach((key) => {
+			const mat = tagged[key];
+			if (mat && "metalness" in mat) mat.metalness = palette.metalness;
+		});
+	}
+}
+/** 星1〜5の頭装備メッシュを生成 (劇的な見た目変化)。variantKeyは同じ★内の接頭語違いの色差し替え用 */
+function createHatMesh(rarity, variantKey = "base") {
+	const g = new THREE.Group();
+	switch (rarity) {
+		case 1: {
+			const bandMat = new THREE.MeshStandardMaterial({
+				color: 3310264,
+				flatShading: false,
+				roughness: .65
+			});
+			const lineMat = new THREE.MeshStandardMaterial({
+				color: 0xfffcf5,
+				flatShading: false,
+				roughness: .6
+			});
+			const knotMat = new THREE.MeshStandardMaterial({
+				color: 1788261,
+				flatShading: false,
+				roughness: .7
+			});
+			// 2026/10/13 修正: 高さ0.08の細い輪だけで、装備した実感がない(頭の上の細い線にしか見えない)との指摘。
+			// バンドを太く(0.08→0.15)・両面描画にし、白線を上下に2本、正面に目印のプレートを足した。
+			bandMat.side = THREE.DoubleSide;
+			const band = new THREE.Mesh(new THREE.CylinderGeometry(.18, .19, .15, 20, 1, true), bandMat);
+			band.position.y = .04;
+			g.add(band);
+			[.105, -.025].forEach((ly) => {
+				const line = new THREE.Mesh(new THREE.TorusGeometry(ly > 0 ? .181 : .189, .012, 6, 20), lineMat);
+				line.rotation.x = Math.PI / 2;
+				line.position.y = ly;
+				g.add(line);
+			});
+			const plate = new THREE.Mesh(new THREE.BoxGeometry(.1, .075, .02), lineMat);
+			plate.position.set(0, .04, .188);
+			g.add(plate);
+			const plateMark = new THREE.Mesh(new THREE.OctahedronGeometry(.022), knotMat);
+			plateMark.position.set(0, .04, .202);
+			g.add(plateMark);
+			// 後ろの結び目＆垂れ
+			const knot = new THREE.Mesh(new THREE.SphereGeometry(.035, 10, 10), knotMat);
+			knot.position.set(0, .04, -.19);
+			g.add(knot);
+			[-.03, .03].forEach((sx, i) => {
+				const tail = new THREE.Mesh(new THREE.BoxGeometry(.035, .12, .015), bandMat);
+				tail.position.set(sx, -.03, -.21);
+				tail.rotation.z = i === 0 ? .2 : -.2;
+				tail.rotation.x = .2;
+				g.add(tail);
+			});
+			// 2026/09/29 追加: 同じ★1でも「ボロい/ふつうの/みならいの」で見た目を変えるための
+			// 差し替え対象タグ付け(見た目の呼び名は変えず、色だけ変わる)
+			g.userData.equipVariantMats = {
+				primary: bandMat,
+				secondary: lineMat
+			};
+			break;
+		}
+		case 2: {
+			const hatMat = new THREE.MeshStandardMaterial({
+				color: 2840588,
+				flatShading: false,
+				roughness: .6
+			});
+			const bandMat = new THREE.MeshStandardMaterial({
+				color: 0xd4a373,
+				flatShading: false,
+				roughness: .5
+			});
+			const featherMat1 = new THREE.MeshStandardMaterial({
+				color: 0xe63946,
+				flatShading: false,
+				roughness: .45
+			});
+			const featherMat2 = new THREE.MeshStandardMaterial({
+				color: 0xffb703,
+				flatShading: false,
+				roughness: .45
+			});
+			const broochMat = new THREE.MeshStandardMaterial({
+				color: 0xe0a83a,
+				flatShading: false,
+				metalness: .5,
+				roughness: .3
+			});
+			const brim = new THREE.Mesh(new THREE.CylinderGeometry(.24, .26, .03, 20), hatMat);
+			brim.position.y = .01;
+			g.add(brim);
+			const crown = new THREE.Mesh(new THREE.CylinderGeometry(.13, .17, .14, 18), hatMat);
+			crown.position.y = .08;
+			g.add(crown);
+			const band = new THREE.Mesh(new THREE.TorusGeometry(.16, .018, 8, 20), bandMat);
+			band.rotation.x = Math.PI / 2;
+			band.position.y = .03;
+			g.add(band);
+			// 大きな羽根飾り (2本)
+			const f1 = new THREE.Mesh(new THREE.ConeGeometry(.045, .26, 12), featherMat1);
+			f1.position.set(.12, .2, .02);
+			f1.rotation.z = -.45;
+			f1.rotation.x = -.15;
+			g.add(f1);
+			const f2 = new THREE.Mesh(new THREE.ConeGeometry(.03, .18, 12), featherMat2);
+			f2.position.set(.15, .15, .04);
+			f2.rotation.z = -.65;
+			g.add(f2);
+			const brooch = new THREE.Mesh(new THREE.OctahedronGeometry(.03), broochMat);
+			brooch.position.set(.13, .05, .06);
+			g.add(brooch);
+			addEquipmentGem(g, {
+				x: .13,
+				y: .05,
+				z: .085
+			}, 0xffd166, .022);
+			g.userData.equipVariantMats = {
+				primary: hatMat,
+				secondary: broochMat
+			};
+			break;
+		}
+		case 3: {
+			const steelMat = new THREE.MeshStandardMaterial({
+				color: 0xc4cdd5,
+				flatShading: false,
+				metalness: .6,
+				roughness: .25
+			});
+			const goldTrim = new THREE.MeshStandardMaterial({
+				color: 0xe0a83a,
+				flatShading: false,
+				metalness: .5,
+				roughness: .3
+			});
+			const plumeMat = new THREE.MeshStandardMaterial({
+				color: 0x9e2a2b,
+				flatShading: false,
+				roughness: .55
+			});
+			// 兜ドーム
+			const dome = new THREE.Mesh(new THREE.SphereGeometry(.185, 20, 14, 0, Math.PI * 2, 0, Math.PI * .6), steelMat);
+			dome.position.y = .05;
+			dome.castShadow = true;
+			g.add(dome);
+			// 兜バイザー
+			const visor = new THREE.Mesh(new THREE.CylinderGeometry(.19, .195, .08, 18, 1, true, -Math.PI * .4, Math.PI * .8), steelMat);
+			visor.position.set(0, .04, .02);
+			g.add(visor);
+			// 金トリムライン
+			const trim = new THREE.Mesh(new THREE.TorusGeometry(.188, .015, 6, 20), goldTrim);
+			trim.rotation.x = Math.PI / 2;
+			trim.position.y = .07;
+			g.add(trim);
+			// 頬当てと額の宝石で、単なる銀色の輪ではなく兜として読める輪郭にする。
+			[-1, 1].forEach((side) => {
+				const cheek = new THREE.Mesh(new THREE.BoxGeometry(.055, .09, .045), steelMat);
+				cheek.position.set(side * .16, -.015, .035);
+				cheek.rotation.z = side * -.18;
+				g.add(cheek);
+			});
+			addEquipmentGem(g, {
+				x: 0,
+				y: .09,
+				z: .19
+			}, 5625599, .028);
+			// 兜のトサカプルーム(クレスト)
+			for (let i = 0; i < 6; i++) {
+				const zPos = -.12 + i * .05;
+				const p = new THREE.Mesh(new THREE.ConeGeometry(.025, .12, 8), plumeMat);
+				p.position.set(0, .18 + Math.sin(i / 5 * Math.PI) * .03, zPos);
+				p.rotation.x = -.2 + i * .08;
+				g.add(p);
+			}
+			g.userData.equipVariantMats = {
+				primary: steelMat,
+				secondary: goldTrim
+			};
+			break;
+		}
+		case 4: {
+			const hatMat = new THREE.MeshStandardMaterial({
+				color: 4004472,
+				flatShading: false,
+				roughness: .55
+			});
+			const bandMat = new THREE.MeshStandardMaterial({
+				color: 9055202,
+				flatShading: false,
+				roughness: .5
+			});
+			const goldMat = new THREE.MeshStandardMaterial({
+				color: 0xffd700,
+				flatShading: false,
+				metalness: .55,
+				roughness: .25
+			});
+			// つば広ブリム
+			const brim = new THREE.Mesh(new THREE.CylinderGeometry(.32, .33, .03, 24), hatMat);
+			brim.position.y = .01;
+			brim.rotation.x = -.05;
+			g.add(brim);
+			// とんがりコーン(先端が少し曲がった魔女・魔法使い帽)
+			const cone1 = new THREE.Mesh(new THREE.ConeGeometry(.18, .28, 20), hatMat);
+			cone1.position.set(0, .15, -.02);
+			cone1.rotation.x = -.15;
+			g.add(cone1);
+			const cone2 = new THREE.Mesh(new THREE.ConeGeometry(.09, .22, 16), hatMat);
+			cone2.position.set(0, .32, -.1);
+			cone2.rotation.x = -.55;
+			g.add(cone2);
+			// 金の三日月チャーム
+			const moon = new THREE.Mesh(new THREE.TorusGeometry(.045, .014, 8, 16, Math.PI * 1.4), goldMat);
+			moon.position.set(0, .08, .18);
+			moon.rotation.z = .3;
+			g.add(moon);
+			const band = new THREE.Mesh(new THREE.TorusGeometry(.185, .02, 8, 24), bandMat);
+			band.rotation.x = Math.PI / 2 - .05;
+			band.position.y = .03;
+			g.add(band);
+			const starCharm = new THREE.Mesh(new THREE.OctahedronGeometry(.035, 1), goldMat);
+			starCharm.position.set(-.19, .16, .12);
+			g.add(starCharm);
+			addEquipmentGem(g, {
+				x: .12,
+				y: .12,
+				z: .18
+			}, 0xdca8ff, .022);
+			addSparkles(g, 4, 0xdfa0ff, .24, .15);
+			g.userData.equipVariantMats = {
+				primary: hatMat,
+				secondary: bandMat
+			};
+			break;
+		}
+		default: {
+			const goldMat = new THREE.MeshStandardMaterial({
+				color: 0xf5b700,
+				flatShading: false,
+				metalness: .6,
+				roughness: .2
+			});
+			const goldGleam = new THREE.MeshStandardMaterial({
+				color: 0xfff3b0,
+				flatShading: false,
+				metalness: .7,
+				roughness: .15
+			});
+			const rubyMat = new THREE.MeshStandardMaterial({
+				color: 0xe63946,
+				flatShading: false,
+				metalness: .3,
+				roughness: .2
+			});
+			const sapphireMat = new THREE.MeshStandardMaterial({
+				color: 46296,
+				flatShading: false,
+				metalness: .3,
+				roughness: .2
+			});
+			// 王冠ベース
+			const base = new THREE.Mesh(new THREE.CylinderGeometry(.18, .19, .09, 20), goldMat);
+			base.position.y = .04;
+			g.add(base);
+			// 王冠のトゲ (5本)
+			for (let i = 0; i < 5; i++) {
+				const ang = i / 5 * Math.PI * 2;
+				const spike = new THREE.Mesh(new THREE.ConeGeometry(.04, .13, 10), i % 2 === 0 ? goldMat : goldGleam);
+				spike.position.set(Math.cos(ang) * .17, .13, Math.sin(ang) * .17);
+				g.add(spike);
+				const gem = new THREE.Mesh(new THREE.OctahedronGeometry(.025), i % 2 === 0 ? rubyMat : sapphireMat);
+				gem.position.set(Math.cos(ang) * .17, .2, Math.sin(ang) * .17);
+				g.add(gem);
+			}
+			// 中央の巨大ダイヤモンドジュエル
+			const bigGem = new THREE.Mesh(new THREE.OctahedronGeometry(.05), rubyMat);
+			bigGem.position.set(0, .06, .19);
+			g.add(bigGem);
+			addEquipmentGem(g, {
+				x: 0,
+				y: .06,
+				z: .225
+			}, 0xff667d, .036);
+			// 頭上に浮かぶ聖王の光輪 (Halo Ring)
+			const haloMat = new THREE.MeshBasicMaterial({
+				color: 0xfff07c,
+				transparent: true,
+				opacity: .85
+			});
+			const halo = new THREE.Mesh(new THREE.TorusGeometry(.25, .016, 8, 24), haloMat);
+			halo.rotation.x = Math.PI / 2;
+			halo.position.set(0, .35, 0);
+			g.add(halo);
+			addSparkles(g, 6, 0xfff6a0, .26, .25);
+			// 2026/09/29 追加: 「しんぴの」→紫、「プラチナ」→白銀 に差し替えられるよう、
+			// 光輪の色もtertiaryとしてタグ付けしておく
+			g.userData.equipVariantMats = {
+				primary: goldMat,
+				secondary: goldGleam,
+				tertiary: haloMat
+			};
+			break;
+		}
+	}
+	applyEquipVariant(g, "hat", rarity, variantKey);
+	return finishEquipmentMesh(g, "hat", rarity);
+}
+/** 星1〜5の服・マントメッシュを生成 (劇的な見た目変化)。variantKeyは同じ★内の接頭語違いの色差し替え用 */
+function createScarfMesh(rarity, variantKey = "base") {
+	const g = new THREE.Group();
+	switch (rarity) {
+		case 1: {
+			const mat = new THREE.MeshStandardMaterial({
+				color: 0xd88a38,
+				flatShading: false,
+				roughness: .65
+			});
+			const matTail = new THREE.MeshStandardMaterial({
+				color: 0xb56820,
+				flatShading: false,
+				roughness: .7
+			});
+			const claspMat = new THREE.MeshStandardMaterial({
+				color: 0xf3c969,
+				flatShading: false,
+				metalness: .35,
+				roughness: .3
+			});
+			const ring = new THREE.Mesh(new THREE.TorusGeometry(.18, .035, 8, 20), mat);
+			g.add(ring);
+			// 首輪だけに見えないよう、胸元へ落ちる布と革留めを追加する。
+			const bib = new THREE.Mesh(new THREE.BoxGeometry(.22, .18, .035), matTail);
+			bib.position.set(0, -.09, .16);
+			bib.rotation.x = -.08;
+			g.add(bib);
+			const clasp = new THREE.Mesh(new THREE.OctahedronGeometry(.035, 1), claspMat);
+			clasp.position.set(0, -.015, .19);
+			g.add(clasp);
+			// なびくスカーフのテール (2枚)
+			const tail1 = new THREE.Mesh(new THREE.BoxGeometry(.06, .18, .018), matTail);
+			tail1.position.set(.06, -.12, .15);
+			tail1.rotation.z = .2;
+			tail1.rotation.x = -.15;
+			g.add(tail1);
+			const tail2 = new THREE.Mesh(new THREE.BoxGeometry(.05, .14, .018), matTail);
+			tail2.position.set(-.02, -.1, .16);
+			tail2.rotation.z = -.15;
+			tail2.rotation.x = -.2;
+			g.add(tail2);
+			g.userData.equipVariantMats = {
+				primary: mat,
+				secondary: matTail
+			};
+			break;
+		}
+		case 2: {
+			const capeMat = new THREE.MeshStandardMaterial({
+				color: 1914199,
+				flatShading: false,
+				roughness: .65
+			});
+			const trimMat = new THREE.MeshStandardMaterial({
+				color: 0xe63946,
+				flatShading: false,
+				roughness: .6
+			});
+			const broochMat = new THREE.MeshStandardMaterial({
+				color: 0xe0a83a,
+				flatShading: false,
+				metalness: .5,
+				roughness: .3
+			});
+			const neck = new THREE.Mesh(new THREE.TorusGeometry(.19, .03, 8, 20), trimMat);
+			g.add(neck);
+			// 背中を覆うショートケープ
+			const cape = new THREE.Mesh(new THREE.CylinderGeometry(.2, .32, .36, 16, 1, true, Math.PI * .4, Math.PI * 1.2), capeMat);
+			cape.position.set(0, -.16, -.04);
+			g.add(cape);
+			// 前の留め具ブローチ
+			const brooch = new THREE.Mesh(new THREE.OctahedronGeometry(.035), broochMat);
+			brooch.position.set(0, -.02, .18);
+			g.add(brooch);
+			const hem = new THREE.Mesh(new THREE.TorusGeometry(.27, .012, 6, 18, Math.PI * 1.15), trimMat);
+			hem.rotation.x = Math.PI / 2;
+			hem.position.set(0, -.32, -.04);
+			g.add(hem);
+			[-1, 1].forEach((side) => {
+				const tab = new THREE.Mesh(new THREE.BoxGeometry(.07, .08, .035), trimMat);
+				tab.position.set(side * .15, -.02, .16);
+				tab.rotation.z = side * .2;
+				g.add(tab);
+			});
+			g.userData.equipVariantMats = {
+				primary: capeMat,
+				secondary: trimMat
+			};
+			break;
+		}
+		case 3: {
+			const steelMat = new THREE.MeshStandardMaterial({
+				color: 0xc4cdd5,
+				flatShading: false,
+				metalness: .6,
+				roughness: .25
+			});
+			const goldTrim = new THREE.MeshStandardMaterial({
+				color: 0xe0a83a,
+				flatShading: false,
+				metalness: .5,
+				roughness: .3
+			});
+			const capeMat = new THREE.MeshStandardMaterial({
+				color: 2837630,
+				flatShading: false,
+				roughness: .65
+			});
+			// 両肩のショルダープレート(肩当て)
+			[-.28, .28].forEach((sx, i) => {
+				const pauldron = new THREE.Mesh(new THREE.SphereGeometry(.11, 14, 10, 0, Math.PI * 2, 0, Math.PI * .55), steelMat);
+				pauldron.position.set(sx, -.02, 0);
+				pauldron.rotation.z = i === 0 ? .35 : -.35;
+				g.add(pauldron);
+				const pTrim = new THREE.Mesh(new THREE.TorusGeometry(.105, .015, 6, 16), goldTrim);
+				pTrim.rotation.x = Math.PI / 2;
+				pTrim.position.set(sx, -.02, 0);
+				pTrim.rotation.z = i === 0 ? .35 : -.35;
+				g.add(pTrim);
+			});
+			// 背中の長マント
+			const longCape = new THREE.Mesh(new THREE.CylinderGeometry(.24, .38, .62, 16, 1, true, Math.PI * .45, Math.PI * 1.1), capeMat);
+			longCape.position.set(0, -.28, -.08);
+			g.add(longCape);
+			const collar = new THREE.Mesh(new THREE.TorusGeometry(.2, .025, 8, 20), goldTrim);
+			g.add(collar);
+			const crest = new THREE.Mesh(new THREE.OctahedronGeometry(.045, 1), goldTrim);
+			crest.position.set(0, -.08, .22);
+			g.add(crest);
+			addEquipmentGem(g, {
+				x: 0,
+				y: -.08,
+				z: .25
+			}, 6478335, .024);
+			g.userData.equipVariantMats = {
+				primary: steelMat,
+				secondary: goldTrim
+			};
+			break;
+		}
+		case 4: {
+			const furMat = new THREE.MeshStandardMaterial({
+				color: 0xfffaf0,
+				flatShading: false,
+				roughness: .85
+			});
+			const redCapeMat = new THREE.MeshStandardMaterial({
+				color: 8392211,
+				flatShading: false,
+				roughness: .55
+			});
+			const goldMat = new THREE.MeshStandardMaterial({
+				color: 0xe0a83a,
+				flatShading: false,
+				metalness: .55,
+				roughness: .25
+			});
+			// 首周りのボリュームある毛皮(ファー)
+			const furRing = new THREE.Mesh(new THREE.TorusGeometry(.22, .06, 10, 20), furMat);
+			furRing.position.y = .01;
+			g.add(furRing);
+			// 真紅の長マント
+			const royalCape = new THREE.Mesh(new THREE.CylinderGeometry(.26, .44, .72, 18, 1, true, Math.PI * .38, Math.PI * 1.24), redCapeMat);
+			royalCape.position.set(0, -.32, -.08);
+			g.add(royalCape);
+			// 金の飾り鎖
+			const chain = new THREE.Mesh(new THREE.TorusGeometry(.14, .012, 6, 16, Math.PI), goldMat);
+			chain.position.set(0, -.04, .18);
+			chain.rotation.x = Math.PI * .35;
+			g.add(chain);
+			const clasp = new THREE.Mesh(new THREE.OctahedronGeometry(.05, 1), goldMat);
+			clasp.position.set(0, -.04, .21);
+			g.add(clasp);
+			[-1, 1].forEach((side) => {
+				const chainDrop = new THREE.Mesh(new THREE.SphereGeometry(.025, 10, 8), goldMat);
+				chainDrop.position.set(side * .12, -.13, .17);
+				g.add(chainDrop);
+			});
+			addSparkles(g, 4, 0xffd97d, .28, -.15);
+			g.userData.equipVariantMats = {
+				primary: redCapeMat,
+				secondary: goldMat
+			};
+			break;
+		}
+		default: {
+			const whiteCapeMat = new THREE.MeshStandardMaterial({
+				color: 0xf8f9fa,
+				flatShading: false,
+				roughness: .5
+			});
+			const goldMat = new THREE.MeshStandardMaterial({
+				color: 0xffd700,
+				flatShading: false,
+				metalness: .6,
+				roughness: .2
+			});
+			const wingMat = new THREE.MeshStandardMaterial({
+				color: 0xffffff,
+				flatShading: false,
+				roughness: .35,
+				emissive: 0xffffff,
+				emissiveIntensity: .2
+			});
+			// 純白の聖マント
+			const holyCape = new THREE.Mesh(new THREE.CylinderGeometry(.26, .46, .75, 18, 1, true, Math.PI * .35, Math.PI * 1.3), whiteCapeMat);
+			holyCape.position.set(0, -.34, -.08);
+			g.add(holyCape);
+			// 黄金の襟飾り
+			const holyCollar = new THREE.Mesh(new THREE.TorusGeometry(.22, .03, 8, 20), goldMat);
+			g.add(holyCollar);
+			// 背中に広がる光の翼 (エンジェルウィング 左右)
+			[-1, 1].forEach((side) => {
+				const wingGroup = new THREE.Group();
+				wingGroup.position.set(side * .15, -.02, -.18);
+				wingGroup.rotation.y = side * .35;
+				wingGroup.rotation.z = side * -.25;
+				for (let f = 0; f < 3; f++) {
+					const feather = new THREE.Mesh(new THREE.ConeGeometry(.06 - f * .01, .45 - f * .08, 12), wingMat);
+					feather.position.set(side * (.16 + f * .08), .15 - f * .12, 0);
+					feather.rotation.z = side * (-.8 - f * .25);
+					wingGroup.add(feather);
+				}
+				g.add(wingGroup);
+			});
+			// 胸元の聖十字ジュエル
+			const crossJewel = new THREE.Mesh(new THREE.OctahedronGeometry(.045), goldMat);
+			crossJewel.position.set(0, -.03, .21);
+			g.add(crossJewel);
+			addEquipmentGem(g, {
+				x: 0,
+				y: -.03,
+				z: .255
+			}, 8120319, .032);
+			addSparkles(g, 6, 0xffffff, .32, .05);
+			g.userData.equipVariantMats = {
+				primary: whiteCapeMat,
+				secondary: goldMat
+			};
+			break;
+		}
+	}
+	applyEquipVariant(g, "scarf", rarity, variantKey);
+	return finishEquipmentMesh(g, "scarf", rarity);
+}
+/** 星1〜5の足装備メッシュを生成 (劇的な見た目変化)。variantKeyは同じ★内の接頭語違いの色差し替え用 */
+function createBootsMesh(rarity, variantKey = "base") {
+	const g = new THREE.Group();
+	const addPair = (build) => {
+		[-1, 1].forEach((side) => build(side));
+	};
+	switch (rarity) {
+		case 1: {
+			const mat = new THREE.MeshStandardMaterial({
+				color: 9132587,
+				flatShading: false,
+				roughness: .7
+			});
+			const soleMat = new THREE.MeshStandardMaterial({
+				color: 0xffffff,
+				flatShading: false,
+				roughness: .8
+			});
+			const laceMat = new THREE.MeshStandardMaterial({
+				color: 0xffffff,
+				flatShading: false,
+				roughness: .6
+			});
+			addPair((side) => {
+				const shoe = new THREE.Mesh(new THREE.BoxGeometry(.17, .14, .26), mat);
+				shoe.position.set(side * .15, .07, .04);
+				g.add(shoe);
+				const sole = new THREE.Mesh(new THREE.BoxGeometry(.18, .04, .28), soleMat);
+				sole.position.set(side * .15, .02, .04);
+				g.add(sole);
+				const lace = new THREE.Mesh(new THREE.BoxGeometry(.1, .02, .08), laceMat);
+				lace.position.set(side * .15, .14, .08);
+				g.add(lace);
+				const toeCap = new THREE.Mesh(new THREE.SphereGeometry(.08, 12, 8), mat);
+				toeCap.scale.set(1, .62, 1.2);
+				toeCap.position.set(side * .15, .08, .17);
+				g.add(toeCap);
+			});
+			g.userData.equipVariantMats = {
+				primary: mat,
+				secondary: soleMat
+			};
+			break;
+		}
+		case 2: {
+			const mat = new THREE.MeshStandardMaterial({
+				color: 2837630,
+				flatShading: false,
+				roughness: .6
+			});
+			const buckleMat = new THREE.MeshStandardMaterial({
+				color: 0xe0a83a,
+				flatShading: false,
+				metalness: .5,
+				roughness: .3
+			});
+			const cuffMat = new THREE.MeshStandardMaterial({
+				color: 1779259,
+				flatShading: false,
+				roughness: .7
+			});
+			addPair((side) => {
+				const boot = new THREE.Mesh(new THREE.BoxGeometry(.18, .2, .28), mat);
+				boot.position.set(side * .15, .1, .04);
+				g.add(boot);
+				const cuff = new THREE.Mesh(new THREE.TorusGeometry(.1, .02, 8, 16), cuffMat);
+				cuff.rotation.x = Math.PI / 2;
+				cuff.position.set(side * .15, .2, .04);
+				g.add(cuff);
+				const buckle = new THREE.Mesh(new THREE.BoxGeometry(.04, .04, .02), buckleMat);
+				buckle.position.set(side * .15, .12, .18);
+				g.add(buckle);
+				const strap = new THREE.Mesh(new THREE.TorusGeometry(.105, .012, 6, 16), buckleMat);
+				strap.rotation.x = Math.PI / 2;
+				strap.position.set(side * .15, .13, .04);
+				g.add(strap);
+			});
+			g.userData.equipVariantMats = {
+				primary: mat,
+				secondary: buckleMat
+			};
+			break;
+		}
+		case 3: {
+			const steelMat = new THREE.MeshStandardMaterial({
+				color: 0xc4cdd5,
+				flatShading: false,
+				metalness: .6,
+				roughness: .25
+			});
+			const goldTrim = new THREE.MeshStandardMaterial({
+				color: 0xe0a83a,
+				flatShading: false,
+				metalness: .5,
+				roughness: .3
+			});
+			addPair((side) => {
+				const greave = new THREE.Mesh(new THREE.BoxGeometry(.19, .28, .28), steelMat);
+				greave.position.set(side * .15, .14, .04);
+				g.add(greave);
+				// 膝当てガード (ニーガード)
+				const knee = new THREE.Mesh(new THREE.OctahedronGeometry(.05), goldTrim);
+				knee.position.set(side * .15, .28, .13);
+				g.add(knee);
+				// 甲当てプレート
+				const toePlate = new THREE.Mesh(new THREE.CylinderGeometry(.09, .1, .04, 12), steelMat);
+				toePlate.position.set(side * .15, .04, .14);
+				g.add(toePlate);
+				const shinStripe = new THREE.Mesh(new THREE.TorusGeometry(.105, .012, 6, 12), goldTrim);
+				shinStripe.rotation.x = Math.PI / 2;
+				shinStripe.position.set(side * .15, .19, .04);
+				g.add(shinStripe);
+			});
+			g.userData.equipVariantMats = {
+				primary: steelMat,
+				secondary: goldTrim
+			};
+			break;
+		}
+		case 4: {
+			const leatherMat = new THREE.MeshStandardMaterial({
+				color: 4855115,
+				flatShading: false,
+				roughness: .55
+			});
+			const goldTrim = new THREE.MeshStandardMaterial({
+				color: 0xf5b700,
+				flatShading: false,
+				metalness: .6,
+				roughness: .25
+			});
+			const furCuff = new THREE.MeshStandardMaterial({
+				color: 0xfffaf0,
+				flatShading: false,
+				roughness: .8
+			});
+			addPair((side) => {
+				const boot = new THREE.Mesh(new THREE.BoxGeometry(.19, .3, .29), leatherMat);
+				boot.position.set(side * .15, .15, .04);
+				g.add(boot);
+				const cuff = new THREE.Mesh(new THREE.CylinderGeometry(.12, .11, .08, 16), furCuff);
+				cuff.position.set(side * .15, .28, .04);
+				g.add(cuff);
+				const trim = new THREE.Mesh(new THREE.TorusGeometry(.11, .015, 6, 16), goldTrim);
+				trim.rotation.x = Math.PI / 2;
+				trim.position.set(side * .15, .24, .04);
+				g.add(trim);
+				const crest = new THREE.Mesh(new THREE.OctahedronGeometry(.028, 1), goldTrim);
+				crest.position.set(side * .15, .16, .19);
+				g.add(crest);
+			});
+			g.userData.equipVariantMats = {
+				primary: leatherMat,
+				secondary: goldTrim
+			};
+			break;
+		}
+		default: {
+			const goldMat = new THREE.MeshStandardMaterial({
+				color: 0xf5b700,
+				flatShading: false,
+				metalness: .65,
+				roughness: .2
+			});
+			const wingMat = new THREE.MeshStandardMaterial({
+				color: 0xffffff,
+				flatShading: false,
+				roughness: .35,
+				emissive: 0xffffff,
+				emissiveIntensity: .25
+			});
+			const rubyMat = new THREE.MeshStandardMaterial({
+				color: 0xe63946,
+				flatShading: false,
+				metalness: .3,
+				roughness: .2
+			});
+			addPair((side) => {
+				const boot = new THREE.Mesh(new THREE.BoxGeometry(.19, .3, .29), goldMat);
+				boot.position.set(side * .15, .15, .04);
+				g.add(boot);
+				// 両サイドに生える神速の翼
+				const wing = new THREE.Mesh(new THREE.ConeGeometry(.06, .28, 12), wingMat);
+				wing.position.set(side * (.15 + .12), .22, .02);
+				wing.rotation.z = side * -.85;
+				wing.rotation.x = .3;
+				g.add(wing);
+				const gem = new THREE.Mesh(new THREE.OctahedronGeometry(.035), rubyMat);
+				gem.position.set(side * .15, .18, .17);
+				g.add(gem);
+				const ankleRing = new THREE.Mesh(new THREE.TorusGeometry(.105, .012, 6, 16), rubyMat);
+				ankleRing.rotation.x = Math.PI / 2;
+				ankleRing.position.set(side * .15, .08, .04);
+				g.add(ankleRing);
+			});
+			addSparkles(g, 4, 0xfff6a0, .28, .1);
+			g.userData.equipVariantMats = {
+				primary: goldMat,
+				secondary: rubyMat
+			};
+			break;
+		}
+	}
+	applyEquipVariant(g, "boots", rarity, variantKey);
+	return finishEquipmentMesh(g, "boots", rarity);
+}
+/**
+* モデルの中から「頭(帽子を乗せるべき場所)」の実際のてっぺんを推定する。
+* 2026/09/29 追加: 以前は単純にモデル全体のバウンディングボックス上端(box.max.y)を
+* 頭の高さとして使っていたが、これだと目のツノ・触角・アホ毛のような「細くて背の高い
+* 飾り」がそのまま頭の高さだと誤認識されてしまう。カニ系モンスター(にょきっと伸びた
+* 目)に帽子を装備すると、目の高さに帽子が来て目が飛び出て見えるバグの原因はこれだった。
+* ここではモデルを構成する各パーツの横幅(X-Z方向の広がり)も見て、モデル全体の最大幅の
+* 一定割合(細い飾りとみなす閾値)より細いパーツは無視し、ある程度まとまった横幅を持つ
+* パーツの中でいちばん高いものを「頭(本体)」とみなす。見つからない場合だけ、従来通り
+* モデル全体のバウンディングボックス上端にフォールバックする。
+*/
+function findEquipHeadAnchor(model) {
+	model.updateMatrixWorld?.(true);
+	const toModelLocal = (point) => model.worldToLocal ? model.worldToLocal(point.clone()) : point;
+	// ブロック型主人公は頭が独立ノードなので、装飾品や髪を含む全体の上端ではなく
+	// 頭ノードそのものを基準にする。これで帽子が浮いたり、頭の上にめり込んだりしない。
+	const headNode = model?.userData?.isBlockyHero ? model.userData.head : null;
+	if (headNode) {
+		const headBox = new THREE.Box3().setFromObject(headNode);
+		if (Number.isFinite(headBox.max.y)) {
+			return toModelLocal(new THREE.Vector3((headBox.min.x + headBox.max.x) / 2, headBox.max.y, (headBox.min.z + headBox.max.z) / 2));
+		}
+	}
+	const box = new THREE.Box3().setFromObject(model);
+	const overallWidth = Math.max(box.max.x - box.min.x, box.max.z - box.min.z);
+	const minSpan = overallWidth * .16;
+	let best = null;
+	let bestWorldY = -Infinity;
+	const tmpBox = new THREE.Box3();
+	model.traverse((obj) => {
+		// 主人公の料理人小物(コック帽など)は、頭装備を乗せる基準の「本体の頭頂部」には含めない。
+		// 含めると、頭装備がコック帽のさらに上へずれて二重帽子のように見える。
+		if (obj.userData && obj.userData.isFoodHeroAccessory) return;
+		if (!obj || !obj.isMesh || !obj.geometry) return;
+		tmpBox.setFromObject(obj);
+		if (!isFinite(tmpBox.max.y)) return;
+		const span = Math.max(tmpBox.max.x - tmpBox.min.x, tmpBox.max.z - tmpBox.min.z);
+		if (span < minSpan) return;
+		if (!best || tmpBox.max.y > bestWorldY) {
+			const local = toModelLocal(new THREE.Vector3((tmpBox.min.x + tmpBox.max.x) / 2, tmpBox.max.y, (tmpBox.min.z + tmpBox.max.z) / 2));
+			best = {
+				y: local.y,
+				x: local.x,
+				z: local.z
+			};
+			bestWorldY = tmpBox.max.y;
+		}
+	});
+	if (best) return best;
+	return toModelLocal(new THREE.Vector3((box.min.x + box.max.x) / 2, box.max.y, (box.min.z + box.max.z) / 2));
+}
+/**
+* fighterの装備(頭・服・足)をmodelに反映する。findEquipHeadAnchor()で求めた「本体の頭頂部」を
+* 基準に配置する(2026/09/29修正: 以前はモデル全体のバウンディングボックス上端を使っており、
+* 目のツノ等が本体より高いモンスターで装備の位置がずれるバグがあった)。
+* party.js / battle-scene.js から、モデル生成直後に呼ぶ想定。
+* @param {THREE.Object3D} model
+* @param {object} fighter - equips.頭 / equips.服 を参照する
+*/
+/**
+* ゴーレム型の足装備の代替表現 (2026/12/06 追加: Phase 2): ブーツは出さず、
+* 体の下端に金属の足輪バンドを付ける。色はブーツの接頭語バリエーション
+* (てつの→鉄色、きんの→金色…)をそのまま流用する。
+*/
+function createGolemFootBandMesh(rarity, variantKey = "base") {
+	const g = new THREE.Group();
+	const bandMat = new THREE.MeshStandardMaterial({
+		color: 8022613,
+		flatShading: true,
+		roughness: .42,
+		metalness: .55
+	});
+	const band = new THREE.Mesh(new THREE.TorusGeometry(.37, .05, 8, 22), bandMat);
+	band.rotation.x = Math.PI / 2;
+	g.add(band);
+	// 正面の留め具 (小さな岩型の飾り)
+	const studMat = new THREE.MeshStandardMaterial({
+		color: 5982773,
+		flatShading: true,
+		roughness: .35,
+		metalness: .6
+	});
+	const stud = new THREE.Mesh(new THREE.OctahedronGeometry(.055, 0), studMat);
+	stud.position.set(0, 0, .4);
+	g.add(stud);
+	g.userData.equipVariantMats = {
+		primary: bandMat,
+		secondary: studMat
+	};
+	applyEquipVariant(g, "boots", rarity, variantKey);
+	return finishEquipmentMesh(g, "boots", rarity);
+}
+function attachEquipmentVisuals(model, fighter) {
+	if (!fighter || !fighter.equips) return;
+	const headItem = fighter.equips["頭"];
+	const scarfItem = fighter.equips["服"];
+	const bootsItem = fighter.equips["足"];
+	// 2026/10/15 追加: 既存の装備メッシュを削除してから新しい装備を付ける。
+	// 同一モデルに対して複数回呼ばれても二重表示にならないようにする。
+	// traverse中の削除を避けるため、先に対象を集めてから削除する。
+	const oldEquips = [];
+	model.traverse((child) => {
+		if (child.userData && child.userData.equipmentSlot) {
+			oldEquips.push(child);
+		}
+	});
+	oldEquips.forEach((old) => {
+		if (old.parent) old.parent.remove(old);
+		old.traverse((o) => {
+			if (o.geometry) o.geometry.dispose();
+			if (o.material) {
+				if (Array.isArray(o.material)) {
+					o.material.forEach((m) => m && m.dispose());
+				} else {
+					o.material.dispose();
+				}
+			}
+		});
+	});
+	// オーラリングの重複追加を防ぐためフラグもリセット
+	model.userData.equipTierAuraAdded = false;
+	if (!headItem && !scarfItem && !bootsItem) {
+		applyEquipTierTint(model, fighter);
+		return;
+	}
+	model.updateMatrixWorld?.(true);
+	const box = new THREE.Box3().setFromObject(model);
+	// setFromObject はワールド座標を返すため、装備を子に追加する前にモデル座標へ戻す。
+	// フィールド仲間の縮尺変更後に帽子・靴がずれる原因になっていた。
+	const modelWorldInverse = new THREE.Matrix4().copy(model.matrixWorld).invert();
+	box.applyMatrix4(modelWorldInverse);
+	const anchor = findEquipHeadAnchor(model);
+	const topY = anchor.y;
+	const centerX = anchor.x;
+	const centerZ = anchor.z;
+	const headHeight = topY - box.min.y;
+	// 帽子/マフラーはトレーナー(身長約1.85)基準で作ってあるため、
+	// モンスターなど体格が違うモデルに着けても違和感が出ないようスケールを合わせる。
+	const REF_HEIGHT = 1.85;
+	const fitScale = THREE.MathUtils.clamp(headHeight / REF_HEIGHT, .45, 1.6);
+	if (headItem) {
+		// 2026/09/29 追加: 同じ★でも「ボロい/てつの/きんの」等の接頭語で色を変える
+		const hat = createHatMesh(headItem.rarity || 1, getEquipVariantKey(headItem.name));
+		// 装備したことが一目で分かるよう、頭装備は少し大きめにする。
+		// ブロック主人公は頭部のテクスチャ面が大きく、従来の汎用倍率だと
+		// 装備が顔の前へ沈み込んで「オレンジの箱」のように見えることがあった。
+		// 主人公だけ少し小さく、頭頂部より上へ置いて顔と装備の境界を残す。
+		const heroHatScale = model.userData.isBlockyHero ? THREE.MathUtils.clamp(fitScale * .82, .52, .9) : fitScale;
+		hat.scale.setScalar(heroHatScale * (1.12 + (headItem.rarity || 1) * .035));
+		hat.position.set(centerX, topY + (model.userData.isBlockyHero ? headHeight * .015 : -headHeight * .06), centerZ);
+		model.add(hat);
+	}
+	// 3Dモデルの主人公は、服・足の装備を「服の絵」で表す(blockyOutfitParts)ので、マント・ブーツの小物は出さない
+	// (出すと、円すい形のマントが脚にかぶさってスカートのように見えた)。帽子とオーラは従来どおり
+	// 2026/12/05 追加: スライム型の主人公も、服・足のメッシュは出さない(脚が無く、体の形に合わない)。
+	// 服は代わりに「体の色・つやの変化」で表す(色は applyEquipTierTint が equipTintMaterials 経由で変える)。
+	// 2026/12/06 追加: おばけ型(Phase 3)もスライム型と同じ扱い(脚が無く浮いているため)。
+	// ゴーレム型(Phase 2)は服のメッシュはそのまま出し、足だけブーツの代わりに金属バンドを付ける。
+	const isSlimeHero = model.userData.heroForm === "slime";
+	const isGhostHero = model.userData.heroForm === "ghost";
+	const isGolemHero = model.userData.heroForm === "golem";
+	const noClothMesh = isSlimeHero || isGhostHero;
+	if (scarfItem && !model.userData.isBlockyHero && !noClothMesh) {
+		const scarf = createScarfMesh(scarfItem.rarity || 1, getEquipVariantKey(scarfItem.name));
+		scarf.scale.setScalar(fitScale * (1.05 + (scarfItem.rarity || 1) * .03));
+		// 首の高さはモデルごとに違う(主人公の3Dモデルは首が低い)。モデルが equipScarfFrac を持っていればそれを使う
+		const scarfFrac = typeof model.userData.equipScarfFrac === "number" ? model.userData.equipScarfFrac : .78;
+		scarf.position.set(centerX, box.min.y + headHeight * scarfFrac, centerZ);
+		model.add(scarf);
+	}
+	if (bootsItem && !model.userData.isBlockyHero && !noClothMesh) {
+		if (isGolemHero) {
+			const band = createGolemFootBandMesh(bootsItem.rarity || 1, getEquipVariantKey(bootsItem.name));
+			band.scale.setScalar(fitScale * (1.05 + (bootsItem.rarity || 1) * .04));
+			band.position.set(centerX, box.min.y + .1, centerZ);
+			model.add(band);
+		} else {
+			const boots = createBootsMesh(bootsItem.rarity || 1, getEquipVariantKey(bootsItem.name));
+			boots.scale.setScalar(fitScale * (1.05 + (bootsItem.rarity || 1) * .04));
+			boots.position.set(centerX, box.min.y, centerZ + headHeight * .035);
+			model.add(boots);
+		}
+	}
+	// 2026/12/05 追加: スライム型は服の装備で体のつやが増す(レア度が高いほど つやつや)。
+	// 色の変化は下の applyEquipTierTint(体のマテリアルをタグ付け済み)が担当する。
+	// 2026/12/06 追加: おばけ型も同じ代替表現(もちのつや)。基準の roughness が違うので形態ごとに持つ。
+	if (noClothMesh && scarfItem) {
+		const bodyMat = model.userData.equipTintMaterials && model.userData.equipTintMaterials.main;
+		if (bodyMat && typeof bodyMat.roughness === "number") {
+			if (isGhostHero) {
+				bodyMat.roughness = Math.max(.5, .9 - ((scarfItem.rarity || 1) - 1) * .09);
+			} else {
+				bodyMat.roughness = Math.max(.16, .38 - ((scarfItem.rarity || 1) - 1) * .05);
+			}
+		}
+	}
+	// 2026/08/17 追加: 帽子・マフラー・ブーツだけでなく、本体の上着(プレイヤーのジャケット/
+	// タケオのはっぴ)の配色そのものも装備レベルに応じて変える。「もっと大胆に見た目の変化を」
+	// との要望を受け、遠くからでも分かる大きな色面を動かす演出。対象のモデルが
+	// buildTrainerModel/buildTakeoNPCでg.userData.equipTintMaterialsにタグ付けしている場合だけ働く。
+	applyEquipTierTint(model, fighter);
+}
+/**
+* 装備している頭・服・足のレア度平均から「見た目の変化レベル」(1〜5)を算出する。
+* 装備していない部位は平均の対象から除外する(何も装備していなければ0)。
+*/
+function getEquipVisualTier(fighter) {
+	if (!fighter || !fighter.equips) return 0;
+	const rarities = [
+		"頭",
+		"服",
+		"足"
+	].map((part) => fighter.equips[part] && fighter.equips[part].rarity).filter((r) => !!r);
+	if (rarities.length === 0) return 0;
+	const avg = rarities.reduce((a, b) => a + b, 0) / rarities.length;
+	return Math.max(1, Math.min(5, Math.round(avg)));
+}
+/** 装備レベル(1〜5)ごとの上着配色パレット。レベル1は既定色と同じにしてあり、
+*  レベルが上がるごとに青→緑→紫→紅蓮→黄金と大胆に変わる。 */
+const EQUIP_TIER_PALETTE = {
+	1: {
+		main: 3108816,
+		alt: 1986460,
+		trim: 0xfff6e0
+	},
+	2: {
+		main: 4169298,
+		alt: 2583348,
+		trim: 0xeaffd8
+	},
+	3: {
+		main: 9060288,
+		alt: 6039942,
+		trim: 0xf0dcff
+	},
+	4: {
+		main: 0xe0662c,
+		alt: 0xa8431a,
+		trim: 0xfff0dc
+	},
+	5: {
+		main: 0xe8c23a,
+		alt: 0xb8901e,
+		trim: 0xfffbe0
+	}
+};
+/**
+* fighterの装備レベルに応じて、モデル本体の上着(ジャケット/はっぴ)の色を塗り替える。
+* モデル側は自分の主要な配色に使っているmaterialインスタンスを
+* g.userData.equipTintMaterials = { main, alt, trim } (alt/trimは無くても可) にタグ付けしておくだけでよい
+* (2026/08/17 追加: buildTrainerModel/buildTakeoNPCでタグ付け済み)。
+* レベル5(頭・服・足すべて★5)では足元に黄金のオーラも追加する。
+*/
+function applyEquipTierTint(model, fighter) {
+	const tagged = model && model.userData && model.userData.equipTintMaterials;
+	if (!tagged) return;
+	const tier = getEquipVisualTier(fighter);
+	if (tier <= 1) return;
+	const palette = EQUIP_TIER_PALETTE[tier];
+	if (!palette) return;
+	if (model.userData.isBlockyHero) {} else {
+		if (tagged.main && tagged.main.color) tagged.main.color.setHex(palette.main);
+		if (tagged.alt && tagged.alt.color) tagged.alt.color.setHex(palette.alt);
+		if (tagged.trim && tagged.trim.color) tagged.trim.color.setHex(palette.trim);
+	}
+	if (tier >= 5 && typeof addAuraRing === "function" && !model.userData.equipTierAuraAdded) {
+		// モデルごとに体格が違う(プレイヤー/タケオ)ため、足元の実際の横幅からリング半径を決める。
+		const box = new THREE.Box3().setFromObject(model);
+		const radius = Math.max(.4, (box.max.x - box.min.x + (box.max.z - box.min.z)) / 2 * .9);
+		addAuraRing(model, palette.trim, box.min.y + .02, radius);
+		model.userData.equipTierAuraAdded = true;
+	}
+}
+function addAuraRing(g, color, y, radius) {
+	const ring = new THREE.Mesh(new THREE.TorusGeometry(radius, .04, 8, 24), new THREE.MeshBasicMaterial({
+		color,
+		transparent: true,
+		opacity: .8
+	}));
+	ring.rotation.x = Math.PI / 2;
+	ring.position.y = y;
+	g.add(ring);
+	return ring;
+}
+/**
+* 白っぽいキャラ用の縁取り(アウトライン) (2026/08/03 追加)
+* 大福おばけが背景に溶け込んで見えづらいという指摘への対応。
+* 対象メッシュを少しだけ拡大した「裏面だけ表示する」ダークな複製を重ねることで、
+* トゥーンアウトライン風に輪郭を強調する。色を暗くしすぎず視認性だけ上げたい場合に使う。
+* 白系キャラを今後追加する際(例: バースデーケーキ王)も同様の手法で視認性を確保すること。
+*/
+function addOutline(mesh, color = 3812890, scale = 1.06) {
+	const outlineMat = new THREE.MeshBasicMaterial({
+		color,
+		side: THREE.BackSide
+	});
+	const outline = new THREE.Mesh(mesh.geometry, outlineMat);
+	outline.scale.copy(mesh.scale).multiplyScalar(scale);
+	outline.position.copy(mesh.position);
+	outline.rotation.copy(mesh.rotation);
+	return outline;
+}
+/**
+* 2026/11/11 追加: 円板(CircleGeometry)で作られた目(白目+黒目+ハイライト)を、左右ペアで探す。
+* 多くのモンスターは目を球ではなく円板で作っているため、従来のまばたき・ハイライト検出(球だけ)では
+* 拾えず、顔が「ずっと同じ絵」のままだった。ここで見つけた目は、大きさ調整・まばたき・表情の対象にする。
+* 位置はすべて model の座標系(modelInverse で変換した値)で扱う。
+*/
+function findDiscEyeSets(model, modelInverse) {
+	const discs = [];
+	const modelScale = new THREE.Vector3();
+	model.getWorldScale(modelScale);
+	const modelScaleMax = Math.max(modelScale.x, modelScale.y, modelScale.z, 1e-6);
+	model.traverse((object) => {
+		if (!object?.isMesh || object.userData?.characterOutline || object.userData?.skipCharacterPolish) return;
+		if (object.geometry?.type !== "CircleGeometry") return;
+		const material = Array.isArray(object.material) ? object.material[0] : object.material;
+		const hex = material?.color?.getHex?.();
+		const radius = object.geometry.parameters?.radius;
+		if (typeof hex !== "number" || typeof radius !== "number" || material.transparent) return;
+		const worldScale = new THREE.Vector3();
+		object.getWorldScale(worldScale);
+		const position = object.getWorldPosition(new THREE.Vector3()).applyMatrix4(modelInverse);
+		const r = radius * Math.max(worldScale.x, worldScale.y) / modelScaleMax;
+		const red = hex >> 16 & 255, green = hex >> 8 & 255, blue = hex & 255;
+		const lum = red * .299 + green * .587 + blue * .114;
+		discs.push({
+			mesh: object,
+			position,
+			r,
+			white: lum >= 215 && Math.min(red, green, blue) >= 195,
+			dark: lum <= 90
+		});
+	});
+	// 大きい白い円板を「白目」の候補にして、その上に重なる小さな黒/白の円板を黒目・ハイライトとして束ねる
+	const whites = discs.filter((d) => d.white && d.r >= .04 && d.r <= .35).sort((a, b) => b.r - a.r);
+	const used = new Set();
+	const eyes = [];
+	whites.forEach((white) => {
+		if (used.has(white)) return;
+		const parts = [white];
+		let hasPupil = false;
+		discs.forEach((d) => {
+			if (d === white || used.has(d) || d.r > white.r * .9) return;
+			const inside = Math.hypot(d.position.x - white.position.x, d.position.y - white.position.y) <= white.r * 1.05 && Math.abs(d.position.z - white.position.z) <= Math.max(.12, white.r);
+			if (!inside) return;
+			if (d.dark) {
+				parts.push(d);
+				hasPupil = true;
+			} else if (d.white && d.r <= white.r * .5) parts.push(d);
+		});
+		if (!hasPupil) return;
+		parts.forEach((part) => used.add(part));
+		eyes.push({
+			white,
+			parts,
+			center: white.position.clone(),
+			r: white.r
+		});
+	});
+	// 左右対称の組だけを採用(体の模様などを誤って動かさない)。中央にある一つ目は単独で採用。
+	const result = [];
+	const taken = new Set();
+	eyes.forEach((eye, index) => {
+		if (taken.has(eye)) return;
+		if (Math.abs(eye.center.x) < .02) {
+			taken.add(eye);
+			result.push(eye);
+			return;
+		}
+		const mate = eyes.slice(index + 1).find((other) => !taken.has(other) && eye.center.x * other.center.x < 0 && Math.abs(eye.center.x + other.center.x) <= Math.max(.03, Math.abs(eye.center.x) * .25) && Math.abs(eye.center.y - other.center.y) <= Math.max(.04, eye.r * .6) && Math.abs(eye.center.z - other.center.z) <= .12 && Math.min(eye.r, other.r) / Math.max(eye.r, other.r) >= .8);
+		if (!mate) return;
+		taken.add(eye);
+		taken.add(mate);
+		result.push(eye, mate);
+	});
+	return result;
+}
+/** 顔のバランス調整(2026/11/11): 目を大きく・少し下げて・左右の間隔を広げる。幼く見える配置にする。 */
+const FACE_EYE_SCALE = 1.25;
+const FACE_EYE_LOWER = .3;
+const FACE_EYE_SPREAD = 1.06;
+function tuneDiscEyes(model, eyes) {
+	const tmp = new THREE.Vector3();
+	eyes.forEach((eye) => {
+		const center = new THREE.Vector3(eye.center.x * (Math.abs(eye.center.x) < .02 ? 1 : FACE_EYE_SPREAD), eye.center.y - eye.r * FACE_EYE_LOWER, eye.center.z);
+		eye.parts.forEach((part) => {
+			tmp.copy(part.position).sub(eye.center).multiplyScalar(FACE_EYE_SCALE).add(center);
+			const world = tmp.clone().applyMatrix4(model.matrixWorld);
+			if (part.mesh.parent) part.mesh.position.copy(part.mesh.parent.worldToLocal(world));
+			part.mesh.scale.multiplyScalar(FACE_EYE_SCALE);
+		});
+	});
+	model.updateMatrixWorld(true);
+}
+/** キャラクター共通の仕上げ。低ポリのかわいさを保ったまま輪郭と質感を統一する。 */
+function enhanceCharacterModel(model, options) {
+	if (!model || !model.traverse || model.userData?.characterPolishApplied) return model;
+	// 2026/10/08 追加: 仕上げの設定を覚えておく(装備の付け替えでモデルを作り直す rebuildTrainerVisual が、
+	// 作り直し後にも同じ輪郭・アクセントを付け直せるように。以前は作り直すと輪郭が全部消えていた)
+	model.userData = model.userData || {};
+	model.userData.polishOptions = options || {};
+	const outlineColor = options?.outlineColor ?? 2497837;
+	const meshes = [];
+	model.traverse((object) => {
+		if (!object || !object.isMesh || !object.geometry || object.userData?.characterOutline) return;
+		// 2026/09/28 追加: 描いた絵をそのまま貼ったメッシュ(character-draw.ts)は、絵自体に
+		// 縁取りを焼き込み済みで、常にカメラの方を向くよう自前で回転を制御しているため、
+		// ここで複製した輪郭メッシュ(向きが追従しない)を重ねると二重輪郭・ズレの原因になる。
+		if (object.userData?.skipCharacterPolish) return;
+		const type = object.geometry.type || "";
+		if (/Circle|Torus|Plane|Ring/i.test(type)) return;
+		meshes.push(object);
+		const materials = Array.isArray(object.material) ? object.material : [object.material];
+		materials.forEach((material) => {
+			if (material && material.isMeshStandardMaterial) {
+				material.roughness = Math.min(.88, Math.max(.42, material.roughness ?? .65));
+			}
+		});
+	});
+	// 2026/11/11 改善: 輪郭の太さと色を作り直した。
+	//  ・以前は「パーツの大きさの3.5%」だったため、小さいパーツ(手・耳・飾り)ほど線が細く消えていた。
+	//    キャラ全体の高さを基準に太さをそろえる(小さいパーツは太くなりすぎないよう上限あり)
+	//  ・色は全パーツ同じ濃い紫ではなく、パーツ自身の色を暗くして混ぜる(イラストの色つき線画の見え方)
+	//    これで「暗い体+暗い線」でも体との境目が出て、積み木のような単色の塊に見えにくくなる
+	const modelBounds = new THREE.Box3().setFromObject(model);
+	const modelHeight = Math.max(.6, modelBounds.max.y - modelBounds.min.y);
+	const thicknessMult = options?.outlineScale ? Math.max(.4, (options.outlineScale - 1) / .035) : 1;
+	const inkThickness = modelHeight * .03 * thicknessMult;
+	const inkMaterialCache = new Map();
+	const getInkMaterial = (mesh) => {
+		const own = Array.isArray(mesh.material) ? mesh.material[0] : mesh.material;
+		const ownHex = own && own.color && typeof own.color.getHex === "function" ? own.color.getHex() : -1;
+		const cached = inkMaterialCache.get(ownHex);
+		if (cached) return cached;
+		const ink = new THREE.Color(outlineColor);
+		if (ownHex >= 0) ink.lerp(own.color.clone().multiplyScalar(.3), .45);
+		const material = new THREE.MeshBasicMaterial({
+			color: ink,
+			side: THREE.BackSide,
+			depthWrite: false,
+			toneMapped: false
+		});
+		inkMaterialCache.set(ownHex, material);
+		return material;
+	};
+	meshes.forEach((mesh) => {
+		if (!mesh.parent) return;
+		if (!mesh.geometry.boundingSphere) mesh.geometry.computeBoundingSphere();
+		const partRadius = (mesh.geometry.boundingSphere?.radius ?? .3) * Math.max(Math.abs(mesh.scale.x), Math.abs(mesh.scale.y), Math.abs(mesh.scale.z));
+		// 極小パーツ(ハイライト・粒)は輪郭なし。それ以外は太さを一定に保ちつつ、拡大率は 2%〜16% に収める
+		if (partRadius < .02) return;
+		const inkScale = 1 + Math.min(.16, Math.max(.02, inkThickness / partRadius));
+		const outline = new THREE.Mesh(
+			// 元メッシュと頂点データを共有する。輪郭専用に複製すると敵の多いフロアで
+			// GPUメモリを余分に消費するため、見た目を変えずに負荷を抑える。
+			mesh.geometry,
+			getInkMaterial(mesh)
+		);
+		outline.name = `${mesh.name || "character-part"}-ink`;
+		outline.userData.characterOutline = true;
+		outline.renderOrder = -1;
+		outline.position.copy(mesh.position);
+		outline.quaternion.copy(mesh.quaternion);
+		outline.scale.copy(mesh.scale).multiplyScalar(inkScale);
+		mesh.parent.add(outline);
+	});
+	model.traverse((object) => {
+		// 2026/09/28 追加: 描いた絵のメッシュは影の投影パス(=別カメラ)でも自前の向き制御が
+		// 働いてしまい、実際の見た目と向きが食い違った影ができるため、影の投影自体をさせない
+		// (代わりにattachDrawnAllyArt()で足元の丸影を個別に用意してある)。
+		if (object?.isMesh && !object.userData?.skipCharacterPolish) {
+			object.castShadow = true;
+			object.receiveShadow = true;
+		}
+	});
+	// 足元の実影だけでは、半透明の地面や明るいステージで浮いて見えることがある。
+	// 主人公は固有の影を持つため除外し、モンスター/NPCへ柔らかい接地影を補う。
+	const box = new THREE.Box3().setFromObject(model);
+	const center = box.getCenter(new THREE.Vector3());
+	const width = Math.max(.45, box.max.x - box.min.x);
+	const depth = Math.max(.35, box.max.z - box.min.z);
+	if (!model.userData.shadow) {
+		const contactShadow = new THREE.Mesh(new THREE.CircleGeometry(.5, 24), new THREE.MeshBasicMaterial({
+			color: 1445914,
+			transparent: true,
+			opacity: .19,
+			depthWrite: false
+		}));
+		contactShadow.name = "character-contact-shadow";
+		contactShadow.rotation.x = -Math.PI / 2;
+		contactShadow.position.set(center.x, box.min.y + .012, center.z);
+		contactShadow.scale.set(width * 1.05, depth * .72, 1);
+		contactShadow.renderOrder = -2;
+		model.add(contactShadow);
+		model.userData.contactShadow = contactShadow;
+	}
+	// 強敵/主人公だけに小さな光輪を添える。ステータスUIと競合しないよう、通常敵には付けない。
+	if (options?.accentColor !== undefined) {
+		const radius = Math.max(width, depth) * .46;
+		const intensity = options.accentIntensity ?? .65;
+		const aura = new THREE.Mesh(new THREE.TorusGeometry(radius, Math.max(.018, radius * .035), 6, 28), new THREE.MeshBasicMaterial({
+			color: options.accentColor,
+			transparent: true,
+			opacity: intensity,
+			depthWrite: false
+		}));
+		aura.name = "character-accent-ring";
+		aura.rotation.x = Math.PI / 2;
+		aura.position.set(center.x, box.min.y + .025, center.z);
+		aura.renderOrder = -1;
+		model.add(aura);
+		model.userData.characterPresentation = {
+			aura,
+			intensity,
+			phase: Math.random() * Math.PI * 2,
+			radius
+		};
+	}
+	// 表情が固定でも、目の光とまばたきがあるだけで「置物感」が大きく減る。
+	// 目らしい左右対称の組だけを選び、体の模様などを誤って動かさない。
+	const presentation = model.userData.characterPresentation || {};
+	const faceParts = [];
+	const eyeCandidates = [];
+	model.updateMatrixWorld(true);
+	const modelInverse = new THREE.Matrix4().copy(model.matrixWorld).invert();
+	model.traverse((object) => {
+		if (!object?.isMesh || !object.geometry || object.userData?.characterOutline) return;
+		const type = object.geometry.type || "";
+		if (!/Sphere/i.test(type)) return;
+		const material = Array.isArray(object.material) ? object.material[0] : object.material;
+		const hex = material?.color?.getHex?.();
+		const radius = object.geometry.parameters?.radius;
+		if (typeof hex !== "number" || typeof radius !== "number" || radius < .025 || radius > .13) return;
+		if (hex > 5592405) return;
+		const position = object.getWorldPosition(new THREE.Vector3()).applyMatrix4(modelInverse);
+		eyeCandidates.push({
+			mesh: object,
+			position,
+			radius
+		});
+	});
+	const matchedEyes = new Set();
+	eyeCandidates.forEach((eye, index) => {
+		if (matchedEyes.has(eye.mesh) || Math.abs(eye.position.x) < .005) return;
+		const match = eyeCandidates.slice(index + 1).filter((other) => !matchedEyes.has(other.mesh) && eye.position.x * other.position.x < 0 && Math.abs(eye.position.x + other.position.x) <= Math.max(.025, eye.radius * .65) && Math.abs(eye.position.y - other.position.y) <= Math.max(.035, eye.radius * .75) && Math.abs(eye.position.z - other.position.z) <= Math.max(.04, eye.radius * .9) && Math.min(eye.radius, other.radius) / Math.max(eye.radius, other.radius) >= .65).sort((a, b) => Math.abs(eye.position.y - a.position.y) + Math.abs(eye.position.z - a.position.z) - Math.abs(eye.position.y - b.position.y) - Math.abs(eye.position.z - b.position.z))[0];
+		if (!match) return;
+		[eye, match].forEach((candidate) => {
+			matchedEyes.add(candidate.mesh);
+			faceParts.push({
+				mesh: candidate.mesh,
+				baseY: candidate.mesh.scale.y
+			});
+			if (candidate.mesh.userData.characterEyeHighlight) return;
+			const highlight = new THREE.Mesh(new THREE.SphereGeometry(candidate.radius * .22, 6, 6), new THREE.MeshBasicMaterial({
+				color: 0xffffff,
+				toneMapped: false
+			}));
+			highlight.name = "character-eye-highlight";
+			highlight.userData.characterEyeHighlight = true;
+			highlight.position.set(-candidate.radius * .25, candidate.radius * .3, candidate.radius * .84);
+			candidate.mesh.add(highlight);
+		});
+	});
+	// 円板の目: 見つかったら大きさ調整をして、まばたき・表情の対象に加える。
+	// 主人公(userData.openEyes を持つ)は専用の目パーツ切り替えがあるので対象外。
+	if (!model.userData?.openEyes && !model.userData?.faceTuned) {
+		const discEyes = findDiscEyeSets(model, modelInverse);
+		if (discEyes.length) {
+			tuneDiscEyes(model, discEyes);
+			discEyes.forEach((eye) => eye.parts.forEach((part) => faceParts.push({
+				mesh: part.mesh,
+				baseY: part.mesh.scale.y
+			})));
+			model.userData.faceTuned = true;
+		}
+	}
+	const initialBaseScale = typeof model.userData?.baseScale === "number" && Number.isFinite(model.userData.baseScale) ? new THREE.Vector3(model.userData.baseScale, model.userData.baseScale, model.userData.baseScale) : model.scale.clone();
+	model.userData.characterPresentation = {
+		...presentation,
+		phase: presentation.phase ?? model.id % 97 * .17,
+		baseRotationZ: model.rotation.z,
+		baseScale: initialBaseScale,
+		faceParts,
+		nextBlinkAt: performance.now() + 1800 + model.id % 1600,
+		blinkUntil: 0,
+		emotion: "normal",
+		emotionUntil: 0
+	};
+	model.userData.characterPolishApplied = true;
+	if (options) model.userData.polishOptions = options;
+	return model;
+}
+/** 表情・呼吸・足元アクセントを更新し、静止画のような硬さを和らげる。 */
+function updateCharacterPresentation(model, elapsedMs) {
+	// 2026/11/12 追加: 主人公の3Dモデル(models-blocky-hero.ts)の動き(AnimationMixer)を進める
+	if (model?.userData?.blockyMixer && typeof window.updateBlockyHeroMixer === "function") window.updateBlockyHeroMixer(model, elapsedMs);
+	const presentation = model?.userData?.characterPresentation;
+	if (!presentation) return;
+	const t = elapsedMs * .001 + presentation.phase;
+	if (presentation.aura) {
+		presentation.aura.rotation.z = t * .65;
+		presentation.aura.material.opacity = presentation.intensity * (.78 + Math.sin(t * 2.2) * .16);
+	}
+	// 攻撃・被弾・防御・入場モーション中はそちらを優先して邪魔をしない。
+	const busy = model.userData.atkAnim || model.userData.hitAnim || model.userData.defendAnim || model.userData.defeatAnim || model.userData.enterAnim || model.userData.coopAnim;
+	if (!busy) {
+		// 2026/11/11 改善: 戦闘中のモデル(userData.battleIdleLife)は、待機の呼吸が0.8%と小さすぎて
+		// ほぼ静止画に見えていた。伸び縮み(スカッシュ&ストレッチ)と上下のゆれを大きくして「生きてる」感を出す。
+		//  敵は大きめ(軽くはずむ)、味方は控えめ(落ち着いて立つ)。体積が保たれるよう縦に伸びたら横は縮める。
+		const lively = model.userData.battleIdleLife;
+		const breathAmp = lively === "enemy" ? .03 : lively ? .018 : .008;
+		const breath = Math.sin(t * (lively === "enemy" ? 2.3 : 1.8)) * breathAmp;
+		if (lively) {
+			const bobAmp = lively === "enemy" ? .03 : .012;
+			const bob = (Math.sin(t * (lively === "enemy" ? 2.3 : 1.8) - .6) * .5 + .5) * bobAmp;
+			model.position.y += bob - (presentation.lastBob || 0);
+			presentation.lastBob = bob;
+		}
+		model.rotation.z = presentation.baseRotationZ + Math.sin(t * 1.15) * (lively ? .014 : .006);
+		// 2026/10/30 改善: フィールド・島・戦闘の各モデルで保持している基準倍率(baseScale)を
+		// 待機・呼吸演出の基準にも確実に同期する。モデル生成直後(1倍)のまま呼吸アニメが
+		// 1倍へ戻してしまう問題を防ぐ。
+		const explicitBaseScale = model.userData.baseScale;
+		if (typeof explicitBaseScale === "number" && Number.isFinite(explicitBaseScale) && explicitBaseScale > 0) {
+			if (!presentation.baseScale || presentation.baseScale.x !== explicitBaseScale || presentation.baseScale.y !== explicitBaseScale || presentation.baseScale.z !== explicitBaseScale) {
+				presentation.baseScale = presentation.baseScale || new THREE.Vector3();
+				presentation.baseScale.set(explicitBaseScale, explicitBaseScale, explicitBaseScale);
+			}
+		}
+		if (presentation.baseScale) {
+			model.scale.copy(presentation.baseScale);
+			model.scale.y *= 1 + breath;
+			model.scale.x *= 1 - breath * (lively ? .6 : .35);
+			if (lively) model.scale.z *= 1 - breath * .6;
+		}
+		// 2026/11/11 追加: 「いま行動を選んでいる味方」は、カメラの方へ体を向けて顔を見せる(battle-camera.ts の setAllyCommandTurn)。
+		// 行動が始まると resetAllAllyPoses が向きを元(敵の方向)に戻すので、ここは待機中の向き変更だけを担当する。
+		if (typeof model.userData.faceCameraYaw === "number") {
+			let diff = model.userData.faceCameraYaw - model.rotation.y;
+			diff = Math.atan2(Math.sin(diff), Math.cos(diff));
+			model.rotation.y += diff * .16;
+		}
+	} else if (model.userData.battleIdleLife) {
+		// 動作中は上下ゆれを一旦ゼロ扱いにする(動作側が position.y を直接決めるため、差分がずれて残らないように)
+		presentation.lastBob = 0;
+	}
+	const now = elapsedMs;
+	if (now >= presentation.nextBlinkAt && presentation.blinkUntil <= now) {
+		presentation.blinkUntil = now + 120;
+		// まばたき開始時に次のまばたき予定を未来へ進め、目が閉じっぱなしになるのを防ぐ
+		presentation.nextBlinkAt = now + 2800 + model.id * 37 % 2400;
+	}
+	const blinking = presentation.blinkUntil > now;
+	if (presentation.blinkUntil > 0 && presentation.blinkUntil <= now) {
+		presentation.blinkUntil = 0;
+	}
+	// 2026/11/11 追加: これまで emotion('hurt'等)は保存されるだけで顔に反映されていなかった。
+	//   hurt  … 目をぎゅっと細める(ダメージを受けた顔)
+	//   happy … にっこり目(勝利・回復)。円板の目は半分閉じて笑った目に見せる
+	const emotion = presentation.emotionUntil > now ? presentation.emotion : "normal";
+	const eyeSquash = blinking ? .16 : emotion === "hurt" ? .35 : emotion === "happy" ? .5 : 1;
+	presentation.faceParts?.forEach((part) => {
+		if (part.mesh) part.mesh.scale.y = part.baseY * eyeSquash;
+	});
+	// 主人公・タケオ: 専用の「開いた目/にっこり目」の切り替え(blinking や happy でにっこり目、hurt は開いた目を細める)
+	if (model.userData.openEyes && model.userData.blinkEyes) {
+		const smile = blinking || emotion === "happy";
+		model.userData.openEyes.visible = !smile;
+		model.userData.blinkEyes.visible = smile;
+		model.userData.openEyes.scale.y = emotion === "hurt" ? .4 : 1;
+	}
+	const chestAnim = model.userData.chestOpenAnim;
+	if (chestAnim) {
+		const p = Math.min(1, Math.max(0, (elapsedMs - chestAnim.start) / chestAnim.duration));
+		const eased = p < .5 ? 2 * p * p : 1 - Math.pow(-2 * p + 2, 2) / 2;
+		const ss = (a, b, x) => {
+			const t = Math.min(1, Math.max(0, (x - a) / (b - a)));
+			return t * t * (3 - 2 * t);
+		};
+		const arm = model.userData.armR;
+		let angleDelta = chestAnim.targetY - chestAnim.baseY;
+		while (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
+		while (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
+		if (chestAnim.joy) {
+			// 2026/12/06 追加: 金の宝箱の喜びモーション。すばやくカメラを向き、
+			// ためてから1回大きくジャンプする。頂点で両腕を上げ、着地で収まる
+			// (playChestOpenAnimation が joy を立てたときだけ)。
+			model.rotation.y = chestAnim.baseY + angleDelta * ss(0, .34, p);
+			const crouch = ss(.3, .42, p) * (1 - ss(.42, .52, p));
+			const jumpU = Math.min(1, Math.max(0, (p - .42) / .34));
+			const jumpAir = p > .42 && p < .76 ? 4 * jumpU * (1 - jumpU) : 0;
+			const settle = p >= .76 ? Math.max(0, .05 * Math.sin((p - .76) * Math.PI * 6) * (1 - (p - .76) / .24)) : 0;
+			model.position.y = (chestAnim.basePosY || 0) + .62 * jumpAir - .07 * crouch + settle;
+			const armRaise = ss(.34, .59, p) * (1 - ss(.78, .96, p)) - .22 * crouch;
+			if (arm) {
+				arm.rotation.x = chestAnim.baseArmX - armRaise * 1.55;
+				arm.rotation.z = chestAnim.baseArmZ + armRaise * .28;
+			}
+			const armL = model.userData.armL;
+			if (armL) {
+				armL.rotation.x = chestAnim.baseArmLX - armRaise * 1.55;
+				armL.rotation.z = chestAnim.baseArmLZ - armRaise * .28;
+			}
+			const legL = model.userData.legL;
+			const legR = model.userData.legR;
+			if (legL) legL.rotation.x = (chestAnim.baseLegLX || 0) + jumpAir * .5 - crouch * .15;
+			if (legR) legR.rotation.x = (chestAnim.baseLegRX || 0) - jumpAir * .35 - crouch * .15;
+			const head = model.userData.headGroup;
+			if (head) head.rotation.x = (chestAnim.baseHeadX || 0) - jumpAir * .16 + crouch * .08;
+		} else {
+			if (arm) {
+				arm.rotation.x = chestAnim.baseArmX - Math.sin(Math.min(1, p * 1.35) * Math.PI) * .72;
+				arm.rotation.z = chestAnim.baseArmZ + Math.sin(p * Math.PI) * -.08;
+			}
+			model.rotation.y = chestAnim.baseY + angleDelta * eased;
+		}
+		if (chestAnim.rewardMesh) chestAnim.rewardMesh.rotation.y += .09;
+		if (p >= 1) {
+			if (arm) {
+				arm.rotation.x = chestAnim.baseArmX;
+				arm.rotation.z = chestAnim.baseArmZ;
+			}
+			if (chestAnim.joy) {
+				const armL = model.userData.armL;
+				if (armL) {
+					armL.rotation.x = chestAnim.baseArmLX;
+					armL.rotation.z = chestAnim.baseArmLZ;
+				}
+				const legL = model.userData.legL;
+				const legR = model.userData.legR;
+				if (legL) legL.rotation.x = chestAnim.baseLegLX || 0;
+				if (legR) legR.rotation.x = chestAnim.baseLegRX || 0;
+				const head = model.userData.headGroup;
+				if (head) head.rotation.x = chestAnim.baseHeadX || 0;
+				model.position.y = chestAnim.basePosY || 0;
+				model.userData.blockyMixerPaused = chestAnim.prevBlockyMixerPaused;
+			}
+			model.rotation.y = chestAnim.baseY;
+			if (chestAnim.rewardMesh) {
+				if (chestAnim.rewardMesh.parent) chestAnim.rewardMesh.parent.remove(chestAnim.rewardMesh);
+				if (typeof chestAnim.rewardMesh.geometry?.dispose === "function") chestAnim.rewardMesh.geometry.dispose();
+				if (typeof chestAnim.rewardMesh.material?.dispose === "function") chestAnim.rewardMesh.material.dispose();
+			}
+			delete model.userData.chestOpenAnim;
+		}
+	}
+}
+/** 戦闘演出から短い感情状態を渡すための共通入口。 */
+function setCharacterEmotion(model, emotion, durationMs = 500) {
+	const presentation = model?.userData?.characterPresentation;
+	if (!presentation) return;
+	presentation.emotion = emotion;
+	presentation.emotionUntil = performance.now() + durationMs;
+}
+window.setCharacterEmotion = setCharacterEmotion;
+/** 属性のエフェクト色を、キャラクターの控えめな足元アクセントにも流用する。 */
+function getCharacterAccentColor(element, fallback) {
+	const palette = typeof window !== "undefined" ? window.ELEMENT_EFFECT_COLORS : null;
+	const color = element && palette ? palette[element] : undefined;
+	return typeof color === "number" ? color : fallback;
+}

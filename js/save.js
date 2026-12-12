@@ -1,0 +1,2089 @@
+function sanitizePendingFoodPoisons(value) {
+	if (!Array.isArray(value)) return [];
+	return value.flatMap((entry) => {
+		if (typeof entry !== "object" || entry === null || Array.isArray(entry)) return [];
+		const candidate = entry;
+		if (candidate.severityKey !== "EXPIRED" && candidate.severityKey !== "SPOILED") return [];
+		if (typeof candidate.delayRemaining !== "number" || !Number.isInteger(candidate.delayRemaining) || candidate.delayRemaining < 0 || candidate.delayRemaining > 1) return [];
+		return [{
+			severityKey: candidate.severityKey,
+			delayRemaining: candidate.delayRemaining,
+			name: typeof candidate.name === "string" ? candidate.name : null
+		}];
+	});
+}
+/**
+* 装備アイテムの id を持たせて保存用の簡易オブジェクトに変換する
+*/
+function equipIdOf(equipItem) {
+	return equipItem ? equipItem.id : null;
+}
+/** トレーナー・仲間 共通のステータス部分をシリアライズする */
+function serializeFighterCommon(f) {
+	// 2026/12/06 作り直し: モンスター形態は本人の色に固定なので、formColor は 0 で書き出す
+	// (色ちがい時代の値が残っていても、保存のたびに本人の色へ寄る)。
+	const trainerForm = [
+		"human",
+		"slime",
+		"golem",
+		"ghost"
+	].includes(f.form || "") ? f.form : "human";
+	const trainerFormColor = trainerForm === "human" ? typeof f.formColor === "number" && Number.isFinite(f.formColor) ? Math.max(0, Math.min(15, Math.floor(f.formColor))) : 0 : 0;
+	return {
+		...f.isTrainer ? {
+			appearance: f.appearance || "short",
+			gender: f.gender === "girl" ? "girl" : "boy",
+			skin: /^[a-r]$/.test(f.skin || "") ? f.skin : "e",
+			form: trainerForm,
+			formColor: trainerFormColor
+		} : {},
+		hp: f.hp,
+		maxHp: f.maxHp,
+		atk: f.atk,
+		level: f.level || 1,
+		exp: f.exp || 0,
+		rarity: f.rarity || 1,
+		// MP (2026/07/27 追加: とくぎ使用に必要)
+		mp: typeof f.mp === "number" ? f.mp : typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30,
+		maxMp: typeof f.maxMp === "number" ? f.maxMp : typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30,
+		equips: {
+			頭: equipIdOf(f.equips && f.equips.頭),
+			服: equipIdOf(f.equips && f.equips.服),
+			足: equipIdOf(f.equips && f.equips.足)
+		}
+	};
+}
+/** 捕獲した仲間(party/box)をシリアライズする。ENEMY_TYPESのnameで種族を特定する */
+function serializeMonster(f) {
+	// 2026/09/25 追加: お絵かきの「はじめての仲間」は typeRef.drawnVisual に見た目情報が
+	// 乗っているので、それを保存用フィールドに展開する(無ければ何も足さない)。
+	const visual = f.isDrawnAlly && f.typeRef ? f.typeRef.drawnVisual : undefined;
+	return Object.assign({
+		typeName: f.isSweetPotatoAlly ? "スイートポテト" : (f.typeRef ? f.typeRef.name : f.name) ?? f.name ?? "",
+		evolved: !!f.evolved,
+		// 鮮度システム (2026/08/01 追加): 未捕獲時代のセーブには無いのでフォールバックは読み込み側で行う
+		freshnessElapsedMs: typeof f.freshnessElapsedMs === "number" ? f.freshnessElapsedMs : 0,
+		// 2026/12/03 追加(小バグA-6): 割引シールの劣化倍率(捕獲時に2.5)。今まで保存されず、
+		// リロードすると通常速度(1倍)に戻っていた。1倍のときも保存する(復元が単純になるため)。
+		freshnessDecayMult: typeof f.freshnessDecayMult === "number" && Number.isFinite(f.freshnessDecayMult) ? f.freshnessDecayMult : 1,
+		// 2026/12/09 追加: プレゼント育成の合計(育てていなければ何も付けない)
+		...(f.presentBonusHp || 0) > 0 || (f.presentBonusAtk || 0) > 0 || (f.presentBonusMp || 0) > 0 ? {
+			presentBonusHp: f.presentBonusHp || 0,
+			presentBonusAtk: f.presentBonusAtk || 0,
+			presentBonusMp: f.presentBonusMp || 0
+		} : {},
+		// 2026/12/03 追加(釣り大会): かびた仲間(かびていなければ何も付けない)
+		...f.molded ? {
+			molded: true,
+			moldedFrom: f.moldedFrom || ""
+		} : {},
+		// 2026/12/03 追加(第1周B): ムキムキマン加入フラグ(無いとリロードで消えていた)。
+		...f.isMukimukiAlly ? { isMukimukiAlly: true } : {},
+		// 2026/12/06 追加(宝箱見直し Phase 3): 専用装備は id だけ保存する(定義は key から復元)。
+		...f.signatureEquip ? { signatureEquipId: f.signatureEquip.id } : {},
+		...f.isDrawnAlly && visual ? {
+			isDrawnAlly: true,
+			drawnPrimaryElement: visual.primaryElement,
+			drawnSecondaryElement: visual.secondaryElement,
+			drawnPrimaryColor: visual.primaryColor,
+			drawnSecondaryColor: visual.secondaryColor,
+			drawnAspect: visual.aspect,
+			drawnCoverage: visual.coverage,
+			drawnSpikeCount: visual.spikeCount,
+			drawnSkillName: f.typeRef?.skillProfile?.name,
+			drawnSkillProfile: f.typeRef?.skillProfile,
+			drawnImageDataUrl: visual.imageDataUrl,
+			drawnIconUrl: visual.iconUrl,
+			// 2026/12/09 追加: AI評価の性格とすばやさ寄せ(無ければ何も付けない)
+			...f.drawnPersonality ? { drawnPersonality: f.drawnPersonality.slice(0, 60) } : {},
+			...typeof f.spd === "number" && Number.isFinite(f.spd) ? { drawnSpd: f.spd } : {}
+		} : {}
+	}, serializeFighterCommon(f));
+}
+/** 有限な数値でなければフォールバックを返す(セーブ読み込みの数値チェック用。2026/12/03 追加・小バグS4)。
+* NaN・Infinity・文字列・undefined を弾く。壊れたセーブ・改ざんされたセーブ対策。 */
+function numOr(value, fallback) {
+	return typeof value === "number" && Number.isFinite(value) ? value : fallback;
+}
+/**
+* セーブされた仲間データから、実際に使えるfighterオブジェクトを復元する
+* @param data - serializeMonster() で作られたデータ
+* @param findEquip - id → 装備アイテム を引くヘルパー
+* @returns 復元したfighter。未知の種族の場合はnull
+*/
+function deserializeMonster(data, findEquip, findSignatureEquip) {
+	// 2026/08/02 追加、2026/08/03 復元: タケオ(恒久仲間化した場合)はENEMY_TYPESに登録されていない
+	// 特別枠なので、通常の種族検索とは別に専用のtypeを組み立てる。これが無いと、タケオを仲間にした
+	// 状態でセーブ→リロードすると型が見つからず消えてしまう。
+	// 2026/09/25 修正: 名前(typeName)だけでタケオ/スイートポテト判定していたため、もし
+	// お絵かきの「はじめての仲間」に「タケオ」「スイートポテト」とそのまま名付けた場合、
+	// リロード時に本物のタケオ/スイートポテト(専用モデル・専用ステータス)として誤って
+	// 復元されてしまうバグがあった。isDrawnAlly(保存時に明示的に立てるフラグ)を先に見ることで、
+	// 名前が偶然一致していてもお絵かきの仲間として正しく復元されるようにする。
+	// 2026/10/08 追加: 最大MPがレベルで伸びる設計になったので、旧セーブ(最大MP30固定)も現在のレベルぶんまで
+	// 引き上げて復元する(増えたぶんは現在MPにも足す)。party.tsが無い環境(単体テスト)では従来どおり保存値を使う。
+	const mpFallback = typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30;
+	const mpRestored = typeof resolveMpForLevel === "function" ? resolveMpForLevel(data.mp, data.maxMp, data.level) : (() => {
+		const mm = Math.max(1, Math.floor(numOr(data.maxMp, mpFallback)));
+		return {
+			mp: Math.max(0, Math.min(mm, numOr(data.mp, mm))),
+			maxMp: mm
+		};
+	})();
+	const isDrawnAlly = !!data.isDrawnAlly;
+	const isTakeo = !isDrawnAlly && data.typeName === "タケオ";
+	const isSweetPotato = !isDrawnAlly && data.typeName === "スイートポテト";
+	// 2026/12/03 追加: 旧名の仲間のセーブ移行。旧「黒蜜の記憶喰らい」は
+	// 「ダークモンブラン」に置き換わったので、旧名で保存された仲間も新名で引く。
+	// 2026/12/04 追加: ステージ1の改名(チョコおばけ→チョコドロップ、
+	// ホールケーキ王→バースデーケーキ王)分も同じ仕組みで寄せる。
+	const TYPE_NAME_ALIASES = {
+		"黒蜜の記憶喰らい": "ダークモンブラン",
+		"チョコおばけ": "チョコドロップ",
+		"ビターチョコおばけ": "ビターチョコドロップ",
+		"ホールケーキ王": "バースデーケーキ王",
+		"ホールケーキ大王": "バースデーケーキ大王"
+	};
+	// 2026/12/04 追加(セーブ互換性総点検): EXボス(祭壇)として捕獲した個体は
+	// typeName が「怒りの〜」で保存されるが、ENEMY_TYPES には素の種族名しか無いため、
+	// そのままだと種族が引けずに読み飛ばされ、捕獲した仲間がリロードで消えていた。
+	// 戦闘モーションの参照(battle-scene.ts)が「怒りの」を外して引く流儀に合わせ、
+	// 接頭辞を外して引き直す。旧名のEX個体(怒りのホールケーキ王)にも効くよう、
+	// 外した名前にも対応表を適用する。引けない名前はそのまま返す(呼び出し側で未知扱い)。
+	const resolveSavedTypeName = (name) => {
+		const direct = TYPE_NAME_ALIASES[name] ?? name;
+		if (ENEMY_TYPES.some((t) => t.name === direct)) return direct;
+		if (direct.startsWith("怒りの")) {
+			const base = direct.slice("怒りの".length);
+			const resolvedBase = TYPE_NAME_ALIASES[base] ?? base;
+			if (ENEMY_TYPES.some((t) => t.name === resolvedBase)) return resolvedBase;
+		}
+		return direct;
+	};
+	const resolvedTypeName = resolveSavedTypeName(data.typeName);
+	// 2026/09/25 追加: お絵かきの「はじめての仲間」。名前はプレイヤーごとに違うので
+	// typeNameでは判別できず、専用フラグ(isDrawnAlly)で見分ける。
+	const drawnVisual = isDrawnAlly ? {
+		primaryElement: data.drawnPrimaryElement || "fire",
+		secondaryElement: data.drawnSecondaryElement ?? null,
+		primaryColor: typeof data.drawnPrimaryColor === "number" ? data.drawnPrimaryColor : 0xcccccc,
+		secondaryColor: typeof data.drawnSecondaryColor === "number" ? data.drawnSecondaryColor : 8947848,
+		aspect: typeof data.drawnAspect === "number" ? data.drawnAspect : 1,
+		coverage: typeof data.drawnCoverage === "number" ? data.drawnCoverage : .5,
+		spikeCount: typeof data.drawnSpikeCount === "number" ? data.drawnSpikeCount : 2,
+		imageDataUrl: typeof data.drawnImageDataUrl === "string" ? data.drawnImageDataUrl : undefined,
+		iconUrl: typeof data.drawnIconUrl === "string" ? data.drawnIconUrl : undefined
+	} : null;
+	// 2026/09/28 追加: ロード直後(=実際にモデルが必要になるより前)に絵のデコードを始めておく。
+	// これが無いと、ロード後いちばん最初にこの仲間のモデルが必要になった瞬間だけ、
+	// 一瞬ブロブ→絵にすり替わる形になってしまう。
+	if (isDrawnAlly && drawnVisual && typeof preloadDrawnAllyArt === "function") preloadDrawnAllyArt(drawnVisual);
+	const type = isTakeo ? {
+		name: "タケオ",
+		evolvedName: "タケオ",
+		color: 0xffffff,
+		element: "light",
+		skillProfile: {
+			role: "attack",
+			name: "一本釣りスラッシュ",
+			dmgMult: 1.35,
+			mpCost: 9,
+			effectElement: "light",
+			motion: "slash",
+			desc: "釣り竿でてき1体を ひきよせて 斬りつける"
+		},
+		build: typeof buildTakeoNPC === "function" ? buildTakeoNPC : buildTrainerModel
+	} : isSweetPotato ? {
+		name: "スイートポテト",
+		evolvedName: "スイートポテト",
+		color: 0xd9875a,
+		element: "water",
+		skillProfile: {
+			role: "buff",
+			name: "みんな応援！",
+			effectElement: "light",
+			atkBuffMult: 1.25,
+			critBuffPct: .25,
+			buffTurns: 3,
+			mpCost: 10,
+			desc: "みかた全員の こうげきりょくと 会心率を 3ターン上げる"
+		},
+		build: typeof buildSweetPotatoNPC === "function" ? buildSweetPotatoNPC : buildTrainerModel
+	} : isDrawnAlly && drawnVisual ? {
+		name: data.typeName,
+		evolvedName: data.typeName,
+		color: drawnVisual.primaryColor,
+		element: drawnVisual.primaryElement,
+		drawnVisual,
+		skillProfile: data.drawnSkillProfile || {
+			role: "attack",
+			name: data.drawnSkillName || "らくがきアタック",
+			dmgMult: 1.25,
+			mpCost: 8,
+			effectElement: drawnVisual.primaryElement,
+			motion: "smash",
+			desc: "自分で描いた、じぶんだけの必殺技"
+		},
+		build: typeof buildDrawnAllyModel === "function" ? () => buildDrawnAllyModel(drawnVisual) : buildTrainerModel
+	} : typeof window !== "undefined" && typeof window.getCoopMiniType === "function" && window.getCoopMiniType(data.typeName) ? window.getCoopMiniType(data.typeName) : ENEMY_TYPES.find((t) => t.name === resolvedTypeName);
+	if (!type) return null;
+	// 2026/12/03 修正(小バグS4): 数値項目が型チェックなしで復元されていた。
+	// 壊れたセーブ・改ざんされたセーブで undefined / NaN が入ると、HP表示や戦闘計算が壊れる。
+	// 有限な数値でなければ種族の既定値にフォールバックし、HPは最大HPの範囲に収める。
+	// 2026/12/03 修正(第1周B): S4 では NaN・undefined しか弾いていなかった。
+	// 負の最大HP(HPは0に丸められるのに最大HPだけ負のまま残る)・負の攻撃・レア度999
+	// (★を999個描く)・レベル99999 も通っていたので、範囲も収める。
+	const maxLevel = typeof MAX_LEVEL === "number" && Number.isFinite(MAX_LEVEL) ? MAX_LEVEL : 100;
+	const restoredMaxHp = Math.max(1, Math.floor(numOr(data.maxHp, numOr(data.hp, type.baseHp || 10))));
+	const restoredHp = Math.max(0, Math.min(restoredMaxHp, numOr(data.hp, restoredMaxHp)));
+	const f = {
+		name: (data.evolved ? type.evolvedName ?? type.name : type.name) ?? "（不明）",
+		color: type.color,
+		typeRef: type,
+		element: type.element,
+		hp: restoredHp,
+		maxHp: restoredMaxHp,
+		atk: Math.max(0, Math.floor(numOr(data.atk, type.atk || 5))),
+		level: Math.max(1, Math.min(maxLevel, Math.floor(numOr(data.level, 1)))),
+		exp: Math.max(0, numOr(data.exp, 0)),
+		// 2026/09/03 仕様変更: 「島の仲間たち」(タケオ/スイートポテト)はレア度★4固定。
+		// それ以前に加入していた旧セーブでは★1/★2のまま保存されているため、ロード時に強制する。
+		rarity: isTakeo || isSweetPotato ? 4 : Math.max(1, Math.min(5, Math.floor(numOr(data.rarity, 1)))),
+		evolved: !!data.evolved,
+		isTakeoAlly: isTakeo,
+		isSweetPotatoAlly: isSweetPotato,
+		isDrawnAlly,
+		// MP (2026/07/27 追加。旧セーブデータには無いのでフォールバックする)
+		mp: mpRestored.mp,
+		maxMp: mpRestored.maxMp,
+		equips: {
+			頭: null,
+			服: null,
+			足: null
+		},
+		// 鮮度システム (2026/08/01 追加): 旧セーブには無いので 0(=新鮮) にフォールバック
+		// タケオはFRESHNESS_TABLE未登録なのでどのみち鮮度の対象外になる(腐らない)
+		freshnessElapsedMs: typeof data.freshnessElapsedMs === "number" && Number.isFinite(data.freshnessElapsedMs) ? Math.max(0, data.freshnessElapsedMs) : 0,
+		// 2026/12/03 追加(小バグA-6): 割引シールの劣化倍率を復元する(無ければ1倍)。
+		freshnessDecayMult: typeof data.freshnessDecayMult === "number" && Number.isFinite(data.freshnessDecayMult) ? data.freshnessDecayMult : 1,
+		lastFreshnessTick: Date.now(),
+		// 2026/12/09 追加: プレゼント育成の合計を復元する(無ければ 0。上限 HP30・こうげき10・MP20 に丸める)
+		presentBonusHp: typeof data.presentBonusHp === "number" && Number.isFinite(data.presentBonusHp) ? Math.max(0, Math.min(30, Math.floor(data.presentBonusHp))) : 0,
+		presentBonusAtk: typeof data.presentBonusAtk === "number" && Number.isFinite(data.presentBonusAtk) ? Math.max(0, Math.min(10, Math.floor(data.presentBonusAtk))) : 0,
+		presentBonusMp: typeof data.presentBonusMp === "number" && Number.isFinite(data.presentBonusMp) ? Math.max(0, Math.min(20, Math.floor(data.presentBonusMp))) : 0,
+		// 2026/12/03 追加(釣り大会): かびた仲間(旧セーブには無いので無ければ「かびていない」)
+		molded: !!data.molded,
+		moldedFrom: typeof data.moldedFrom === "string" ? resolveSavedTypeName(data.moldedFrom) : "",
+		// 2026/12/03 追加(第1周B): ムキムキマン加入フラグ(旧セーブには無いので無ければ false)
+		isMukimukiAlly: !!data.isMukimukiAlly
+	};
+	// 2026/12/03 修正(第1周B): 劣化倍率の範囲を 0〜10 に収める。負数だと鮮度が若返り、
+	// 巨大値だと即期限切れになる(壊れたセーブ対策。ふつうは 1 か 2.5)。
+	if (typeof f.freshnessDecayMult === "number") f.freshnessDecayMult = Math.max(0, Math.min(10, f.freshnessDecayMult));
+	// 2026/12/09 追加: お絵かき味方の性格とすばやさ寄せを復元する(型と範囲を検証する)
+	if (isDrawnAlly) {
+		if (typeof data.drawnPersonality === "string" && data.drawnPersonality.trim()) {
+			f.drawnPersonality = data.drawnPersonality.trim().slice(0, 60);
+		}
+		if (typeof data.drawnSpd === "number" && Number.isFinite(data.drawnSpd)) {
+			f.spd = Math.max(1, Math.min(40, Math.floor(data.drawnSpd)));
+		}
+	}
+	[
+		"頭",
+		"服",
+		"足"
+	].forEach((part) => {
+		const item = findEquip(data.equips && data.equips[part]);
+		if (item) {
+			f.equips[part] = item;
+			item.equippedTo = f;
+		}
+	});
+	// 2026/12/06 追加(宝箱見直し Phase 3): 専用装備のリンク復元。
+	// 種族が合うときだけ付ける (合わない・見つからない場合は外れたまま。normalize でも再確認する)。
+	if (findSignatureEquip && typeof data.signatureEquipId === "number") {
+		const sig = findSignatureEquip(data.signatureEquipId);
+		if (sig && sig.speciesName === resolvedTypeName && !sig.equippedTo) {
+			f.signatureEquip = sig;
+			sig.equippedTo = f;
+		}
+	}
+	return f;
+}
+/** 現在のゲーム状態をまるごとシリアライズする */
+/** 2026/12/03 追加(バグ修正の弾・大2の救済): バグで届かなかった薬の報酬の補償を済ませたかどうか。 */
+let potionCompensationGranted = false;
+/** 2026/12/06 追加(おまつり削除): まつりの実りの換金を済ませたかどうか(セーブに残す)。 */
+let festivalFruitsConverted = false;
+/** 換金で増えたコイン数(ロード成功時のトースト用。セーブには残さない)。 */
+let festivalFruitConversionCoins = 0;
+let lookoutRemovalRefundCoins = 0;
+// 2026/12/10 追加(旧クライアントのバージョンずれ対策): 読み込んだセーブの
+// 未知項目(このクライアントが知らないトップレベル項目)の持ち越し。
+// 将来このクライアントが「古い側」になったとき、知らない項目を次のセーブで
+// 落として消してしまわないための防御。既知項目は buildSaveData の現行値で
+// 上書きし、未知項目だけを持ち越す。SAVE_KNOWN_FIELDS は buildSaveData が
+// 書き出す全キーの一覧で、項目を足したらここにも足すこと
+// (test_save_version_guard.js がずれを固定する)。
+const SAVE_KNOWN_FIELDS = new Set([
+	"version",
+	"savedAt",
+	"updatedAt",
+	"coins",
+	"diamonds",
+	"stageProofs",
+	"trainer",
+	"party",
+	"box",
+	"equipInventory",
+	"signatureEquipInventory",
+	"signatureEquipObtained",
+	"stages",
+	"openedChests",
+	"pressedSwitches",
+	"brokenCrackedWalls",
+	"stage12SolvedRooms",
+	"storyItems",
+	"storyFlags",
+	"claimedPresentIds",
+	"claimedArenaRewardMilestones",
+	"stamina",
+	"lastStaminaTick",
+	"pendingFoodPoisons",
+	"fishCount",
+	"fishFoodCount",
+	"loginBonusLastDate",
+	"loginBonusClaimedDays",
+	"loginBonusCyclesCompleted",
+	"loginBonusDismissedDate",
+	"fishInventory",
+	"nutrientBuffer",
+	"eatenBonus",
+	"fishStock",
+	"takeoAffinity",
+	"takeoRecruited",
+	"fishingRodTier",
+	"baitCount",
+	"dailyQuizCount",
+	"dailyQuizDayKey",
+	"discoveredMonsters",
+	"caughtMonsters",
+	"seenEvolvedMonsters",
+	"discoveredWeaknesses",
+	"eatenMonsters",
+	"caughtCounts",
+	"loreMaxLevels",
+	"loreBossDefeatCounts",
+	"clearedCorridors",
+	"exStageState",
+	"seenShopAssortmentTier",
+	"consumables",
+	"decorationInventory",
+	"placedDecorations",
+	"freeDecorations",
+	"placedDecorationRotations",
+	"decoHpBonusApplied",
+	"decoAtkBonusApplied",
+	"decoMpBonusApplied",
+	"islandExpansionLevel",
+	"potionCompensationGranted",
+	"dexClaimedMilestones",
+	"dexHpBonus",
+	"dexAtkBonus",
+	"dexSpeedBonusMult",
+	"dexExpBonusMult",
+	"dexCoinBonusMult",
+	"dexCompletedAt",
+	"cooking",
+	"compost",
+	"field",
+	"festivalFruitsConverted",
+	"sailing",
+	"bossRushGate",
+	"infiniteIsland",
+	"eventGarden",
+	"islandMovableDecorations"
+]);
+let preservedUnknownSaveFields = {};
+/** 読み込んだセーブから未知項目だけを控える(loadGame 成功時に呼ぶ)。 */
+function captureUnknownSaveFields(data) {
+	preservedUnknownSaveFields = {};
+	if (!data || typeof data !== "object") return;
+	for (const key of Object.keys(data)) {
+		if (SAVE_KNOWN_FIELDS.has(key)) continue;
+		// プロトタイプ汚染につながるキーは持ち越さない
+		if (key === "__proto__" || key === "constructor" || key === "prototype") continue;
+		try {
+			preservedUnknownSaveFields[key] = JSON.parse(JSON.stringify(data[key]));
+		} catch (err) {}
+	}
+}
+function buildSaveData() {
+	return {
+		// 未知項目を先に置き、既知項目は現行値で上書きする
+		...typeof preservedUnknownSaveFields !== "undefined" ? preservedUnknownSaveFields : {},
+		version: typeof SAVE_VERSION !== "undefined" ? SAVE_VERSION : 1,
+		savedAt: Date.now(),
+		updatedAt: Date.now(),
+		coins,
+		diamonds,
+		stageProofs,
+		trainer: serializeFighterCommon(TRAINER),
+		party: party.map(serializeMonster),
+		box: box.map(serializeMonster),
+		equipInventory: playerEquipInventory.map((it) => ({
+			id: it.id,
+			name: it.name,
+			part: it.part,
+			rarity: it.rarity,
+			hpBonus: it.hpBonus,
+			atkBonus: it.atkBonus,
+			specialEffect: it.specialEffect,
+			// 2026/12/06 追加(宝箱見直し Phase 4): 特技変更装備の定義キー。旧セーブには無い (undefined は保存時に落ちる)
+			skillChangeKey: it.skillChangeKey,
+			// 2026/12/06 追加(装備拡充): 効果つき装備の定義キー。同上
+			effectEquipKey: it.effectEquipKey
+		})),
+		// 2026/12/06 追加(宝箱見直し Phase 3): 専用装備の所持 (id と定義 key のみ) と図鑑の入手記録
+		signatureEquipInventory: (typeof signatureEquipInventory !== "undefined" ? signatureEquipInventory : []).map((it) => ({
+			id: it.id,
+			key: it.key
+		})),
+		signatureEquipObtained: typeof signatureEquipObtained !== "undefined" ? Array.from(signatureEquipObtained) : [],
+		stages: STAGES.map((st) => ({
+			no: st.no,
+			unlocked: st.unlocked
+		})),
+		// 2026/07/25 追加: 開封済みの宝箱は再訪しても二度と出現しないようにする
+		openedChests: Array.from(openedChestIds),
+		// 2026/09/11 追加: 押したスイッチも開封済み宝箱と同じ考え方で保存し、
+		// 学びの回廊往復やページ再読み込みをまたいでも押した状態を保つ
+		pressedSwitches: typeof pressedSwitchIds !== "undefined" ? Array.from(pressedSwitchIds) : [],
+		// 2026/12/03 追加: 壊したひび割れた壁（隠し部屋）。開封済み宝箱・押したスイッチと同じ考え方
+		brokenCrackedWalls: typeof brokenCrackedWalls !== "undefined" ? Array.from(brokenCrackedWalls) : [],
+		// 2026/12/03 追加(dp): 解いたステージ12の部屋。開封済み宝箱・押したスイッチと同じ考え方
+		stage12SolvedRooms: typeof stage12SolvedRooms !== "undefined" ? Array.from(stage12SolvedRooms) : [],
+		// 2026/07/27 追加: 集めたものがたりアイテム
+		storyItems: typeof storyItems !== "undefined" ? Array.from(storyItems) : [],
+		// 2026/07/26 追加: 見た会話(ストーリー)の記録
+		storyFlags: typeof storyFlags !== "undefined" ? storyFlags : {},
+		// 2026/12/08 追加(H-5): プレゼント付与済みID(任意項目。旧クライアントは無視する)
+		claimedPresentIds: typeof claimedPresentIds !== "undefined" ? Array.from(claimedPresentIds) : [],
+		claimedArenaRewardMilestones: typeof claimedArenaRewardMilestones !== "undefined" ? Array.from(claimedArenaRewardMilestones) : [],
+		// 2026/07/26 追加: スタミナ
+		stamina: typeof stamina !== "undefined" ? stamina : MAX_STAMINA,
+		lastStaminaTick: typeof lastStaminaTick !== "undefined" ? lastStaminaTick : Date.now(),
+		// 2026/08/02 追加: 食中毒の発動待ちキュー。
+		// ここを保存しないと「食べた直後にリロードすれば食中毒を確実に回避できる」という
+		// 抜け穴になってしまい、理不尽版のコンセプト(食べたら運任せ)が骨抜きになるため保存する。
+		// なお activeFoodPoison(進行中の効果)はステージ限定の一時状態なので、
+		// clearActiveFoodPoison() と同じ仕様に揃えてあえて保存しない(リロード=ステージ離脱扱い)。
+		pendingFoodPoisons: typeof pendingFoodPoisons !== "undefined" ? pendingFoodPoisons.map((p) => ({
+			severityKey: p.severityKey,
+			delayRemaining: p.delayRemaining,
+			name: p.name || null
+		})) : [],
+		// 2026/08/02 追加、2026/08/03 復元: 釣り→タケオ好感度システム
+		fishCount: typeof fishCount === "number" ? fishCount : 0,
+		fishFoodCount: typeof fishFoodCount === "number" ? fishFoodCount : 0,
+		// 2026/12/02 追加(ログインボーナス)
+		loginBonusLastDate: typeof loginBonusLastDate === "string" ? loginBonusLastDate : "",
+		loginBonusClaimedDays: typeof loginBonusClaimedDays === "number" ? loginBonusClaimedDays : 0,
+		// 2026/12/04 追加(周期制): 完了した周期の数
+		loginBonusCyclesCompleted: typeof loginBonusCyclesCompleted === "number" ? loginBonusCyclesCompleted : 0,
+		// 2026/12/03 追加(小バグ29): 「あとで」で閉じた日
+		loginBonusDismissedDate: typeof loginBonusDismissedDate === "string" ? loginBonusDismissedDate : "",
+		// 2026/12/03 追加(小バグS10): 緊急食のクールダウン(最後に渡した時刻)
+		// 2026/10/13 追加: 魚の種別在庫
+		fishInventory: typeof fishInventory !== "undefined" ? { ...fishInventory } : {},
+		nutrientBuffer: typeof nutrientBuffer !== "undefined" ? [...nutrientBuffer] : [],
+		// 2026/10/15 追加: 食べた仲間による主人公の永続強化(上限管理・表示用。数値そのものはtrainerに入っている)
+		eatenBonus: typeof eatenBonus !== "undefined" ? { ...eatenBonus } : {
+			atk: 0,
+			hp: 0,
+			spd: 0,
+			mp: 0
+		},
+		// 2026/10/13 追加: 魚の傷み。保存の直前までの経過を確定させてから書く(savedAtとの差がオフライン劣化になる)
+		fishStock: typeof fishStock !== "undefined" ? (typeof tickFish === "function" && tickFish(), fishStock.map((f) => ({
+			name: f.name,
+			ageMs: f.ageMs,
+			cold: !!f.cold,
+			...f.pinnedFresh ? { pinnedFresh: true } : {}
+		}))) : [],
+		takeoAffinity: typeof takeoAffinity === "number" ? takeoAffinity : 0,
+		takeoRecruited: typeof takeoRecruited === "boolean" ? takeoRecruited : false,
+		// 2026/08/04 追加: つりざお(3段階)・えさ
+		fishingRodTier: typeof fishingRodTier === "number" ? fishingRodTier : 0,
+		baitCount: typeof baitCount === "number" ? baitCount : 0,
+		// 2026/08/05 追加: どうぐやの豆知識クイズ(1日の挑戦回数制限)
+		dailyQuizCount: typeof dailyQuizCount === "number" ? dailyQuizCount : 0,
+		// 2026/12/03 追加(小バグS9): 豆知識クイズのリセット日(JSTの日付)
+		dailyQuizDayKey: typeof dailyQuizDayKey === "string" ? dailyQuizDayKey : "",
+		// 2026/08/04 追加: モンスター図鑑(17シート参照)
+		// SetはそのままJSONにできないので配列化する
+		discoveredMonsters: typeof discoveredMonsters !== "undefined" ? Array.from(discoveredMonsters) : [],
+		caughtMonsters: typeof caughtMonsters !== "undefined" ? Array.from(caughtMonsters) : [],
+		seenEvolvedMonsters: typeof seenEvolvedMonsters !== "undefined" ? Array.from(seenEvolvedMonsters) : [],
+		discoveredWeaknesses: typeof discoveredWeaknesses !== "undefined" ? Array.from(discoveredWeaknesses) : [],
+		eatenMonsters: typeof eatenMonsters !== "undefined" ? Array.from(eatenMonsters) : [],
+		caughtCounts: typeof caughtCounts !== "undefined" ? caughtCounts : {},
+		// 2026/12/06 追加: 図鑑「設定」の解放導出用(種族別の最高到達レベル/ボス撃破回数)
+		loreMaxLevels: typeof loreMaxLevels !== "undefined" ? loreMaxLevels : {},
+		loreBossDefeatCounts: typeof loreBossDefeatCounts !== "undefined" ? loreBossDefeatCounts : {},
+		// 2026/08/04 追加: 学びの回廊(16シート)。知識の門パートをクリア済みのステージ番号
+		clearedCorridors: typeof clearedCorridors !== "undefined" ? Array.from(clearedCorridors) : [],
+		// 2026/08/10 追加: EXステージ(証の祭壇)の解放/クリア状況
+		exStageState: typeof exStageState !== "undefined" ? exStageState.map((s) => ({
+			unlocked: !!s.unlocked,
+			cleared: !!s.cleared
+		})) : [],
+		// 2026/08/10 追加: どうぐ屋で買う消費アイテム(きずぐすり/ふっかつのくすり/捕獲保険)の所持数
+		// 2026/08/14 追加: MPのくすりもここに含める
+		// 2026/12/04 修正(全面点検): フォールバックの potion/revive が実初期値(4/2)と食い違っていた
+		// (3/1になっていた)ため、battle-commands.ts の宣言・loadGame の初期化に合わせて統一した。
+		seenShopAssortmentTier: typeof seenShopAssortmentTier === "number" ? seenShopAssortmentTier : 0,
+		consumables: typeof consumables !== "undefined" ? {
+			potion: consumables.potion,
+			revive: consumables.revive,
+			catchInsurance: consumables.catchInsurance,
+			mpPotion: consumables.mpPotion,
+			potionM: consumables.potionM,
+			potionL: consumables.potionL,
+			potionMax: consumables.potionMax,
+			reviveM: consumables.reviveM,
+			reviveMax: consumables.reviveMax,
+			expBoostBattles: consumables.expBoostBattles,
+			sweetScent: consumables.sweetScent,
+			premiumBait: consumables.premiumBait,
+			expBoostGoldBattles: consumables.expBoostGoldBattles,
+			catchInsuranceGold: consumables.catchInsuranceGold
+		} : {
+			potion: 4,
+			revive: 2,
+			catchInsurance: 0,
+			mpPotion: 2,
+			potionM: 0,
+			potionL: 0,
+			potionMax: 0,
+			reviveM: 0,
+			reviveMax: 0,
+			expBoostBattles: 0,
+			sweetScent: 0,
+			premiumBait: 0,
+			expBoostGoldBattles: 0,
+			catchInsuranceGold: 0
+		},
+		// 2026/09/01 追加: 島のデコレーションモード(かざりアイテムの所持数・どのスロットに何を置いたか)
+		decorationInventory: typeof decorationInventory !== "undefined" ? decorationInventory : {},
+		placedDecorations: typeof placedDecorations !== "undefined" ? placedDecorations : {},
+		// 2026/12/03 追加: じゆう配置と、スロット設置時の向き
+		freeDecorations: typeof freeDecorations !== "undefined" && Array.isArray(freeDecorations) ? freeDecorations.map((rec) => ({
+			id: rec.id,
+			itemKey: rec.itemKey,
+			x: rec.x,
+			z: rec.z,
+			rotation: rec.rotation
+		})) : [],
+		placedDecorationRotations: typeof placedDecorationRotations !== "undefined" ? placedDecorationRotations : {},
+		// 2026/12/09 追加(家具の効果): 反映済みの家具ボーナス合計(読み込み時の二重反映防止)
+		decoHpBonusApplied: typeof window.getDecorationBonusApplied === "function" ? window.getDecorationBonusApplied().hp : 0,
+		decoAtkBonusApplied: typeof window.getDecorationBonusApplied === "function" ? window.getDecorationBonusApplied().atk : 0,
+		decoMpBonusApplied: typeof window.getDecorationBonusApplied === "function" ? window.getDecorationBonusApplied().mp : 0,
+		islandExpansionLevel: typeof islandExpansionLevel === "number" ? islandExpansionLevel : 0,
+		// 2026/12/03 追加(バグ修正の弾・大2の救済): バグで届かなかった薬の報酬の補償を済ませたかどうか
+		potionCompensationGranted,
+		// 2026/09/24 追加: 図鑑コンプリート報酬
+		dexClaimedMilestones: typeof dexClaimedMilestones !== "undefined" ? Array.from(dexClaimedMilestones) : [],
+		dexHpBonus: typeof dexHpBonus === "number" ? dexHpBonus : 0,
+		dexAtkBonus: typeof dexAtkBonus === "number" ? dexAtkBonus : 0,
+		dexSpeedBonusMult: typeof dexSpeedBonusMult === "number" ? dexSpeedBonusMult : 1,
+		dexExpBonusMult: typeof dexExpBonusMult === "number" ? dexExpBonusMult : 1,
+		dexCoinBonusMult: typeof dexCoinBonusMult === "number" ? dexCoinBonusMult : 1,
+		dexCompletedAt: typeof dexCompletedAt === "string" ? dexCompletedAt : null,
+		cooking: typeof window.getCookingSaveState === "function" ? window.getCookingSaveState() : {
+			cookedMeals: [],
+			activeMealName: null
+		},
+		compost: typeof window.getCompostSaveState === "function" ? window.getCompostSaveState() : {
+			berries: 0,
+			nuts: 0
+		},
+		field: typeof window.getFieldSaveState === "function" ? window.getFieldSaveState() : {
+			vegetable: 0,
+			herb: 0,
+			melon: 0
+		},
+		festivalFruitsConverted,
+		// 2026/12/06 追加(船移動): 発見した島の記録 (任意項目。航行中の状態は保存しない)
+		sailing: typeof window.getSailingSaveState === "function" ? window.getSailingSaveState() : undefined,
+		// 2026/12/09 追加(ボスラッシュ20連戦): 最高連勝・制覇・節目・手紙の記録 (任意項目。旧ボスラッシュ bossRush とは別)
+		bossRushGate: typeof window.getBossRushSaveState === "function" ? window.getBossRushSaveState() : undefined,
+		// 2026/12/10 追加(無限の島): 到達記録・チェックポイント・制覇の記録 (任意項目)
+		infiniteIsland: typeof window.getInfiniteSaveState === "function" ? window.getInfiniteSaveState() : undefined,
+		eventGarden: typeof window.getEventGardenSaveState === "function" ? window.getEventGardenSaveState() : undefined,
+		islandMovableDecorations: typeof window.getIslandMovableDecorationSaveState === "function" ? window.getIslandMovableDecorationSaveState() : undefined
+	};
+}
+/**
+* セーブする (localStorageへ保存)
+* @param showMsg - トースト通知を出すか(自動セーブ時はfalseにして静かに保存する)
+* @returns 成功したらtrue
+*/
+// 2026/12/03 追加(バグ修正の弾・S1/S2): セーブ読み込みの失敗を記録するフラグ。
+// loadGame() が失敗したあとにセーブ(「セーブ」ボタン・beforeunload のオートセーブ)を
+// 実行すると、壊れたセーブを上書きしてしまう。さらに saveGame() は古い SAVE_KEY を
+// _backup にコピーするので、良いバックアップまで壊れた内容で上書きされてしまう。
+// そのため、読み込み失敗中は saveGame() を何も書かずに false で返す。
+// 解除は読み込み成功・セーブ削除(はじめから)のとき。
+let saveLoadFailed = false;
+// 2026/12/10 追加(セーブ上書き経路の横展開点検): メモリ上の状態が
+// localStorage のセーブを読み込んだもの(または新規開始で作ったもの)かどうかは
+// window.__kuutabiSaveStateLoaded で持つ。タイトル画面では loadGame 前のため
+// メモリは初期状態のままで、この状態で saveGame(離脱時オートセーブ等)が走ると
+// 初期状態のセーブで本物のセーブを上書きし、次回同期でサーバーまで上書きして
+// しまう。読み込み済みでない間は、既存セーブがある場合に限り saveGame を
+// 何も書かずに返す。立つのは loadGame 成功時と deleteSave(はじめから)のとき。
+// 2026/12/10 追加(旧クライアントのバージョンずれ対策): 未来版セーブの判定と案内。
+// このクライアントより新しいバージョンのセーブは受け付けない(受け付けると
+// 次回セーブで現行バージョンへ黙って書き直され、新しい項目が消えてしまう)。
+// 壊れたセーブとは案内を分け、バックアップ復元の案内経路へ回さない。
+const FUTURE_SAVE_MESSAGE = "新しいバージョンのセーブです。ゲームを更新してください";
+function isFutureSaveVersion(data) {
+	return !!data && typeof data === "object" && !Array.isArray(data) && typeof data.version === "number" && Number.isFinite(data.version) && typeof SAVE_VERSION !== "undefined" && data.version > SAVE_VERSION;
+}
+/** 直近の loadGame 失敗が未来版セーブによるものかどうか。 */
+let saveLoadFailedFutureVersion = false;
+function isFutureSaveLoadFailed() {
+	return saveLoadFailedFutureVersion;
+}
+window.isFutureSaveLoadFailed = isFutureSaveLoadFailed;
+function showFutureSaveMessage() {
+	if (typeof showToast === "function") showToast(FUTURE_SAVE_MESSAGE);
+}
+window.showFutureSaveMessage = showFutureSaveMessage;
+/**
+* 2026/12/03 追加(バグ修正の弾・S2): セーブデータの形をざっくり検証する。
+* loadGame() の JSON.parse 直後と、インポート(importSaveFromFile)で使う。
+* 「型が違う・必須の塊がない」データを弾く。細かいフィールドの欠けは
+* loadGame() 側の typeof ガードが吸収するので、ここでは大枠だけ見る。
+*/
+function isValidSaveData(data) {
+	if (!data || typeof data !== "object" || Array.isArray(data)) return false;
+	if (typeof data.version !== "undefined" && (typeof data.version !== "number" || !Number.isFinite(data.version) || data.version < 1)) return false;
+	// 2026/12/08 追加(監視監査): このクライアントより新しいバージョンのセーブは受け付けない。
+	// 関数抜き出し評価のテストでも壊れないよう、isFutureSaveVersion と同じ条件を
+	// ここに直接書く(判定の意味は isFutureSaveVersion と同一に保つこと)。
+	if (typeof data.version === "number" && Number.isFinite(data.version) && typeof SAVE_VERSION !== "undefined" && data.version > SAVE_VERSION) return false;
+	if (typeof data.coins !== "undefined" && typeof data.coins !== "number") return false;
+	if (typeof data.diamonds !== "undefined" && typeof data.diamonds !== "number") return false;
+	if (typeof data.party !== "undefined" && !Array.isArray(data.party)) return false;
+	if (typeof data.box !== "undefined" && !Array.isArray(data.box)) return false;
+	if (typeof data.equipInventory !== "undefined" && !Array.isArray(data.equipInventory)) return false;
+	if (typeof data.trainer !== "undefined" && (typeof data.trainer !== "object" || data.trainer === null)) return false;
+	// 旧来の存在チェック(最低でも trainer・party・coins・version のどれか1つはある)を残す
+	return !!(data.trainer || data.party || data.coins || data.version !== undefined);
+}
+/**
+* 2026/12/03 追加(バグ修正の弾・S1): 壊れたセーブのバックアップからの復元を案内する。
+* タイトル画面の「つづきから」が失敗したときに呼ぶ。バックアップがあれば
+* 確認ダイアログで復元を聞き、無ければ「よめなかった」とだけ伝える。
+* 復元に成功したら、もう一度「つづきから」を押してもらう(島は開かない)。
+*/
+function tryRestoreSaveBackup() {
+	// 2026/12/10 追加: 未来版セーブは壊れているわけではないので、バックアップ
+	// 復元の案内へ回さず、更新案内だけを出す(セーブ自体はそのまま残る)。
+	// 関数抜き出し評価のテストでも壊れないよう typeof で守る
+	if (typeof saveLoadFailedFutureVersion !== "undefined" && saveLoadFailedFutureVersion) {
+		showFutureSaveMessage();
+		return true;
+	}
+	let backup = null;
+	try {
+		backup = localStorage.getItem(`${SAVE_KEY}_backup`);
+	} catch (err) {
+		backup = null;
+	}
+	if (!backup) {
+		showToast("セーブデータを よめませんでした……");
+		return true;
+	}
+	if (typeof openConfirmDialog === "function") {
+		openConfirmDialog({
+			id: "restore-save-backup",
+			message: "セーブデータを よめませんでした。\nバックアップから 戻しますか？",
+			yesLabel: "戻す",
+			noLabel: "やめる",
+			onYes: () => {
+				const run = () => restoreSaveContent(backup, "バックアップから戻しました！");
+				if (typeof window.withLoadingOverlay === "function") void window.withLoadingOverlay("読み込み中……", run);
+				else run();
+			}
+		});
+	} else {
+		restoreSaveContent(backup, "バックアップから戻しました！");
+	}
+	return true;
+}
+window.tryRestoreSaveBackup = tryRestoreSaveBackup;
+// 2026/12/03 追加(小バグS15): 容量不足の失敗を知らせたかどうか(セッションに1回だけ)。
+// オートセーブは頻繁に走るため、毎回トーストを出すと連打になる。成功したらリセットする。
+let saveQuotaWarned = false;
+function saveGame(showMsg = true) {
+	// 2026/12/09 追加(実機事故対策): サーバーのセーブを取り込んで再読み込みする
+	// 直前は、メモリ上の古い状態を書き戻さない。取り込みで localStorage は
+	// サーバーのセーブに置き換わっており、ここで書くと古い状態が復活して
+	// サーバーへ同期され、上書き事故になる(cloud-save.ts がフラグを立てる)。
+	if (window.__kuutabiSuppressSaveForAdoptReload) return false;
+	// 2026/12/03 追加(バグ修正の弾・S1): 読み込みに失敗したセーブは、セーブで上書きしない。
+	// (壊れた内容をバックアップにまで広げてしまうため。解除は読み込み成功・削除のとき)
+	if (saveLoadFailed) return false;
+	// 2026/12/10 追加(セーブ上書き経路の横展開点検): セーブをまだ読み込んでいない
+	// 状態(タイトル画面で「つづきから」前)では、メモリは初期状態のため、既存
+	// セーブがある間は書かない。離脱時オートセーブが初期状態を書き戻し、
+	// 次回同期でサーバーのセーブまで上書きする事故への歯止め。
+	if (window.__kuutabiSaveStateLoaded !== true) {
+		let existingSave = false;
+		try {
+			existingSave = !!localStorage.getItem(SAVE_KEY);
+		} catch (err) {
+			existingSave = false;
+		}
+		if (existingSave) return false;
+	}
+	// 2026/12/03 追加(第1周B): ムキムキマン挑戦中はセーブしない。挑戦中はパーティを
+	// いったん空にしているため、離脱時オートセーブ(beforeunload)が走ると空のパーティが
+	// 保存され、退避していた仲間が消えてしまう。挑戦が終われば endMukimukiChallengeParty()
+	// でパーティが戻るので、その後のセーブはふつうに書ける。
+	if (typeof isMukimukimanChallengeActive === "function" && isMukimukimanChallengeActive()) return false;
+	try {
+		const nextData = JSON.stringify(buildSaveData());
+		const previous = localStorage.getItem(SAVE_KEY);
+		if (previous) localStorage.setItem(`${SAVE_KEY}_backup`, previous);
+		localStorage.setItem(SAVE_KEY, nextData);
+		localStorage.setItem(`${SAVE_KEY}_savedAt`, String(Date.now()));
+		// 2026/12/10 追加: このセッションで書いたセーブはメモリと一致するため、
+		// 以後の書き込みを許可する(未読み込みガードは「読み込んでいない既存
+		// セーブの上書き」だけを止める)
+		window.__kuutabiSaveStateLoaded = true;
+		saveQuotaWarned = false;
+		updateSaveMeta();
+		// 2026/12/08 追加(フェーズ3): クラウドセーブへ同期を依頼する(失敗してもローカル保存は成功扱い)
+		try {
+			if (window.CloudSave) window.CloudSave.onLocalSave(nextData);
+		} catch (err) {}
+		if (showMsg) {
+			showToast("セーブしました！");
+			if (typeof SFX !== "undefined") SFX.save?.();
+		}
+		return true;
+	} catch (err) {
+		console.error("セーブに失敗しました", err);
+		// 2026/12/03 修正(小バグS15): オートセーブ(saveGame(false))の失敗が無音だった。
+		// 容量不足(QuotaExceededError)のときは、セッションに1回だけトーストで知らせる。
+		const isQuota = !!err && (err.name === "QuotaExceededError" || err.code === 22);
+		if (showMsg) {
+			showToast(isQuota ? "セーブに しっぱいしました……（容量がいっぱいかも）" : "セーブに しっぱいしました……");
+		} else if (isQuota && !saveQuotaWarned && typeof showToast === "function") {
+			saveQuotaWarned = true;
+			showToast("セーブに しっぱいしました……（容量がいっぱいかも）");
+		}
+		return false;
+	}
+}
+/** セーブデータが存在するか */
+function hasSaveData() {
+	try {
+		return !!localStorage.getItem(SAVE_KEY);
+	} catch (err) {
+		return false;
+	}
+}
+/**
+* セーブデータのバージョンマイグレーション (2026/08/17 追加)
+* ロード直後に呼び出し、古いバージョンのデータを現在の仕様に合わせて変換する。
+*
+* 使い方:
+*   v1→v2 のような「破壊的でない追加変更」はフォールバックで対応できるが、
+*   フィールド削除・型変更など「破壊的変更」が発生した場合はここに追記する。
+*
+* 例(将来の変更時):
+*   if (v < 3) {
+*     data.newField = data.oldField ?? defaultValue;
+*     delete data.oldField;
+*     data.version = 3;
+*   }
+*/
+function migrateSaveData(data) {
+	let v = typeof data.version === "number" ? data.version : 1;
+	if (v < 2) {
+		// v1→v2: フィールドの追加のみ。構造変化なし。
+		// 旧セーブに存在しない各フィールドはロード側ですでに個別フォールバック済みなので、
+		// ここではバージョン番号だけ更新して「マイグレーション済み」とマークする。
+		data.version = 2;
+		v = 2;
+	}
+	if (v < 3) {
+		// v2→v3: たい肥の実り(野いちご・木の実)をおまつりスタンプ・コインへ統合。
+		// docs/backend-spec.md に準拠し、updatedAt を付与。
+		if (data.compost && !data.festival?.migratedHarvest) {
+			const berries = Math.max(0, Math.floor(Number(data.compost.berries) || 0));
+			const nuts = Math.max(0, Math.floor(Number(data.compost.nuts) || 0));
+			// growth は削除済みの丘の項目。v2以前の旧セーブにだけ残るため any 経由で読む
+			const growth = Math.max(0, Math.floor(Number(data.compost.growth) || 0));
+			if (berries > 0 || nuts > 0 || growth > 0) {
+				if (!data.festival) {
+					data.festival = {
+						day: "",
+						servedToday: [],
+						totalServed: 0,
+						claimedStamps: []
+					};
+				}
+				const nutStamps = nuts;
+				const berryStamps = Math.floor(berries / 2);
+				const berryCoins = berries % 2 * 100;
+				const growthStamps = Math.floor(growth / 3);
+				const totalStamps = nutStamps + berryStamps + growthStamps;
+				data.festival.totalServed = (data.festival.totalServed || 0) + totalStamps;
+				if (berryCoins > 0) data.coins = (data.coins || 0) + berryCoins;
+				data.festival.migratedHarvest = true;
+				data.compost.berries = 0;
+				data.compost.nuts = 0;
+			}
+		}
+		if (typeof data.updatedAt !== "number") {
+			data.updatedAt = Date.now();
+		}
+		data.version = 3;
+		v = 3;
+	}
+	if (v < 4) {
+		// v3→v4 (2026/12/06 おまつり・畑の削除): 所持まつりの実りを 1個=30コインへ
+		// 一回だけ換金する。festivalFruitsConverted フラグで二重換金を防ぎ、
+		// compost から festivalFruits を外す。畑の crop は復元側が読み捨てる。
+		const fruits = Math.max(0, Math.floor(Number(data.compost?.festivalFruits) || 0));
+		if (!data.festivalFruitsConverted && fruits > 0) {
+			const coins = fruits * 30;
+			data.coins = (data.coins || 0) + coins;
+			festivalFruitConversionCoins = coins;
+		}
+		data.festivalFruitsConverted = true;
+		if (data.compost) delete data.compost.festivalFruits;
+		data.version = 4;
+		v = 4;
+	}
+	if (v < 5) {
+		// v4→v5 (2026/12/10 旧クライアントのバージョンずれ対策): v4 のまま追加
+		// されていた項目を明示的に補う。読み込み側にも個別フォールバックはあるが、
+		// 移行で形をそろえておくことで、次回セーブで項目が欠けたままにならない。
+		// 既にある値は上書きしない。
+		const fillIfMissing = (key, value) => {
+			if (data[key] === undefined) data[key] = value;
+		};
+		fillIfMissing("claimedPresentIds", []);
+		fillIfMissing("claimedArenaRewardMilestones", []);
+		fillIfMissing("signatureEquipInventory", []);
+		fillIfMissing("signatureEquipObtained", []);
+		fillIfMissing("brokenCrackedWalls", []);
+		fillIfMissing("stage12SolvedRooms", []);
+		fillIfMissing("loginBonusCyclesCompleted", 0);
+		fillIfMissing("seenShopAssortmentTier", 0);
+		fillIfMissing("decoHpBonusApplied", 0);
+		fillIfMissing("decoAtkBonusApplied", 0);
+		fillIfMissing("decoMpBonusApplied", 0);
+		fillIfMissing("dexCompletedAt", null);
+		data.version = 5;
+		v = 5;
+	}
+	if (v < 6) {
+		// v5→v6 (2026/12/11 みはらし台と朝の拾い物の撤去):
+		// 家具のみはらし台を所持・設置から取り除き、持っていた分は1個120コインで
+		// 返金する。セーブには入手経路(店か宝箱か)が残っていないため、宝箱で
+		// 入手した分も含めて全て返金する(取りこぼしで損をさせない側に倒す)。
+		// 朝限定の採集ポイント(朝露ハーブ)の取得フラグも取り除く。
+		const LOOKOUT_REFUND_COINS = 120;
+		let lookoutCount = 0;
+		if (data.decorationInventory && typeof data.decorationInventory === "object") {
+			lookoutCount += Math.max(0, Math.floor(Number(data.decorationInventory.lookout) || 0));
+			delete data.decorationInventory.lookout;
+		}
+		if (data.placedDecorations && typeof data.placedDecorations === "object") {
+			for (const slotId of Object.keys(data.placedDecorations)) {
+				if (data.placedDecorations[slotId] === "lookout") {
+					lookoutCount += 1;
+					delete data.placedDecorations[slotId];
+				}
+			}
+		}
+		if (Array.isArray(data.freeDecorations)) {
+			const before = data.freeDecorations.length;
+			data.freeDecorations = data.freeDecorations.filter((rec) => rec && rec.itemKey !== "lookout");
+			lookoutCount += before - data.freeDecorations.length;
+		}
+		if (lookoutCount > 0) {
+			data.coins = (data.coins || 0) + lookoutCount * LOOKOUT_REFUND_COINS;
+			lookoutRemovalRefundCoins = lookoutCount * LOOKOUT_REFUND_COINS;
+		}
+		if (data.storyFlags && typeof data.storyFlags === "object") {
+			delete data.storyFlags.foundIslandDiscovery_morningHerb;
+		}
+		data.version = 6;
+		v = 6;
+	}
+	return data;
+}
+/**
+* セーブデータを読み込んで、現在のゲーム状態に反映する
+* @param showMsg - トースト通知を出すか
+* @returns 成功したらtrue
+*/
+function loadGame(showMsg = true) {
+	let raw;
+	try {
+		raw = localStorage.getItem(SAVE_KEY);
+	} catch (err) {
+		return false;
+	}
+	if (!raw) return false;
+	let data;
+	try {
+		data = JSON.parse(raw);
+	} catch (err) {
+		console.error("セーブデータの読み込みに失敗しました", err);
+		// 2026/12/03 追加(バグ修正の弾・S2): セーブはあるのにJSONが壊れている。次のセーブで
+		// 上書きしないようフラグを立てる(解除は読み込み成功・削除のとき)。
+		saveLoadFailed = true;
+		return false;
+	}
+	// 2026/12/10 追加(旧クライアントのバージョンずれ対策): 未来版セーブは
+	// 壊れたセーブと分けて記録する。案内は更新案内にし、バックアップ復元の
+	// 案内へ回さない(tryRestoreSaveBackup がこのフラグを見る)。セーブ自体は
+	// 上書きしない(saveLoadFailed で保存も止まる)。
+	if (typeof isFutureSaveVersion === "function" && isFutureSaveVersion(data)) {
+		saveLoadFailed = true;
+		saveLoadFailedFutureVersion = true;
+		return false;
+	}
+	// 2026/12/03 追加(バグ修正の弾・S2): 形の違うデータを弾く(半分だけ適用されるのを防ぐ)。
+	if (!isValidSaveData(data)) {
+		saveLoadFailed = true;
+		saveLoadFailedFutureVersion = false;
+		return false;
+	}
+	// バージョンマイグレーション (2026/08/17 追加)
+	// 旧バージョンのフィールド変換をここで一括処理してからロードを続ける
+	festivalFruitConversionCoins = 0;
+	lookoutRemovalRefundCoins = 0;
+	try {
+		data = migrateSaveData(data);
+	} catch (err) {
+		console.warn("マイグレーション失敗（続行）:", err);
+	}
+	// 2026/12/10 追加: 未知項目を控えて、次のセーブで落とさないようにする
+	captureUnknownSaveFields(data);
+	// 2026/12/03 追加(バグ修正の弾・S2/S3): 適用全体を try/catch で囲む。適用中に投げられても、
+	// 半分だけ適用された状態で島に入らないよう、フラグを立てて false を返す。
+	// 適用の前に進捗を初期値に戻す(S3)。別のセーブを読み込んだとき、前のセーブの
+	// ステージ解放・通貨・消費アイテム・デコ・トレーナーが残らないようにする。
+	// (再インデントはしない。try の中身はそのままの字下げで書く)
+	try {
+		// --- S3: 進捗の初期化 ---
+		if (typeof STAGES !== "undefined") STAGES.forEach((s) => {
+			s.unlocked = s.no === 1;
+		});
+		coins = 0;
+		diamonds = 0;
+		stageProofs = 0;
+		if (typeof consumables !== "undefined") {
+			consumables = {
+				potion: 4,
+				revive: 2,
+				catchInsurance: 0,
+				mpPotion: 2,
+				potionM: 0,
+				potionL: 0,
+				potionMax: 0,
+				reviveM: 0,
+				reviveMax: 0,
+				expBoostBattles: 0,
+				sweetScent: 0,
+				premiumBait: 0,
+				expBoostGoldBattles: 0,
+				catchInsuranceGold: 0
+			};
+			// 2026/12/08 修正(H-5で発見): 実体を差し替えたら window 側の参照も合わせる。
+			// 合わせないと window.consumables を読む付与処理(プレゼント等)が古い実体へ書き込む。
+			window.consumables = consumables;
+			// 2026/12/09 追加(店の品揃えパワーアップ): 新入荷の既読も初期化する
+			if (typeof seenShopAssortmentTier !== "undefined") seenShopAssortmentTier = 0;
+		}
+		if (typeof decorationInventory !== "undefined") {
+			Object.keys(decorationInventory).forEach((k) => {
+				decorationInventory[k] = 0;
+			});
+		}
+		if (typeof placedDecorations !== "undefined") placedDecorations = {};
+		if (typeof placedDecorationRotations !== "undefined") placedDecorationRotations = {};
+		if (!data.trainer && typeof TRAINER !== "undefined") {
+			// セーブにトレーナーが無ければ初期値に戻す(前のセーブの主人公が残らないようにする)
+			Object.assign(TRAINER, {
+				name: "あなた",
+				appearance: "short",
+				gender: "boy",
+				skin: "e",
+				form: "human",
+				formColor: 0,
+				color: 3108816,
+				hp: 50,
+				maxHp: 50,
+				atk: 9,
+				isTrainer: true,
+				element: "light",
+				skillProfile: {
+					role: "attack",
+					name: "ゆうきの一撃",
+					dmgMult: 1.3,
+					mpCost: 8,
+					effectElement: "light",
+					motion: "slash",
+					desc: "てき1体に 光のこうげき"
+				},
+				level: 1,
+				exp: 0,
+				rarity: 1,
+				equips: {
+					頭: null,
+					服: null,
+					足: null
+				},
+				mp: typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30,
+				maxMp: typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30
+			});
+		}
+		// --- 通貨 ---
+		// 2026/12/03 修正(第1周B): typeof だけだと NaN・負数・小数が通っていた。
+		// NaN のコインは店の計算や表示を壊すので、整数に収める。
+		// 2026/12/09 変更: 非常食の借金制により coins はマイナスがあり得る正規の値になった。
+		// 読み込みで 0 へ戻すと借金が消えてしまうため、coins だけ 0 クランプを外す
+		// (NaN 対策の numOr と整数化は維持。ダイヤ・証は従来どおり 0 以上に収める)。
+		coins = Math.floor(numOr(data.coins, 0));
+		diamonds = Math.max(0, Math.floor(numOr(data.diamonds, 0)));
+		stageProofs = Math.max(0, Math.floor(numOr(data.stageProofs, 0)));
+		// --- 装備インベントリを先に復元 (パーティ/トレーナーの装備リンクに必要) ---
+		playerEquipInventory.length = 0;
+		(data.equipInventory || []).forEach((it) => {
+			// 2026/12/03 修正(第1周B): 壊れた装備要素(null・id無し)が入ると、名前無しの空装備が
+			// インベントリに残って装備画面を壊す。id が数値のものだけ復元する。
+			if (!it || typeof it !== "object" || typeof it.id !== "number") return;
+			const loaded = Object.assign({}, it, { equippedTo: null });
+			// 2026/10/22 修正: 装備名がセーブ/ロードを繰り返すたびに
+			// 「〜バックルショートバックルショート...」と増殖していた重大バグを修正。
+			// すでに破損した既存セーブデータも正規名称へ安全に自動修復する。
+			if (loaded.part && typeof loaded.name === "string") {
+				const part = loaded.part;
+				const rarity = Math.max(1, Math.min(5, Number(loaded.rarity) || 1));
+				const currentPartName = getEquipPartDisplayName(part, rarity);
+				// 壊れた増殖パターンの自動修復 (2026/10/23 汎用化: 星2だけでなく星4「ゴールドトリムロング」・
+				// 星5「ウイング」も同じ仕組みで増殖していたため、足の名前の繰り返しをまとめて1回に戻す)
+				loaded.name = repairEquipNameRepeat(loaded.name, part, rarity);
+				if (loaded.name.endsWith(currentPartName)) {} else if (loaded.part === "服" && loaded.name.endsWith(LEGACY_BODY_EQUIP_SUFFIX)) {
+					loaded.name = loaded.name.slice(0, -LEGACY_BODY_EQUIP_SUFFIX.length) + currentPartName;
+				} else {
+					const legacyFallback = EQUIP_PART_NAMES[part];
+					if (legacyFallback && loaded.name.endsWith(legacyFallback) && !loaded.name.endsWith(currentPartName)) {
+						loaded.name = loaded.name.slice(0, -legacyFallback.length) + currentPartName;
+					}
+				}
+			}
+			playerEquipInventory.push(loaded);
+		});
+		const findEquip = (id) => id == null ? null : playerEquipInventory.find((it) => it.id === id) || null;
+		// --- 専用装備インベントリを先に復元 (2026/12/06 追加・宝箱見直し Phase 3。仲間のリンク復元に必要) ---
+		// 旧セーブには項目が無い (空で始める)。定義に無い key・id が数値でない要素は読み飛ばす。
+		if (typeof signatureEquipInventory !== "undefined") {
+			signatureEquipInventory.length = 0;
+			(Array.isArray(data.signatureEquipInventory) ? data.signatureEquipInventory : []).forEach((it) => {
+				if (!it || typeof it !== "object" || typeof it.id !== "number" || typeof it.key !== "string") return;
+				const def = typeof getSignatureEquipDef === "function" ? getSignatureEquipDef(it.key) : null;
+				if (!def) return;
+				signatureEquipInventory.push({
+					id: it.id,
+					key: def.key,
+					speciesName: def.speciesName,
+					equippedTo: null
+				});
+			});
+		}
+		const findSignatureEquip = (id) => id == null || typeof signatureEquipInventory === "undefined" ? null : signatureEquipInventory.find((it) => it.id === id) || null;
+		// --- トレーナー ---
+		if (data.trainer) {
+			TRAINER.appearance = data.trainer.appearance === "cap" || data.trainer.appearance === "ribbon" ? data.trainer.appearance : "short";
+			TRAINER.gender = data.trainer.gender === "girl" ? "girl" : "boy";
+			TRAINER.skin = /^[a-r]$/.test(data.trainer.skin || "") ? data.trainer.skin : "e";
+			// 2026/12/05 追加: 主人公のすがた。旧セーブ・不正値は主人公(人間)/色0に落とす(skin と同じ作法)。
+			// 旧バージョンで保存された形態でも、生成側(buildHeroModel)が常に有効な見た目に解決するので壊れない。
+			// 2026/12/06 作り直し: モンスター形態は色ちがいを廃止したので、色ちがい時代の
+			// formColor(例: まっちゃスライムの 2)は読み込みで 0 に寄せ、本人の色に戻す。
+			TRAINER.form = [
+				"human",
+				"slime",
+				"golem",
+				"ghost"
+			].includes(data.trainer.form || "") ? data.trainer.form : "human";
+			TRAINER.formColor = TRAINER.form === "human" ? typeof data.trainer.formColor === "number" && Number.isFinite(data.trainer.formColor) ? Math.max(0, Math.min(15, Math.floor(data.trainer.formColor))) : 0 : 0;
+			TRAINER._iconUrl = null;
+			if (typeof window.applyBlockyHeroToPlayers === "function") window.applyBlockyHeroToPlayers();
+			// 2026/12/03 修正(小バグS4): トレーナーの数値も型チェックする。壊れたセーブで
+			// undefined / NaN が入ると主人公のHP・攻撃力が壊れる。無効な値は現在の値・既定値にフォールバックする。
+			// 2026/12/03 修正(第1周B): S4 では NaN・undefined しか弾いていなかった。
+			// 負の最大HP・負の攻撃・レア度999・レベル99999 も通っていたので、範囲も収める。
+			const trainerMaxLevel = typeof MAX_LEVEL === "number" && Number.isFinite(MAX_LEVEL) ? MAX_LEVEL : 100;
+			const trainerMaxHp = Math.max(1, Math.floor(numOr(data.trainer.maxHp, numOr(data.trainer.hp, TRAINER.maxHp || 30))));
+			TRAINER.maxHp = trainerMaxHp;
+			TRAINER.hp = Math.max(0, Math.min(trainerMaxHp, numOr(data.trainer.hp, trainerMaxHp)));
+			TRAINER.atk = Math.max(0, Math.floor(numOr(data.trainer.atk, TRAINER.atk || 5)));
+			TRAINER.level = Math.max(1, Math.min(trainerMaxLevel, Math.floor(numOr(data.trainer.level, TRAINER.level || 1))));
+			TRAINER.exp = Math.max(0, numOr(data.trainer.exp, TRAINER.exp || 0));
+			TRAINER.rarity = Math.max(1, Math.min(5, Math.floor(numOr(data.trainer.rarity, TRAINER.rarity || 1))));
+			// MP (2026/07/27 追加。旧セーブデータには無いのでフォールバックする)
+			// 2026/10/08 変更: 最大MPがレベルで伸びる設計になったので、旧セーブも現在のレベルぶんまで引き上げる
+			const trainerMpFallback = typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30;
+			const trainerMp = typeof resolveMpForLevel === "function" ? resolveMpForLevel(data.trainer.mp, data.trainer.maxMp, data.trainer.level) : (() => {
+				const mm = Math.max(1, Math.floor(numOr(data.trainer.maxMp, trainerMpFallback)));
+				return {
+					mp: Math.max(0, Math.min(mm, numOr(data.trainer.mp, mm))),
+					maxMp: mm
+				};
+			})();
+			TRAINER.mp = trainerMp.mp;
+			TRAINER.maxMp = trainerMp.maxMp;
+			TRAINER.equips = {
+				頭: null,
+				服: null,
+				足: null
+			};
+			[
+				"頭",
+				"服",
+				"足"
+			].forEach((part) => {
+				const item = findEquip(data.trainer.equips && data.trainer.equips[part]);
+				if (item) {
+					TRAINER.equips[part] = item;
+					item.equippedTo = TRAINER;
+				}
+			});
+		}
+		// --- パーティ / ボックス (フィールド追従モデルも作り直す) ---
+		party.length = 0;
+		box.length = 0;
+		fieldPartyModels.forEach((m) => {
+			if (typeof scene !== "undefined") scene.remove(m);
+		});
+		fieldPartyModels.length = 0;
+		// 2026/08/09 追加: 「アプリを閉じていた間」の現実時間も鮮度に反映する。
+		// ただし長時間放置による事故(起動したら全滅していた等)を避けるため OFFLINE_DECAY_CAP_MS で頭打ちにする。
+		// savedAt が無い旧セーブは 0 扱い(=オフライン劣化なし)にフォールバックする。
+		const loadNow = Date.now();
+		// 2026/12/03 修正(第1周B): savedAt も numOr で検証する。NaN が通ると
+		// offlineCappedMs が NaN になり、仲間の freshnessElapsedMs と魚の ageMs が
+		// NaN のまま固まってしまう(比較が全部 false になるので新鮮扱いのまま、期限表示は「NaN分」になる)。
+		const savedAt = numOr(data.savedAt, loadNow);
+		const offlineRawMs = Math.max(0, loadNow - savedAt);
+		const offlineCappedMs = Math.min(offlineRawMs, typeof OFFLINE_DECAY_CAP_MS === "number" ? OFFLINE_DECAY_CAP_MS : offlineRawMs);
+		// オフライン中は「パーティにいたなら通常速度」「ボックスにいたならFRIDGE_DECAY_MULT倍」で
+		// 劣化させたかった、という体で反映する(パーティ/ボックスどちら行きかが確定してから加算する)
+		const applyOfflineDecay = (f, wasInParty) => {
+			if (!f || typeof isFreshnessTarget === "function" && !isFreshnessTarget(f)) return;
+			const baseMult = wasInParty ? 1 : typeof FRIDGE_DECAY_MULT === "number" ? FRIDGE_DECAY_MULT : 0;
+			// 2026/12/03 修正(第1周B): 割引シールの劣化倍率(2.5倍)をオフライン劣化にも掛ける。
+			// 今までは通常速度・冷蔵庫速度だけで、割引シールの仲間だけオフライン中は劣化が遅くなっていた。
+			const decayMult = typeof f.freshnessDecayMult === "number" && Number.isFinite(f.freshnessDecayMult) ? Math.max(0, Math.min(10, f.freshnessDecayMult)) : 1;
+			const mult = baseMult * decayMult;
+			f.freshnessElapsedMs = (typeof f.freshnessElapsedMs === "number" ? f.freshnessElapsedMs : 0) + offlineCappedMs * mult;
+			f.lastFreshnessTick = loadNow;
+		};
+		(data.party || []).forEach((d) => {
+			// 2026/12/03 修正(第1周B): 壊れた要素(null・文字列など)が1つあるだけで
+			// deserializeMonster が投げてロード全体が失敗していた。壊れた要素は読み飛ばす。
+			if (!d || typeof d !== "object") return;
+			const f = deserializeMonster(d, findEquip, findSignatureEquip);
+			if (f) {
+				if (party.length < MAX_PARTY) {
+					applyOfflineDecay(f, true);
+					party.push(f);
+					if (typeof addFieldFollower === "function" && f.typeRef) addFieldFollower(f.typeRef);
+				} else {
+					// 上限変更前のセーブデータも、余剰分はボックスへ保管する。
+					applyOfflineDecay(f, false);
+					box.push(f);
+				}
+			}
+		});
+		(data.box || []).forEach((d) => {
+			// 2026/12/03 修正(第1周B): パーティと同じく、壊れた要素は読み飛ばす。
+			if (!d || typeof d !== "object") return;
+			const f = deserializeMonster(d, findEquip, findSignatureEquip);
+			if (f) {
+				applyOfflineDecay(f, false);
+				box.push(f);
+			}
+		});
+		// 2026/08/17: 装備できるのは主人公とタケオだけ。旧セーブに残った
+		// モンスター装備はインベントリへ戻し、ステータス補正も取り消す。
+		if (typeof normalizeEquipmentOwners === "function") normalizeEquipmentOwners();
+		// 2026/12/06 追加(宝箱見直し Phase 3): 専用装備のリンクも整合性を確認する
+		if (typeof normalizeSignatureEquips === "function") normalizeSignatureEquips();
+		// 2026/12/09 追加(星5は破格の性能): 所持済みの星4・星5装備のステータス補正を
+		// 現行テーブルへ合わせ直す (星5の強化・効果装備の割引廃止を所持済みにも反映)
+		if (typeof window.refreshHighRarityEquipStats === "function") window.refreshHighRarityEquipStats();
+		// --- ステージ解放状況 ---
+		// 2026/12/04 修正(セーブ互換性総点検): 他のコレクションと同じく Array.isArray で守る。
+		// 型違い(数値など)が入ると forEach が投げて、セーブ全体が読めなくなっていた。
+		(Array.isArray(data.stages) ? data.stages : []).forEach((sd) => {
+			// 2026/12/03 修正(第1周B): 壊れた要素(null・番号無し)が1つあるだけで
+			// sd.no の参照が投げてロード全体が失敗していた。壊れた要素は読み飛ばす。
+			if (!sd || typeof sd !== "object" || typeof sd.no !== "number") return;
+			const st = STAGES.find((s) => s.no === sd.no);
+			if (st) st.unlocked = !!sd.unlocked;
+		});
+		// --- 開封済み宝箱 (2026/07/25 追加) ---
+		// 2026/12/03 修正(第1周B): 配列でない・文字列以外の要素が入ると Set にゴミが残る。
+		// 文字列だけを拾う(配列でなければ空にする)。
+		if (typeof openedChestIds !== "undefined") {
+			openedChestIds = new Set(Array.isArray(data.openedChests) ? data.openedChests.filter((x) => typeof x === "string") : []);
+		}
+		// --- 押したスイッチ (2026/09/11 追加) ---
+		if (typeof pressedSwitchIds !== "undefined") {
+			pressedSwitchIds = new Set(Array.isArray(data.pressedSwitches) ? data.pressedSwitches.filter((x) => typeof x === "string") : []);
+		}
+		// --- 壊したひび割れた壁（隠し部屋） (2026/12/03 追加) ---
+		if (typeof brokenCrackedWalls !== "undefined") {
+			brokenCrackedWalls = new Set(Array.isArray(data.brokenCrackedWalls) ? data.brokenCrackedWalls.filter((x) => typeof x === "string") : []);
+		}
+		// --- 解いたステージ12の部屋 (2026/12/03 追加(dp)) ---
+		if (typeof stage12SolvedRooms !== "undefined") {
+			stage12SolvedRooms = new Set(Array.isArray(data.stage12SolvedRooms) ? data.stage12SolvedRooms.filter((x) => typeof x === "string") : []);
+		}
+		// --- ものがたりアイテム (2026/07/27 追加) ---
+		if (typeof storyItems !== "undefined") {
+			storyItems = new Set(Array.isArray(data.storyItems) ? data.storyItems.filter((x) => typeof x === "string") : []);
+		}
+		// --- プレゼント付与済みID (2026/12/08 追加 H-5) ---
+		// 旧セーブは項目なし=空。旧 localStorage の記録があれば取り込んで移行する
+		// (次のセーブでセーブ側へ永続化され、クラウド同期の対象になる)。
+		if (typeof claimedPresentIds !== "undefined") {
+			const hasRecordField = Array.isArray(data.claimedPresentIds);
+			claimedPresentIds = new Set(hasRecordField ? data.claimedPresentIds.filter((x) => typeof x === "string") : []);
+			// 旧 localStorage 記録の移行は、セーブに記録項目が無い旧セーブだけに限る。
+			// 項目のあるセーブ(初期化・復旧後のセーブを含む)へ無条件に取り込むと、
+			// 中身が入っていないセーブでも付与済み扱いになり受け取り直せなくなる。
+			if (!hasRecordField) {
+				try {
+					const legacyRaw = localStorage.getItem("kuutabi_present_granted_v1");
+					if (legacyRaw) {
+						const legacy = JSON.parse(legacyRaw);
+						if (Array.isArray(legacy)) {
+							for (const id of legacy) if (typeof id === "string") claimedPresentIds.add(id);
+						}
+						localStorage.removeItem("kuutabi_present_granted_v1");
+					}
+				} catch (err) {}
+			}
+			window.claimedPresentIds = claimedPresentIds;
+		}
+		// --- みんなと対戦の勝利節目報酬の受け取り済み節目 (2026/12/10 追加) ---
+		if (typeof claimedArenaRewardMilestones !== "undefined") {
+			claimedArenaRewardMilestones = new Set(Array.isArray(data.claimedArenaRewardMilestones) ? data.claimedArenaRewardMilestones.filter((x) => typeof x === "number") : []);
+			window.claimedArenaRewardMilestones = claimedArenaRewardMilestones;
+		}
+		// --- 見た会話の記録 (2026/07/26 追加) ---
+		if (typeof storyFlags !== "undefined") {
+			// 2026/12/03 修正(第1周B): 文字列や配列が入ると storyFlags.xxx の判定が壊れる。ふつうのオブジェクトだけ受け入れる。
+			storyFlags = data.storyFlags && typeof data.storyFlags === "object" && !Array.isArray(data.storyFlags) ? data.storyFlags : {};
+			// battle-ui.ts / maze-stage2.ts は classic script 間の共有窓口として
+			// window.storyFlags を参照する。ロードで実体を差し替えた後も同じオブジェクトを
+			// 見せないと、ロード直後だけチュートリアル既読・初回会話判定が古いままになる。
+			window.storyFlags = storyFlags;
+			// 2026/12/05 追加(セーブ互換・封印の救済): ログインボーナスの表示と島メニューの
+			// 入口は seenTakeoIslandTutorial(タケオの島チュートリアル完了)が解放条件だが、
+			// このフラグは島のタケオに話しかけたときしか立たない。ステージ4クリア後の
+			// 「呪いの後日談」(checkStage4AftermathEvent・島を開いた瞬間に再生)でタケオは
+			// 島を離れるため、フラグが無いままステージ4を越えたセーブでは二度と立てる
+			// 手段がなく、ログインボーナスが永久に封印されてしまう。
+			// そこで、進行度が既にその地点を越えているセーブに限り、ロード時にフラグを
+			// 追いつかせる。判定の目印は後日談側とそろえる(ステージ5解放=ステージ4クリア
+			// 済み。checkStage4AftermathEvent が使う目印と同じ)。後日談を見終わった記録
+			// (seenTakeoCurseAftermath)がある場合も、タケオは既に島にいないので対象。
+			// ステージ4クリア前(タケオがまだ島にいてチュートリアルを受けられる進行度)
+			// では絶対に立てないので、新規プレイヤーやチュートリアル途中のセーブに
+			// 誤って立つことはない。
+			if (!storyFlags.seenTakeoIslandTutorial) {
+				const stage5 = typeof STAGES !== "undefined" && Array.isArray(STAGES) ? STAGES.find((s) => s.no === 5) : undefined;
+				if (storyFlags.seenTakeoCurseAftermath || !!(stage5 && stage5.unlocked)) {
+					storyFlags.seenTakeoIslandTutorial = true;
+				}
+			}
+		}
+		// 2026/12/11 追加(キャラ強さ調整): captureBaseHp を引き上げた種族の既存の仲間へ、
+		// 基礎値の差分を一度だけ加算する。新規捕獲は新しい基礎値で計算されるため、
+		// フラグで二重加算を防ぐ。差分は捕獲時の式 (calcRecruitStats) と同じ換算で、
+		// 進化済みの個体は進化時の+30%ぶんも含めて加算する。倒れている仲間の現在HPは
+		// 増やさない (最大HPだけ上げる)。セーブ形式は変えない (storyFlags の追加のみ)。
+		if (typeof storyFlags !== "undefined" && storyFlags && !storyFlags.bossBalance20261211) {
+			const OLD_CAPTURE_BASE_20261211 = {
+				"チョコドロップ": {
+					old: 32,
+					oldBoss: false,
+					newBoss: false
+				},
+				"バースデーケーキ王": {
+					old: 70,
+					oldBoss: true,
+					newBoss: true
+				},
+				"ドーナツリング": {
+					old: 36,
+					oldBoss: false,
+					newBoss: false
+				},
+				"抹茶ロール": {
+					old: 40,
+					oldBoss: false,
+					newBoss: false
+				},
+				"もりのぬし": {
+					old: 58,
+					oldBoss: true,
+					newBoss: true
+				},
+				"羊羹将軍": {
+					old: 86,
+					oldBoss: true,
+					newBoss: true
+				},
+				"マスクメロン将軍": {
+					old: 104,
+					oldBoss: true,
+					newBoss: true
+				},
+				"ケガ二マン": {
+					old: 117,
+					oldBoss: true,
+					newBoss: true
+				},
+				"海の精霊": {
+					old: 140,
+					oldBoss: true,
+					newBoss: true
+				},
+				"うに大王": {
+					old: 189,
+					oldBoss: true,
+					newBoss: true
+				},
+				"溶岩ステーキ王": {
+					old: 225,
+					oldBoss: true,
+					newBoss: true
+				},
+				"大あくびフランスパン将軍": {
+					old: 239,
+					oldBoss: true,
+					newBoss: true
+				},
+				"カニ衛兵隊長・壱": {
+					old: 220,
+					oldBoss: false,
+					newBoss: true
+				},
+				"カニ衛兵隊長・弐": {
+					old: 215,
+					oldBoss: false,
+					newBoss: true
+				},
+				"カニ衛兵隊長・参": {
+					old: 225,
+					oldBoss: false,
+					newBoss: true
+				},
+				"カニロード": {
+					old: 306,
+					oldBoss: true,
+					newBoss: true
+				},
+				"おにぎりロード": {
+					old: 50,
+					oldBoss: true,
+					newBoss: true
+				},
+				"カビカビ船長": {
+					old: 324,
+					oldBoss: true,
+					newBoss: true
+				},
+				"板チョコ": {
+					old: 54,
+					oldBoss: false,
+					newBoss: false
+				},
+				"シュークリームぼうず": {
+					old: 115,
+					oldBoss: false,
+					newBoss: false
+				},
+				"ねむたげフランスパン元帥": {
+					old: 252,
+					oldBoss: true,
+					newBoss: true
+				},
+				"ギョロリ大王": {
+					old: 270,
+					oldBoss: true,
+					newBoss: true
+				},
+				"ムキムキマン": {
+					old: 90,
+					oldBoss: true,
+					newBoss: true
+				}
+			};
+			const applyBalanceDelta = (f) => {
+				const t = f && f.typeRef;
+				if (!t || !t.name) return;
+				const entry = OLD_CAPTURE_BASE_20261211[t.name];
+				if (!entry) return;
+				const newBase = typeof t.captureBaseHp === "number" ? t.captureBaseHp : t.baseHp;
+				if (typeof newBase !== "number" || newBase <= entry.old) return;
+				const evoMult = f.evolved ? 1.3 : 1;
+				const hpDelta = Math.round((newBase * 1.15 * (entry.newBoss ? 1.3 : 1) - entry.old * 1.15 * (entry.oldBoss ? 1.3 : 1)) * evoMult);
+				const atkDelta = Math.round(((5 + newBase / 9) * (entry.newBoss ? 1.3 : 1) - (5 + entry.old / 9) * (entry.oldBoss ? 1.3 : 1)) * evoMult);
+				if (hpDelta > 0) {
+					f.maxHp += hpDelta;
+					if (f.hp > 0) f.hp += hpDelta;
+				}
+				if (atkDelta > 0) f.atk += atkDelta;
+			};
+			if (typeof party !== "undefined" && Array.isArray(party)) party.forEach(applyBalanceDelta);
+			if (typeof box !== "undefined" && Array.isArray(box)) box.forEach(applyBalanceDelta);
+			storyFlags.bossBalance20261211 = true;
+		}
+		// --- スタミナ (2026/07/26 追加) ---
+		if (typeof stamina !== "undefined") {
+			// 2026/12/03 修正(小バグS5): スタミナも検証する。NaN・マイナス・上限超えがそのまま通っていた。
+			stamina = typeof data.stamina === "number" && Number.isFinite(data.stamina) ? Math.max(0, Math.min(MAX_STAMINA, Math.floor(data.stamina))) : MAX_STAMINA;
+			lastStaminaTick = data.lastStaminaTick || Date.now();
+			if (typeof regenStamina === "function") regenStamina();
+			if (typeof updateStaminaUI === "function") updateStaminaUI();
+		}
+		// --- 食中毒の発動待ちキュー (2026/08/02 追加) ---
+		if (typeof pendingFoodPoisons !== "undefined") {
+			pendingFoodPoisons = sanitizePendingFoodPoisons(data.pendingFoodPoisons).map((p) => ({
+				severityKey: p.severityKey,
+				delayRemaining: p.delayRemaining,
+				name: p.name || undefined
+			}));
+		}
+		if (typeof window.restoreCookingSaveState === "function") window.restoreCookingSaveState(data.cooking || {});
+		if (typeof window.restoreCompostSaveState === "function") window.restoreCompostSaveState(data.compost || {});
+		if (typeof window.restoreFieldSaveState === "function") window.restoreFieldSaveState(data.field || {});
+		// 2026/12/06 追加(船移動): 発見した島の記録を復元 (旧セーブには無いので無ければ初期状態+進行からの補完)
+		if (typeof window.restoreSailingSaveState === "function") window.restoreSailingSaveState(data.sailing || {});
+		// 2026/12/09 追加(ボスラッシュ20連戦): 記録を復元 (旧セーブには無いので無ければ初期値)
+		if (typeof window.restoreBossRushSaveState === "function") window.restoreBossRushSaveState(data.bossRushGate || {});
+		// 2026/12/10 追加(無限の島): 記録を復元 (旧セーブには無いので無ければ初期値)
+		if (typeof window.restoreInfiniteSaveState === "function") window.restoreInfiniteSaveState(data.infiniteIsland || {});
+		// 2026/11/17 追加: イベント進行(クリア回数・マイルストーン等)を復元。
+		if (typeof window.restoreEventGardenSaveState === "function") window.restoreEventGardenSaveState(data.eventGarden || {});
+		// 2026/12/06 削除(おまつり削除): おまつりの進行は復元しない(旧セーブの festival は読み捨て)。
+		festivalFruitsConverted = !!data.festivalFruitsConverted;
+		// --- 釣り→タケオ好感度システム (2026/08/02 追加、2026/08/03 復元) ---
+		// 2026/12/03 修正(第1周B): typeof だけだと NaN が通る。Math.max(0, NaN) は NaN のまま
+		// (fishFoodCount はその罠に落ちていた)ので、numOr で弾いてから 0以上の整数に収める。
+		if (typeof fishCount !== "undefined") fishCount = Math.max(0, Math.floor(numOr(data.fishCount, 0)));
+		if (typeof fishFoodCount !== "undefined") fishFoodCount = typeof data.fishFoodCount === "number" && Number.isFinite(data.fishFoodCount) ? Math.max(0, Math.floor(data.fishFoodCount)) : Math.max(0, fishCount);
+		// 2026/12/02 追加(ログインボーナス): 旧セーブには無いので無ければ未受け取り扱い。
+		if (typeof loginBonusLastDate !== "undefined") loginBonusLastDate = typeof data.loginBonusLastDate === "string" ? data.loginBonusLastDate : "";
+		// 2026/12/03 修正(第1周B): 受け取り日数は 0〜7日(報酬は7日分)に収める。999 のままだと
+		// 次の日の計算がおかしくなることは無いが、セーブの中身が壊れたまま残るのを防ぐ。
+		if (typeof loginBonusClaimedDays !== "undefined") loginBonusClaimedDays = Math.max(0, Math.min(typeof LOGIN_BONUS_REWARDS !== "undefined" && Array.isArray(LOGIN_BONUS_REWARDS) ? LOGIN_BONUS_REWARDS.length : 7, Math.floor(numOr(data.loginBonusClaimedDays, 0))));
+		if (typeof loginBonusDismissedDate !== "undefined") loginBonusDismissedDate = typeof data.loginBonusDismissedDate === "string" ? data.loginBonusDismissedDate : "";
+		// 2026/12/04 追加(周期制): 完了した周期の数。旧セーブには無いので無ければ0。
+		// 移行: 周期制より前のセーブで7日分受け取り済み(claimedDays=7・周期記録なし)は
+		// 「1周期完了」として数える。新方式では7日目の受け取り時に必ず+1してから
+		// セーブされるため、claimedDays=7 かつ周期数0 は旧セーブでしか起こらない。
+		if (typeof loginBonusCyclesCompleted !== "undefined") {
+			loginBonusCyclesCompleted = Math.max(0, Math.floor(numOr(data.loginBonusCyclesCompleted, 0)));
+			if (loginBonusClaimedDays >= (typeof LOGIN_BONUS_REWARDS !== "undefined" && Array.isArray(LOGIN_BONUS_REWARDS) ? LOGIN_BONUS_REWARDS.length : 7) && loginBonusCyclesCompleted === 0) {
+				loginBonusCyclesCompleted = 1;
+			}
+		}
+		// 2026/12/03 追加(島の拡張D): 旧セーブには無いので無ければ0(未購入)扱い。
+		if (typeof islandExpansionLevel !== "undefined") islandExpansionLevel = typeof data.islandExpansionLevel === "number" ? Math.max(0, Math.min(3, data.islandExpansionLevel)) : 0;
+		// 2026/10/13 追加: 魚の種別在庫を復元。旧セーブには fishInventory が無いので、
+		// その場合は fishFoodCount 分をすべてアジとして扱い移行する。
+		// 2026/10/14 追加: 胃袋の中身(栄養)。知らない名前や壊れた値は捨てて、最大数に収める
+		if (typeof nutrientBuffer !== "undefined") {
+			const restoredNutrients = [];
+			if (Array.isArray(data.nutrientBuffer)) {
+				data.nutrientBuffer.forEach((n) => {
+					if (NUTRIENT_IDS.includes(n)) restoredNutrients.push(n);
+				});
+			}
+			nutrientBuffer = restoredNutrients.slice(-NUTRIENT_BUFFER_MAX);
+			if (typeof updateAllOutNutrientUI === "function") updateAllOutNutrientUI();
+		}
+		// 2026/10/15 追加: 食べた仲間による永続強化。旧セーブには無いので、その場合は0から始まる
+		if (typeof restoreEatenBonus === "function") restoreEatenBonus(data.eatenBonus);
+		// 2026/10/13 変更: 本当の持ち物は fishStock(1匹ずつの傷みつき)。
+		//   新しいセーブ … fishStock をそのまま復元し、アプリを閉じていた間の時間ぶんも傷ませる
+		//                  (冷蔵庫の魚は FRIDGE_DECAY_MULT 倍。長時間放置の事故を避けるため仲間と同じ頭打ち)
+		//   旧セーブ(fishStock無し) … fishInventory(種別の数)の数だけ「いま釣れた魚」として読み込む
+		//                  (傷みは0から。古いセーブの魚が、読み込んだ途端に傷んでいる事故を避ける)
+		//   さらに古いセーブ(fishInventoryも無し) … fishFoodCount 分をすべてアジとして扱う
+		if (typeof fishStock !== "undefined") {
+			const restored = [];
+			if (Array.isArray(data.fishStock)) {
+				const coldMult = typeof FRIDGE_DECAY_MULT === "number" ? FRIDGE_DECAY_MULT : 0;
+				data.fishStock.forEach((d) => {
+					if (!d || typeof d.name !== "string") return;
+					const cold = !!d.cold;
+					const pinnedFresh = !!d.pinnedFresh;
+					const base = typeof d.ageMs === "number" && d.ageMs > 0 ? d.ageMs : 0;
+					// 2026/12/04 追加(段階1・案1): 新鮮固定の魚は、閉じていた間の時間でも傷ませない
+					restored.push({
+						name: d.name,
+						ageMs: pinnedFresh ? base : base + offlineCappedMs * (cold ? coldMult : 1),
+						cold,
+						...pinnedFresh ? { pinnedFresh: true } : {}
+					});
+				});
+			} else {
+				const legacyCounts = data.fishInventory && typeof data.fishInventory === "object" ? data.fishInventory : fishFoodCount > 0 ? { "アジ": fishFoodCount } : {};
+				for (const name of Object.keys(legacyCounts)) {
+					const n = Math.max(0, Math.floor(Number(legacyCounts[name]) || 0));
+					for (let k = 0; k < n; k++) restored.push({
+						name,
+						ageMs: 0,
+						cold: false
+					});
+				}
+			}
+			fishStock = restored;
+			fishLastTickAt = loadNow;
+			// 在庫から種別の数と合計を作り直して fishFoodCount と同期する
+			if (typeof syncFishCounts === "function") syncFishCounts();
+		}
+		if (typeof takeoAffinity !== "undefined") takeoAffinity = Math.max(0, numOr(data.takeoAffinity, 0));
+		if (typeof takeoRecruited !== "undefined") takeoRecruited = !!data.takeoRecruited;
+		window.fishCount = typeof fishCount !== "undefined" ? fishCount : 0;
+		window.fishFoodCount = typeof fishFoodCount !== "undefined" ? fishFoodCount : 0;
+		if (typeof updateFishUI === "function") updateFishUI();
+		// --- つりざお(3段階)・えさ (2026/08/04 追加) ---
+		// 2026/12/03 修正(第1周B): つりざおは 0〜3段(FISHING_ROD_TIERS の長さ-1)。
+		// 99 のままだと釣りのときに FISHING_ROD_TIERS[99] が undefined になって投げる。
+		if (typeof fishingRodTier !== "undefined") fishingRodTier = Math.max(0, Math.min(3, Math.floor(numOr(data.fishingRodTier, 0))));
+		if (typeof baitCount !== "undefined") baitCount = Math.max(0, Math.floor(numOr(data.baitCount, 0)));
+		window.fishingRodTier = typeof fishingRodTier !== "undefined" ? fishingRodTier : 0;
+		window.baitCount = typeof baitCount !== "undefined" ? baitCount : 0;
+		// --- どうぐやの豆知識クイズ (2026/08/05 追加) ---
+		if (typeof dailyQuizCount !== "undefined") dailyQuizCount = Math.max(0, Math.floor(numOr(data.dailyQuizCount, 0)));
+		if (typeof dailyQuizDayKey !== "undefined") dailyQuizDayKey = typeof data.dailyQuizDayKey === "string" ? data.dailyQuizDayKey : "";
+		// 2026/08/04 追加: モンスター図鑑(17シート参照)
+		// 2026/12/03 修正(第1周B): Set<string> には文字列だけを入れる。数値やオブジェクトが
+		// 入ると、図鑑の判定(.has(名前))では無害だが、セーブし直すたびにゴミが残り続ける。
+		// 数字の Set(マイルストーン・回廊)も同じく数値だけを拾う。文字列の "10" が入ると
+		// .has(10) が false になって、マイルストーン報酬がもう一度配られてしまうため。
+		const stringSet = (v) => new Set(Array.isArray(v) ? v.filter((x) => typeof x === "string") : []);
+		const numberSet = (v) => new Set(Array.isArray(v) ? v.filter((x) => typeof x === "number" && Number.isFinite(x)) : []);
+		// 2026/12/04 追加: ステージ1の改名(チョコおばけ→チョコドロップ、
+		// ホールケーキ王→バースデーケーキ王)に伴い、モンスター名で持つ記録
+		// (図鑑・捕獲・食事)も旧名→新名に寄せてから読む。仲間の復元用
+		// (deserializeMonster内の TYPE_NAME_ALIASES)とは別に、こちらは
+		// 名前セット専用の対応表を持つ。
+		const RENAMED_MONSTER_NAMES = {
+			"チョコおばけ": "チョコドロップ",
+			"ビターチョコおばけ": "ビターチョコドロップ",
+			"ホールケーキ王": "バースデーケーキ王",
+			"ホールケーキ大王": "バースデーケーキ大王",
+			// 2026/12/04 追加(セーブ互換性総点検): 仲間の復元(deserializeMonster の
+			// TYPE_NAME_ALIASES)には対応があったのに、名前セット側には無かった2件。
+			// 黒蜜の記憶喰らいが残ると図鑑でダークモンブランが未発見・未捕獲扱いになり、
+			// 怒りのホールケーキ王は現行の戦闘が記録する現行名と揃わなかった。
+			"黒蜜の記憶喰らい": "ダークモンブラン",
+			"怒りのホールケーキ王": "怒りのバースデーケーキ王"
+		};
+		const monsterNameSet = (v) => new Set(Array.from(stringSet(v), (n) => RENAMED_MONSTER_NAMES[n] ?? n));
+		if (typeof discoveredMonsters !== "undefined") discoveredMonsters = monsterNameSet(data.discoveredMonsters);
+		if (typeof caughtMonsters !== "undefined") caughtMonsters = monsterNameSet(data.caughtMonsters);
+		if (typeof seenEvolvedMonsters !== "undefined") seenEvolvedMonsters = monsterNameSet(data.seenEvolvedMonsters);
+		if (typeof discoveredWeaknesses !== "undefined") discoveredWeaknesses = monsterNameSet(data.discoveredWeaknesses);
+		if (typeof eatenMonsters !== "undefined") eatenMonsters = monsterNameSet(data.eatenMonsters);
+		// 2026/12/06 追加(宝箱見直し Phase 3): 専用装備の図鑑記録 (旧セーブには無いので空で始める)
+		if (typeof signatureEquipObtained !== "undefined") signatureEquipObtained = monsterNameSet(data.signatureEquipObtained);
+		if (typeof caughtCounts !== "undefined") {
+			// 2026/12/03 修正(第1周B): 捕獲回数を 0以上の整数に作り直す。文字列の "3" が入ると
+			// markMonsterCaught() で "3" + 1 = "31" になって回数が壊れる(文字列結合になるため)。
+			const sanitizedCounts = {};
+			if (data.caughtCounts && typeof data.caughtCounts === "object" && !Array.isArray(data.caughtCounts)) {
+				for (const [k, v] of Object.entries(data.caughtCounts)) {
+					const n = numOr(v, 0);
+					// 改名されたモンスターは新名のキーに寄せる(旧名と新名が両方ある場合は合算)。
+					const key = RENAMED_MONSTER_NAMES[k] ?? k;
+					if (n > 0) sanitizedCounts[key] = (sanitizedCounts[key] ?? 0) + Math.floor(n);
+				}
+			}
+			caughtCounts = sanitizedCounts;
+		}
+		// 2026/12/06 追加: 図鑑「設定」の解放導出用(種族別の最高到達レベル/ボス撃破回数)。
+		// 旧セーブには項目が無いので、その場合は空(=現在の所持個体からの導出にフォールバック)。
+		if (typeof loreMaxLevels !== "undefined") {
+			loreMaxLevels = typeof sanitizeLoreCountRecord === "function" ? sanitizeLoreCountRecord(data.loreMaxLevels, RENAMED_MONSTER_NAMES) : {};
+		}
+		if (typeof loreBossDefeatCounts !== "undefined") {
+			const sanitizeCounts = typeof sanitizeLoreCountRecord === "function" ? sanitizeLoreCountRecord : null;
+			loreBossDefeatCounts = sanitizeCounts ? sanitizeCounts(data.loreBossDefeatCounts, RENAMED_MONSTER_NAMES) : {};
+			// 2026/12/06 追加(ボスラッシュ撤廃): 旧セーブの記録を折り込む。
+			// ラッシュで開いていた設定2を閉じ直さないための保護(monster-lore.ts 参照)。
+			// 旧項目は折り込み後に書き戻さないので、二度目の読み込みでは何も起きない。
+			if (typeof foldLegacyLoreBossDefeats === "function") {
+				const legacyRushCounts = sanitizeCounts ? sanitizeCounts(data.bossRushDefeatedCounts, RENAMED_MONSTER_NAMES) : {};
+				const legacyTotalWins = data.bossRush && typeof data.bossRush.totalWins === "number" ? data.bossRush.totalWins : 0;
+				const clearedStageNos = (Array.isArray(data.openedChests) ? data.openedChests : []).filter((x) => typeof x === "string" && x.startsWith("stage-cleared:")).map((x) => Number(x.slice("stage-cleared:".length))).filter((n) => Number.isFinite(n));
+				foldLegacyLoreBossDefeats(loreBossDefeatCounts, legacyRushCounts, legacyTotalWins, clearedStageNos, data.loreBossDefeatCounts == null);
+			}
+		}
+		// 2026/08/04 追加: 学びの回廊クリア済みステージ
+		if (typeof clearedCorridors !== "undefined") clearedCorridors = numberSet(data.clearedCorridors);
+		// 2026/09/24 追加: 図鑑コンプリート報酬(達成済みマイルストーン・累積ボーナス)
+		if (typeof dexClaimedMilestones !== "undefined") dexClaimedMilestones = numberSet(data.dexClaimedMilestones);
+		// 2026/12/03 修正(第1周B): ボーナスも NaN・負数を通さない。NaN の dexHpBonus は
+		// 新しい仲間の最大HPに足されて NaN を広げ、0以下の倍率は経験値・コインを消してしまう。
+		if (typeof dexHpBonus !== "undefined") dexHpBonus = Math.max(0, numOr(data.dexHpBonus, 0));
+		if (typeof dexAtkBonus !== "undefined") dexAtkBonus = Math.max(0, numOr(data.dexAtkBonus, 0));
+		if (typeof dexSpeedBonusMult !== "undefined") dexSpeedBonusMult = typeof data.dexSpeedBonusMult === "number" && Number.isFinite(data.dexSpeedBonusMult) && data.dexSpeedBonusMult > 0 ? data.dexSpeedBonusMult : 1;
+		if (typeof dexExpBonusMult !== "undefined") dexExpBonusMult = typeof data.dexExpBonusMult === "number" && Number.isFinite(data.dexExpBonusMult) && data.dexExpBonusMult > 0 ? data.dexExpBonusMult : 1;
+		if (typeof dexCoinBonusMult !== "undefined") dexCoinBonusMult = typeof data.dexCoinBonusMult === "number" && Number.isFinite(data.dexCoinBonusMult) && data.dexCoinBonusMult > 0 ? data.dexCoinBonusMult : 1;
+		// 2026/12/08 追加(全図鑑達成報酬): 達成日は YYYY-MM-DD 形式の文字列だけ受け入れる
+		if (typeof dexCompletedAt !== "undefined") dexCompletedAt = typeof data.dexCompletedAt === "string" && /^\d{4}-\d{2}-\d{2}$/.test(data.dexCompletedAt) ? data.dexCompletedAt : null;
+		// 2026/12/09 追加(家具の効果): 反映済みの家具ボーナス合計を先に戻す。
+		// このあとの飾りの作り直し(rebuildIslandDecorationsFromState)で配置状態と合わせ直すため、
+		// ここで戻しておかないと、セーブ済みステータスへ二重に足してしまう。旧セーブは0。
+		if (typeof window.setDecorationBonusApplied === "function") {
+			window.setDecorationBonusApplied(Math.max(0, numOr(data.decoHpBonusApplied, 0)), Math.max(0, numOr(data.decoAtkBonusApplied, 0)), Math.max(0, numOr(data.decoMpBonusApplied, 0)));
+		}
+		// --- EXステージ(証の祭壇)の解放/クリア状況 (2026/08/10 追加) ---
+		// 旧セーブデータ(このデータが無い)や、EX_STAGESの数が増減した場合にも安全なように、
+		// 常にEX_STAGESの長さぶんだけ生成し、保存データがあればその分だけ上書きする形にする。
+		if (typeof EX_STAGES !== "undefined") {
+			exStageState = EX_STAGES.map((_, i) => {
+				const saved = Array.isArray(data.exStageState) ? data.exStageState[i] : null;
+				return {
+					unlocked: !!(saved && saved.unlocked),
+					cleared: !!(saved && saved.cleared)
+				};
+			});
+		}
+		// 2026/09/01 追加: STAGESの解放状況が上のdata.stages.forEach()で丸ごと入れ替わったため、
+		// 島の可動範囲フェーズ(境界岩・感謝の広場・桟橋の食い込み位置)も
+		// 現在のステージ進行に合わせて同期する。報酬付与はしない(syncIslandBoundaryVisualsのみ呼ぶ、
+		// refreshIslandBoundaryではないことに注意 — さもないと再ログインのたびにデコアイテムが増え続けてしまう)。
+		if (typeof window.syncIslandBoundaryVisuals === "function" && typeof getCurrentIslandRadius === "function") {
+			window.syncIslandBoundaryVisuals(getCurrentIslandRadius());
+		}
+		// 2026/12/04 追加(段階5): 船の見た目も、読み込んだ拡張レベルに合わせて同期する
+		// (syncIslandBoundaryVisuals と同じ考え方。船の段階は拡張レベルから導くので、
+		// セーブデータに新しい項目は足していない)。
+		if (typeof window.refreshBoatGrowth === "function") {
+			window.refreshBoatGrowth();
+		}
+		// --- どうぐ屋の消費アイテム所持数 (2026/08/10 追加) ---
+		// 2026/12/03 修正(第1周B): typeof だけだと NaN・負数が通る。NaN の薬は表示と
+		// 使用判定を壊すので、0以上の整数に収める(無ければ今の値・0のまま)。
+		if (typeof consumables !== "undefined") {
+			const c = data.consumables && typeof data.consumables === "object" && !Array.isArray(data.consumables) ? data.consumables : {};
+			const countOr = (v, fallback) => Math.max(0, Math.floor(numOr(v, fallback)));
+			consumables.potion = countOr(c.potion, consumables.potion);
+			consumables.revive = countOr(c.revive, consumables.revive);
+			consumables.catchInsurance = countOr(c.catchInsurance, consumables.catchInsurance);
+			// 2026/08/14 追加: MPのくすり。旧セーブデータには存在しないため、その場合は初期値(2個)のまま
+			consumables.mpPotion = countOr(c.mpPotion, consumables.mpPotion);
+			// 2026/10/02 追加: 上位のきずぐすり。旧セーブデータには存在しないため、その場合は0個のまま
+			consumables.potionM = countOr(c.potionM, 0);
+			consumables.potionL = countOr(c.potionL, 0);
+			consumables.potionMax = countOr(c.potionMax, 0);
+			consumables.reviveM = countOr(c.reviveM, 0);
+			consumables.reviveMax = countOr(c.reviveMax, 0);
+			// 2026/12/02 追加(ダイヤショップ刷新): けいけんブースト・あまい香り。旧セーブには無いので0のまま
+			consumables.expBoostBattles = countOr(c.expBoostBattles, 0);
+			consumables.sweetScent = countOr(c.sweetScent, 0);
+			// 2026/12/09 追加(店の品揃えパワーアップ): とくせいえさ・ゴールド系。旧セーブには無いので0のまま
+			consumables.premiumBait = countOr(c.premiumBait, 0);
+			consumables.expBoostGoldBattles = countOr(c.expBoostGoldBattles, 0);
+			consumables.catchInsuranceGold = countOr(c.catchInsuranceGold, 0);
+		}
+		// 2026/12/09 追加(店の品揃えパワーアップ): 新入荷を見た節目。旧セーブには無いので0のまま
+		if (typeof seenShopAssortmentTier !== "undefined") {
+			seenShopAssortmentTier = Math.max(0, Math.floor(numOr(data.seenShopAssortmentTier, 0)));
+		}
+		// --- 島のデコレーションモード (2026/09/01 追加) ---
+		// 旧セーブデータにはこれらのキーが無いため、その場合は初期値(全部0個・未設置)のまま。
+		// 2026/12/03 修正(第1周B): 中身も検証する。負数・NaN の所持数や、文字列でない設置先が
+		// 入ると、デコ画面の数え方が壊れる(配列が入ると Object.entries が番号キーになるため弾く)。
+		if (typeof decorationInventory !== "undefined") {
+			if (data.decorationInventory && typeof data.decorationInventory === "object" && !Array.isArray(data.decorationInventory)) {
+				const clean = {};
+				for (const [k, v] of Object.entries(data.decorationInventory)) {
+					if (k === "lookout") continue;
+					clean[k] = Math.max(0, Math.floor(numOr(v, 0)));
+				}
+				decorationInventory = clean;
+			}
+		}
+		if (typeof placedDecorations !== "undefined") {
+			if (data.placedDecorations && typeof data.placedDecorations === "object" && !Array.isArray(data.placedDecorations)) {
+				const clean = {};
+				for (const [k, v] of Object.entries(data.placedDecorations)) {
+					if (typeof v === "string" && v !== "lookout") clean[k] = v;
+				}
+				placedDecorations = clean;
+			}
+		}
+		// 2026/12/03 追加: じゆう配置と、スロット設置時の向き。旧セーブには無いので、
+		// その場合は空のまま(スポットの向きは従来どおり中心向きで表示される)。
+		// 壊れた記録(数値でない座標など)は読み込みの時点で取り除く。
+		if (typeof freeDecorations !== "undefined") {
+			freeDecorations = Array.isArray(data.freeDecorations) ? data.freeDecorations.filter((rec) => rec && typeof rec.id === "string" && typeof rec.itemKey === "string" && rec.itemKey !== "lookout" && Number.isFinite(rec.x) && Number.isFinite(rec.z)).map((rec) => ({
+				id: rec.id,
+				itemKey: rec.itemKey,
+				x: rec.x,
+				z: rec.z,
+				rotation: Number.isFinite(rec.rotation) ? rec.rotation : 0
+			})) : [];
+		}
+		if (typeof placedDecorationRotations !== "undefined") {
+			// 2026/12/03 修正(第1周B): 向きは有限な数値だけを拾う(NaN の向きは描画を壊す)。
+			if (data.placedDecorationRotations && typeof data.placedDecorationRotations === "object" && !Array.isArray(data.placedDecorationRotations)) {
+				const clean = {};
+				for (const [k, v] of Object.entries(data.placedDecorationRotations)) {
+					if (typeof v === "number" && Number.isFinite(v)) clean[k] = v;
+				}
+				placedDecorationRotations = clean;
+			} else {
+				placedDecorationRotations = {};
+			}
+		}
+		// ロードでスロットの設置状況が丸ごと入れ替わったので、島シーン上のマーカー/プロップも作り直す
+		if (typeof window.rebuildIslandDecorationsFromState === "function") window.rebuildIslandDecorationsFromState();
+		if (typeof window.restoreIslandMovableDecorationSaveState === "function") {
+			window.restoreIslandMovableDecorationSaveState(data.islandMovableDecorations);
+		}
+		updateCurrencyUI();
+		updatePartyPanel();
+		// 2026/09/25 追加: 「おえかき小屋」ボタンの表示(使える/ロック中/使い切り)を、
+		// ロードしたストーリー進行(storyFlags/STAGES)に合わせて更新する。
+		if (typeof window.updateAllyDrawHutButtonLabel === "function") window.updateAllyDrawHutButtonLabel();
+		// 2026/08/06 追加: 「服」の装備状態(裸⇔着用)をフィールド上のプレイヤーモデルにも反映する
+		if (typeof window.refreshPlayerFieldModel === "function") window.refreshPlayerFieldModel();
+	} catch (err) {
+		// 2026/12/03 追加(バグ修正の弾・S2): 適用中に投げられた。半分だけ適用された状態のまま
+		// 島に入らせないよう、フラグを立てて false を返す。次回の読み込みは初期化からやり直す。
+		console.error("セーブデータの適用に失敗しました", err);
+		saveLoadFailed = true;
+		return false;
+	}
+	// 2026/12/03 追加(バグ修正の弾・S1): 読み込みに成功したので、セーブのブロックを解除する。
+	// (補償の saveGame() より先に解除する。解除が後だと、補償の保存がブロックされて
+	//  フラグだけメモリに残り、次回ロードで補償がもう一度走ってしまうため)
+	saveLoadFailed = false;
+	saveLoadFailedFutureVersion = false;
+	// 2026/12/10 追加: メモリがセーブの内容になったので、以後のセーブ書き込みを許可する
+	window.__kuutabiSaveStateLoaded = true;
+	// 2026/12/03 追加(バグ修正の弾・大2の救済): バグで届かなかった薬の報酬(claimed済みの
+	// スタンプ・マイルストーンの薬)を一度だけまとめて付与する。フラグを立ててすぐ保存し、
+	// 二度と配らないようにする。consumables・eventGarden はこの時点で復元済み。
+	// 2026/12/03 修正(第1周B): 補償の呼び出しを try/catch で囲む。補償側が投げても
+	// ロード自体は成功しているので、例外で死んでタイトルに戻れなくなるのを防ぐ。
+	potionCompensationGranted = !!data.potionCompensationGranted;
+	if (!potionCompensationGranted) {
+		try {
+			// 2026/12/07: オアシス削除に伴い、海賊マイルストーン薬の補償呼び出しは外した
+			// (対象の報酬自体が無くなったため)。フラグの読み書きだけ互換のため残す。
+			let compensated = false;
+			potionCompensationGranted = true;
+			if (compensated && typeof window.showToast === "function") showToast("不具合で届かなかった薬を お届けしました！");
+			if (typeof saveGame === "function") saveGame(false);
+		} catch (err) {
+			console.warn("薬の補償に失敗しました（ロード自体は成功）:", err);
+			potionCompensationGranted = true;
+		}
+	}
+	// 2026/12/09 追加(マイルストーン並び替え): 達成済み分を現行の並びへ換算してから
+	// 新規達成の判定を走らせる(換算は差分だけ反映するので通常は何も起きない)。
+	if (typeof window.reconcileDexBonuses === "function") window.reconcileDexBonuses();
+	// 2026/12/08 追加(全図鑑達成報酬): 旧セーブで既に集め切っていた場合に追いつくため、
+	// ロード後に図鑑マイルストーン・コンプリート判定を一度走らせる(未達成なら何も起きない)。
+	if (typeof window.checkDexMilestones === "function") window.checkDexMilestones();
+	// 2026/12/06 追加(おまつり削除): まつりの実りの換金があったら伝える(換金自体は migrateSaveData)。
+	if (festivalFruitConversionCoins > 0 && typeof window.showToast === "function") {
+		showToast(`まつりの実りは ${festivalFruitConversionCoins}コインに換金したよ`);
+	}
+	if (lookoutRemovalRefundCoins > 0 && typeof window.showToast === "function") {
+		showToast(`みはらし台は かたづけたよ。${lookoutRemovalRefundCoins}コインを もどしたよ`);
+	}
+	if (showMsg) showToast("セーブデータを よみこみました！");
+	return true;
+}
+/** セーブデータを削除する */
+function deleteSave() {
+	// 2026/12/03 追加(バグ修正の弾・S1): はじめから遊ぶときは、読み込み失敗のブロックも解除する。
+	saveLoadFailed = false;
+	saveLoadFailedFutureVersion = false;
+	// 2026/12/10 追加: 前のセーブの未知項目を新しい冒険へ持ち越さない
+	preservedUnknownSaveFields = {};
+	// 2026/12/10 追加: 新しい冒険のメモリ状態が正になるため、以後のセーブ書き込みを許可する
+	window.__kuutabiSaveStateLoaded = true;
+	festivalFruitsConverted = false;
+	festivalFruitConversionCoins = 0;
+	lookoutRemovalRefundCoins = 0;
+	// 2026/12/06 追加(ユーザーの指示): 新規開始時のコイン・ダイヤは0から。
+	// 定義側(island-scene.ts の var 初期値)も0だが、同じページで続きを読み込んだ後に
+	// はじめからを選ぶ経路でも前回の所持が残らないよう、ここで明示的に0へ戻す。
+	// 既存セーブの所持量には影響しない(ロード時はセーブの値で上書きされる)。
+	coins = 0;
+	diamonds = 0;
+	// 2026/12/08 追加(全図鑑達成報酬): 同じページではじめからを選んでも図鑑の達成状態を持ち越さない
+	if (typeof dexClaimedMilestones !== "undefined") dexClaimedMilestones = new Set();
+	if (typeof dexHpBonus !== "undefined") dexHpBonus = 0;
+	if (typeof dexAtkBonus !== "undefined") dexAtkBonus = 0;
+	if (typeof dexSpeedBonusMult !== "undefined") dexSpeedBonusMult = 1;
+	if (typeof dexExpBonusMult !== "undefined") dexExpBonusMult = 1;
+	if (typeof dexCoinBonusMult !== "undefined") dexCoinBonusMult = 1;
+	if (typeof dexCompletedAt !== "undefined") dexCompletedAt = null;
+	// 2026/12/09 追加(家具の効果): 新規開始で家具ボーナスの反映済み合計も持ち越さない
+	if (typeof window.resetDecorationBonusApplied === "function") window.resetDecorationBonusApplied();
+	if (typeof updateCurrencyUI === "function") updateCurrencyUI();
+	// 2026/12/07 追加: 船移動の発見済み港・海域解放のお知らせ済み海域も持ち越さない
+	if (typeof window.restoreSailingSaveState === "function") {
+		window.restoreSailingSaveState({});
+	}
+	// 2026/12/03 修正(小バグS11): バックアップと保存時刻も一緒に消す。
+	// 以前は本体だけ消していたため、削除後にバックアップが残り続けた。
+	try {
+		localStorage.removeItem(SAVE_KEY);
+	} catch (err) {}
+	try {
+		localStorage.removeItem(`${SAVE_KEY}_backup`);
+	} catch (err) {}
+	try {
+		localStorage.removeItem(`${SAVE_KEY}_savedAt`);
+	} catch (err) {}
+	// 2026/12/08 追加: クラウド側に旧セーブの控えが残ると、起動時の自動取り込みで
+	// 新しい冒険に旧記録が復活しかねないため、削除をクラウドセーブへ伝える
+	try {
+		const cs = window.CloudSave;
+		if (cs && typeof cs.onLocalSaveDeleted === "function") cs.onLocalSaveDeleted();
+	} catch (err) {}
+}
+/* ---------------------------------------------------------
+セーブボタン
+--------------------------------------------------------- */
+const btnSaveGame = document.getElementById("btn-save-game");
+updateSaveMeta();
+if (btnSaveGame) {
+	btnSaveGame.addEventListener("click", () => {
+		const button = btnSaveGame;
+		// ボタンは「ラベル+説明」の2段構造なので、完了表示はラベルだけを差し替える
+		const labelEl = button.querySelector(".menu-btn-label");
+		const original = (labelEl ? labelEl.textContent : button.textContent) || "セーブ";
+		const setLabel = (text) => {
+			if (labelEl) labelEl.textContent = text;
+			else button.textContent = text;
+		};
+		const saved = saveGame(true);
+		if (saved) {
+			setLabel("セーブ完了 ✓");
+			button.classList.add("save-complete");
+			window.setTimeout(() => {
+				setLabel(original);
+				button.classList.remove("save-complete");
+			}, 1400);
+		}
+	});
+}
+function restoreSaveContent(content, successMessage) {
+	try {
+		// 2026/12/04 修正(全面点検): 書き込む前に内容を検証する。以前は無検証で
+		// 「現在の本体をバックアップ欄へ退避→渡された内容を本体へ」の順だったため、
+		// 渡された内容が壊れていた場合に、良いバックアップまで壊れた本体で
+		// 上書きされて復元元が失われていた。壊れている場合は何も書き換えない。
+		let parsed = null;
+		try {
+			parsed = JSON.parse(content);
+		} catch (err) {
+			parsed = null;
+		}
+		// 2026/12/10 追加: 未来版セーブは壊れているわけではないので、更新案内を出す
+		if (parsed && typeof isFutureSaveVersion === "function" && isFutureSaveVersion(parsed)) {
+			showFutureSaveMessage();
+			return;
+		}
+		if (!parsed || !isValidSaveData(parsed)) {
+			showToast("セーブを 戻せませんでした……");
+			return;
+		}
+		const current = localStorage.getItem(SAVE_KEY);
+		if (current) localStorage.setItem(`${SAVE_KEY}_backup`, current);
+		localStorage.setItem(SAVE_KEY, content);
+		localStorage.setItem(`${SAVE_KEY}_savedAt`, String(Date.now()));
+		if (loadGame(true)) {
+			// 2026/12/10 追加(セーブ上書き経路の横展開点検): 意図的な置き換えで
+			// メモリも置き換え済みになったため、取り込みガードの前提(古い状態の
+			// 保持)が消える。クラウド側へ伝えてガードを解き、通常の同期(競合時は
+			// 409で選択画面)に回す。伝えないとガード検証が「進行が後退した書き戻し」
+			// とみなしてサーバーのセーブへ戻し、読み込んだ内容が黙って取り消される。
+			try {
+				const cs = window.CloudSave;
+				if (cs && typeof cs.onLocalSaveReplaced === "function") cs.onLocalSaveReplaced(content);
+			} catch (err) {}
+			updateSaveMeta();
+			showToast(successMessage);
+			if (typeof renderPartyRoster === "function") renderPartyRoster();
+			if (typeof renderBoxRoster === "function") renderBoxRoster();
+			if (typeof updateCurrencyUI === "function") updateCurrencyUI();
+			// 2026/12/09 追加(全図鑑達成報酬): 復元は島の再入場を伴わないため、
+			// 達成済みセーブを復元してもお祝いシーンが次の島入場まで出なかった。
+			// ここで一度だけ判定を走らせる(静かなタイミングまで待つ仕組みは向こう側にある)。
+			if (typeof window.checkDexCompleteCelebration === "function") window.checkDexCompleteCelebration();
+			// 2026/12/09 追加: 読み込み直後に画面側の出し分けも合わせる。
+			// タイトル表示中は「つづきから」の有無、島表示中はステージ一覧の解放状態などを再描画する。
+			if (typeof window.refreshTitleSaveButtons === "function") window.refreshTitleSaveButtons();
+			if (typeof window.refreshIslandAfterSaveRestore === "function") window.refreshIslandAfterSaveRestore();
+		} else {
+			showToast("セーブを 戻せませんでした……");
+		}
+	} catch (err) {
+		console.error("セーブ復元に失敗しました", err);
+		showToast("セーブを 戻せませんでした……");
+	}
+}
+// 2026/12/09 変更: 島メニューの「直前に戻す」入口は廃止した(ユーザー決定)。
+// 直前セーブの控え(_backup スロット)自体は内部の安全策として残し、
+// セーブが読めないときのバックアップ復旧案内(tryRestoreSaveBackup)で使う。
+function updateSaveMeta() {
+	const el = document.getElementById("save-meta");
+	if (!el) return;
+	const savedAt = Number(localStorage.getItem(`${SAVE_KEY}_savedAt`) || 0);
+	if (!savedAt) {
+		el.textContent = "";
+		return;
+	}
+	const d = new Date(savedAt);
+	const now = new Date();
+	const sameDay = d.getFullYear() === now.getFullYear() && d.getMonth() === now.getMonth() && d.getDate() === now.getDate();
+	const time = d.toLocaleTimeString("ja-JP", {
+		hour: "2-digit",
+		minute: "2-digit"
+	});
+	el.textContent = sameDay ? `最終セーブ ${time}` : `最終セーブ ${d.getMonth() + 1}/${d.getDate()} ${time}`;
+}
+/* ---------------------------------------------------------
+セーブデータのエクスポート / インポート (ファイル入出力)
+--------------------------------------------------------- */
+function exportSaveToFile() {
+	try {
+		saveGame(false);
+		const raw = localStorage.getItem(SAVE_KEY);
+		if (!raw) {
+			showToast("書き出せるセーブデータがありません");
+			return;
+		}
+		const blob = new Blob([raw], { type: "application/json" });
+		const url = URL.createObjectURL(blob);
+		const a = document.createElement("a");
+		const now = new Date();
+		const timestamp = `${now.getFullYear()}${String(now.getMonth() + 1).padStart(2, "0")}${String(now.getDate()).padStart(2, "0")}-${String(now.getHours()).padStart(2, "0")}${String(now.getMinutes()).padStart(2, "0")}`;
+		a.href = url;
+		a.download = `rpggame-save-${timestamp}.json`;
+		document.body.appendChild(a);
+		a.click();
+		document.body.removeChild(a);
+		URL.revokeObjectURL(url);
+		showToast("セーブファイルを書き出しました！");
+	} catch (err) {
+		console.error("エクスポートに失敗しました", err);
+		showToast("ファイルの書き出しに しっぱいしました");
+	}
+}
+function importSaveFromFile(file) {
+	// 2026/12/09 追加: ファイル選択直後から読み込み中を表示する(確認ダイアログの前で一旦消す)
+	if (typeof window.showLoadingOverlay === "function") window.showLoadingOverlay("読み込み中……");
+	const reader = new FileReader();
+	reader.onload = (e) => {
+		try {
+			const content = e.target?.result;
+			if (typeof content !== "string") {
+				showToast("ファイルの読み込みに しっぱいしました");
+				return;
+			}
+			const data = JSON.parse(content);
+			// 2026/12/10 追加: 未来版セーブは形式エラーではなく更新案内を出す
+			if (typeof isFutureSaveVersion === "function" && isFutureSaveVersion(data)) {
+				showFutureSaveMessage();
+				return;
+			}
+			// 基本的な構造チェック (2026/12/03 修正(バグ修正の弾・S2): isValidSaveData で強くする。
+			// 旧チェックは「trainer・party・coins・version のどれか1つ」だけで、型の違うデータも通っていた)
+			if (!isValidSaveData(data)) {
+				showToast("セーブデータの形式が正しくありません");
+				return;
+			}
+			if (typeof window.hideLoadingOverlay === "function") window.hideLoadingOverlay();
+			openConfirmDialog({
+				id: "restore-import",
+				message: "選択したセーブデータを読み込みますか？\n現在の進行状況は置き換えられます。",
+				yesLabel: "読み込む",
+				noLabel: "やめる",
+				initialFocus: "no",
+				keyboardFollowsFocus: true,
+				onYes: () => {
+					const run = () => restoreSaveContent(content, "ファイルから読み込みました！");
+					if (typeof window.withLoadingOverlay === "function") void window.withLoadingOverlay("読み込み中……", run);
+					else run();
+				}
+			});
+		} catch (err) {
+			console.error("インポートエラー", err);
+			showToast("有効なJSONセーブデータではありません");
+		} finally {
+			if (typeof window.hideLoadingOverlay === "function") window.hideLoadingOverlay();
+		}
+	};
+	reader.readAsText(file);
+}
+const btnExportSave = document.getElementById("btn-export-save");
+const btnImportSaveTrigger = document.getElementById("btn-import-save-trigger");
+const inputImportSave = document.getElementById("input-import-save");
+btnExportSave?.addEventListener("click", () => {
+	exportSaveToFile();
+});
+btnImportSaveTrigger?.addEventListener("click", () => {
+	inputImportSave?.click();
+});
+inputImportSave?.addEventListener("change", () => {
+	const file = inputImportSave.files?.[0];
+	if (file) {
+		importSaveFromFile(file);
+		inputImportSave.value = "";
+	}
+});
+/* ---------------------------------------------------------
+離脱時オートセーブ
+(起動時の自動ロードは 2026/07/26 追加のタイトル画面が
+「つづきから」ボタンで明示的に行うようになったため、ここでは行わない)
+--------------------------------------------------------- */
+window.addEventListener("beforeunload", () => {
+	saveGame(false);
+});

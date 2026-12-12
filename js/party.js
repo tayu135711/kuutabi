@@ -1,0 +1,2516 @@
+/* ---- トレーナー (プレイヤー本体のステータス) ---- */
+// 2026/09/09 修正: 「主人公・なかま側を強くしてやさしめに」との方針を受け、
+// 初期HP40→50(+25%)、初期ATK7→9(+約28%)に引き上げ。ステージ1ボス戦の
+// 事故率をさらに下げる狙い(ボス側の調整と合わせて両面から緩和)。
+const TRAINER = {
+	name: "あなた",
+	appearance: "short",
+	gender: "boy",
+	skin: "e",
+	form: "human",
+	formColor: 0,
+	color: 3108816,
+	hp: 50,
+	maxHp: 50,
+	atk: 9,
+	isTrainer: true,
+	element: "light",
+	skillProfile: {
+		role: "attack",
+		name: "ゆうきの一撃",
+		dmgMult: 1.3,
+		mpCost: 8,
+		effectElement: "light",
+		motion: "slash",
+		desc: "てき1体に 光のこうげき"
+	},
+	level: 1,
+	exp: 0,
+	rarity: 1,
+	equips: {
+		頭: null,
+		服: null,
+		足: null
+	},
+	// MP (2026/07/27 追加: とくぎ使用に必要)
+	mp: typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30,
+	maxMp: typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30
+};
+/**
+* タケオを恒久的な仲間として party に加える (2026/08/02 追加、2026/08/03 復元)
+* buildTakeoGuestFighter()(ステージ4ゲスト参戦用の一時メンバー)と同じ、パーティ平均に
+* 合わせたステータス計算を流用するが、isGuestNPCは付けない(自動攻撃ではなく普通に操作できるように)。
+* タケオはFRESHNESS_TABLEに登録されていないため、この時点でも鮮度・食中毒システムの対象外のまま
+* = 「腐らない」がそのまま彼の個性として活きる。
+*/
+function recruitTakeoPermanently() {
+	const fighters = [TRAINER, ...party];
+	const avgLevel = Math.max(1, Math.round(fighters.reduce((s, f) => s + (f.level || 1), 0) / fighters.length));
+	const avgMaxHp = Math.max(20, Math.round(fighters.reduce((s, f) => s + f.maxHp, 0) / fighters.length));
+	const avgAtk = Math.max(3, Math.round(fighters.reduce((s, f) => s + f.atk, 0) / fighters.length));
+	const fighter = {
+		name: "タケオ",
+		isTrainer: false,
+		isTakeoAlly: true,
+		element: "light",
+		skillProfile: {
+			role: "attack",
+			name: "一本釣りスラッシュ",
+			dmgMult: 1.35,
+			mpCost: 9,
+			effectElement: "light",
+			motion: "slash",
+			desc: "釣り竿でてき1体を ひきよせて 斬りつける"
+		},
+		typeRef: {
+			name: "タケオ",
+			build: typeof buildTakeoNPC === "function" ? buildTakeoNPC : buildTrainerModel
+		},
+		level: avgLevel,
+		exp: 0,
+		hp: avgMaxHp,
+		maxHp: avgMaxHp,
+		atk: avgAtk,
+		// 2026/09/03 仕様決定: 「島の仲間たち」(タケオ/スイートポテト)はレア度★4固定。
+		// ENEMY_TYPES側のcaptureRarityTier:'ally'は捕獲モンスター専用の経路で、
+		// タケオ/スイートポテトはストーリー加入(この関数)なので対象外。ここで直接指定する。
+		rarity: 4,
+		equips: {
+			頭: null,
+			服: null,
+			足: null
+		},
+		mp: mpMaxForLevel(avgLevel),
+		maxMp: mpMaxForLevel(avgLevel)
+	};
+	if (party.length < MAX_PARTY) {
+		party.push(fighter);
+	} else if (typeof box !== "undefined") {
+		// パーティが満員なら、いったんボックス(冷蔵庫)へ。タケオは腐らないので保管しておいても問題ない
+		box.push(fighter);
+	}
+	return fighter;
+}
+window.recruitTakeoPermanently = recruitTakeoPermanently;
+/* ---------------------------------------------------------
+スイートポテト (ステージ13の操作可能ゲスト → クリア後に正式加入)
+--------------------------------------------------------- */
+let sweetPotatoGuestActive = false;
+let sweetPotatoFighter = null;
+function buildSweetPotatoGuestFighter() {
+	const fighters = [TRAINER, ...party];
+	const avgLevel = Math.max(1, Math.round(fighters.reduce((s, f) => s + (f.level || 1), 0) / fighters.length));
+	const avgMaxHp = Math.max(28, Math.round(fighters.reduce((s, f) => s + f.maxHp, 0) / fighters.length));
+	const avgAtk = Math.max(5, Math.round(fighters.reduce((s, f) => s + f.atk, 0) / fighters.length));
+	return {
+		name: "スイートポテト",
+		isTrainer: false,
+		isSweetPotatoAlly: true,
+		element: "water",
+		typeRef: {
+			name: "スイートポテト",
+			build: buildSweetPotatoNPC,
+			skillProfile: {
+				role: "buff",
+				name: "みんな応援！",
+				effectElement: "light",
+				atkBuffMult: 1.25,
+				critBuffPct: .25,
+				buffTurns: 3,
+				mpCost: 10,
+				desc: "みかた全員の こうげきりょくと 会心率を 3ターン上げる"
+			}
+		},
+		level: avgLevel,
+		exp: 0,
+		hp: avgMaxHp + 8,
+		maxHp: avgMaxHp + 8,
+		// 2026/09/03 仕様決定: タケオと同じ「島の仲間たち」扱いでレア度★4固定(旧★2から変更)
+		atk: avgAtk + 2,
+		rarity: 4,
+		mp: mpMaxForLevel(avgLevel),
+		maxMp: mpMaxForLevel(avgLevel),
+		equips: {
+			頭: null,
+			服: null,
+			足: null
+		}
+	};
+}
+function recruitSweetPotatoPermanently() {
+	if (party.some((f) => f.isSweetPotatoAlly)) return party.find((f) => f.isSweetPotatoAlly);
+	const guest = sweetPotatoFighter;
+	const fighter = guest ? {
+		...guest,
+		isSweetPotatoAlly: true
+	} : buildSweetPotatoGuestFighter();
+	delete fighter.isGuestNPC;
+	fighter.hp = fighter.maxHp;
+	fighter.mp = fighter.maxMp;
+	if (party.length < MAX_PARTY) {
+		party.push(fighter);
+		if (fighter.typeRef) addFieldFollower(fighter.typeRef, fighter);
+	} else if (typeof box !== "undefined") {
+		box.push(fighter);
+	}
+	if (typeof updatePartyPanel === "function") updatePartyPanel();
+	if (typeof saveGame === "function") saveGame(false);
+	return fighter;
+}
+window.recruitSweetPotatoPermanently = recruitSweetPotatoPermanently;
+/**
+* お絵かきイベント(character-draw.ts、タケオが港でプレイヤーに「はじめての仲間」を
+* 描かせるイベント)で完成したFighterを、正式にパーティへ加入させる。(2026/09/25 追加)
+* ステータス・typeRef(3Dモデル)の組み立てはcharacter-draw.ts側で完了させた状態の
+* Fighterを受け取り、ここでは他のstory加入系(recruitTakeoPermanently等)と同じ
+* 「パーティ/ボックスへの反映」だけを担当する。
+*/
+function recruitDrawnAllyPermanently(fighter) {
+	if (party.length < MAX_PARTY) {
+		party.push(fighter);
+		if (fighter.typeRef) addFieldFollower(fighter.typeRef, fighter);
+	} else if (typeof box !== "undefined") {
+		// 通常は起こらない(お絵かきイベントは港到着直後=パーティが空の状態でしか発生しない)が、
+		// 念のため満員時はボックスへ。
+		box.push(fighter);
+	}
+	if (typeof updatePartyPanel === "function") updatePartyPanel();
+	if (typeof saveGame === "function") saveGame(false);
+}
+window.recruitDrawnAllyPermanently = recruitDrawnAllyPermanently;
+/** 捕獲した仲間のリスト (最大 MAX_PARTY 体) */
+const party = [];
+/**
+* ステージ4のボス戦限定で、タケオが一時的にゲスト参戦する (2026/07/28 追加)
+* プレイヤーは操作せず、毎ターン自動で通常こうげきを行う。
+* 強さは戦闘開始時点のパーティ平均に合わせて都度計算するため、
+* 「タケオ=主人公パーティと同等」の力関係がどのタイミングでも保たれる。
+*/
+let takeoGuestActive = false;
+let takeoFighter = null;
+function buildTakeoGuestFighter(opts = {}) {
+	const fighters = [TRAINER, ...party];
+	const avgLevel = Math.max(1, Math.round(fighters.reduce((s, f) => s + (f.level || 1), 0) / fighters.length));
+	const avgMaxHp = Math.max(20, Math.round(fighters.reduce((s, f) => s + f.maxHp, 0) / fighters.length));
+	const avgAtk = Math.max(3, Math.round(fighters.reduce((s, f) => s + f.atk, 0) / fighters.length));
+	return {
+		name: "タケオ",
+		isTrainer: false,
+		isGuestNPC: true,
+		// 2026/12/10 追加(ステージ12): 支援役のときはおべんとう回復ととくぎも使う。
+		// とくぎは恒久仲間のタケオと同じ「一本釣りスラッシュ」。
+		guestSupport: !!opts.support,
+		skillProfile: opts.support ? {
+			role: "attack",
+			name: "一本釣りスラッシュ",
+			dmgMult: 1.35,
+			mpCost: 9,
+			effectElement: "light",
+			motion: "slash",
+			desc: "釣り竿でてき1体を ひきよせて 斬りつける"
+		} : undefined,
+		element: "light",
+		typeRef: {
+			name: "タケオ",
+			build: typeof buildTakeoNPC === "function" ? buildTakeoNPC : buildTrainerModel
+		},
+		level: avgLevel,
+		exp: 0,
+		hp: avgMaxHp,
+		maxHp: avgMaxHp,
+		atk: avgAtk,
+		mp: mpMaxForLevel(avgLevel),
+		maxMp: mpMaxForLevel(avgLevel),
+		equips: {
+			頭: null,
+			服: null,
+			足: null
+		}
+	};
+}
+/**
+* ボックス (2026/07/24 追加)
+* パーティ上限(MAX_PARTY)を超えて捕獲した仲間や、任意に预けた仲間を保管する場所。
+* ボックス内の仲間はフィールド追従モデルを持たず、経験値も獲得しない。
+* 2026/08/09 修正: 「冷蔵庫だから完全に劣化しない」ではなく、FRIDGE_DECAY_MULT倍の
+* スロー劣化が進む(freshness.jsのtickFreshness参照)。完全停止ではない点に注意。
+*/
+const box = [];
+/**
+* 仲間をパーティからボックスへ移動する(トレーナー本体は対象外)
+* @param fighter - party配列内の要素
+* @returns 成功したらtrue
+*/
+function moveToBox(fighter) {
+	const idx = party.indexOf(fighter);
+	if (idx === -1 || fighter.isTrainer) return false;
+	// 冷蔵庫(ボックス)に预ける瞬間までのパーティ内劣化ぶんを確定させる。
+	// 2026/08/09 修正: 预けた後も止まるわけではなく、以後はFRIDGE_DECAY_MULT倍のスロー劣化に切り替わる
+	if (typeof tickFreshness === "function") tickFreshness(fighter);
+	party.splice(idx, 1);
+	box.push(fighter);
+	const model = fieldPartyModels[idx];
+	if (model) {
+		scene.remove(model);
+		model.traverse((o) => {
+			if (o.geometry) o.geometry.dispose();
+			if (o.material) {
+				(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+			}
+		});
+	}
+	fieldPartyModels.splice(idx, 1);
+	updatePartyPanel();
+	return true;
+}
+/**
+* 仲間をボックスからパーティへ呼び出す
+* @param fighter - box配列内の要素
+* @returns 成功したらtrue(パーティが上限のときはfalse)
+*/
+function moveToParty(fighter) {
+	if (party.length >= MAX_PARTY) return false;
+	const idx = box.indexOf(fighter);
+	if (idx === -1) return false;
+	// 冷蔵庫内でのスロー劣化ぶんを、パーティへ戻す直前に確定させる (2026/08/09 修正)
+	if (typeof tickFreshness === "function") tickFreshness(fighter);
+	box.splice(idx, 1);
+	party.push(fighter);
+	// パーティに戻した瞬間から通常速度(ステージ7ならさらに加速)の劣化が始まる
+	if (typeof fighter.freshnessElapsedMs === "number") fighter.lastFreshnessTick = Date.now();
+	if (fighter.typeRef) addFieldFollower(fighter.typeRef, fighter);
+	updatePartyPanel();
+	return true;
+}
+/**
+* フィールドでプレイヤーの後ろを追従する仲間の3Dモデルリスト
+* party と同じ順番で対応している
+*/
+const fieldPartyModels = [];
+/** トレーナー + パーティ全員をまとめて返す */
+function getAllFighters() {
+	// 2026/12/08 追加(協力戦闘統合): 協力ボス戦のあいだだけ、協力戦闘用の
+	// Fighter配列(実パーティのクローン＋他プレイヤーの再現)を返す。
+	// 実パーティのHP/MP/アイテムには一切触れない。戦闘終了で必ず外れる
+	// (coop-battle.ts が window.coopBattleFighters を設定・解除する)。
+	const coopFighters = typeof window !== "undefined" ? window.coopBattleFighters : null;
+	if (Array.isArray(coopFighters) && coopFighters.length > 0) {
+		return coopFighters.slice();
+	}
+	// 2026/12/09 追加(アリーナ対称化): みんなと対戦では、相手の登録編成に
+	// 主人公がいれば主人公入り4対4、いない旧登録とは仲間だけの3対3で戦う。
+	// online-hub が戦闘開始時に編成を設定し、終了時に必ず外す。
+	const arenaFighters = typeof window !== "undefined" ? window.arenaBattleFighters : null;
+	if (Array.isArray(arenaFighters) && arenaFighters.length > 0) {
+		return arenaFighters.slice();
+	}
+	const fighters = [TRAINER, ...party];
+	if (typeof takeoGuestActive !== "undefined" && takeoGuestActive && takeoFighter) {
+		fighters.push(takeoFighter);
+	}
+	if (typeof sweetPotatoGuestActive !== "undefined" && sweetPotatoGuestActive && sweetPotatoFighter) {
+		fighters.push(sweetPotatoFighter);
+	}
+	return fighters;
+}
+/**
+* 全滅判定に使う「本来のパーティ」だけを返す (2026/07/28 追加)
+* タケオのようなゲストNPCは、本人が生きているだけでは全滅を防げないようにするため、
+* getAllFighters()とは別に用意している。
+*/
+function getPlayerFighters() {
+	// アリーナ戦闘中は実際の戦闘編成(4対4なら主人公入り、旧登録相手なら仲間だけ)が全滅判定の対象
+	const arenaFighters = typeof window !== "undefined" ? window.arenaBattleFighters : null;
+	if (Array.isArray(arenaFighters) && arenaFighters.length > 0) {
+		return arenaFighters.slice();
+	}
+	return [TRAINER, ...party];
+}
+/**
+* 戦闘中のレベルアップ演出用: このバトル中に発生したレベルアップをキャラごとに
+* 集計しておくキュー (2026/08/03 追加)。同じキャラが1戦闘中に複数回レベルアップ・
+* 経験値を得ても、キャラ1人につき1枚のカードにまとめて表示するための下準備。
+* actuallyStartBattle() でバトル開始のたびにリセットする。
+*/
+let levelUpResultsQueue = [];
+/**
+* 捕獲で「はじめて捕まえた」種族が出たときの図鑑新規登録演出キュー (2026/08/06 追加)。
+* 以前は捕獲直後に即タイマーでポップアップしていたため、同じタイミングで
+* レベルアップ演出画面とかぶって同時に表示されてしまうことがあった。
+* いったんここに溜めておき、バトル終了シーケンスで「図鑑登録→レベルアップ」の
+* 順に1つずつ出すようにする (showPostBattlePopups 参照)。
+*/
+let pendingDexNewRegistrations = [];
+/**
+* 2026/10/08 追加: そのレベルでの最大MP(config.tsのcalcMaxMpのラッパー。
+* テストなどconfig.tsを読み込まない環境でも落ちないよう、無ければ基準値にフォールバックする)
+*/
+function mpMaxForLevel(level) {
+	if (typeof calcMaxMp === "function") return calcMaxMp(level);
+	return typeof SKILL_MP_MAX !== "undefined" ? SKILL_MP_MAX : 30;
+}
+/**
+* 2026/10/08 追加: セーブデータからMPを復元する。旧セーブ(最大MPが固定30のまま)でも、
+* 現在のレベルに見合った最大MPまで引き上げ、増えたぶんは現在MPにも足す(読み込みで損をしない)。
+*/
+function resolveMpForLevel(savedMp, savedMaxMp, level) {
+	// 2026/12/03 修正(第1周B): NaN の最大MP・現在MPがそのまま通ると、Math.max/Math.min が
+	// NaN を返して MP が NaN になる(表示・とくぎ使用が壊れる)。有限な数値だけを使い、
+	// 現在MPは 0〜最大MP に収める。レベルも 1〜MAX_LEVEL に収める。
+	const safeLevel = Math.max(1, Math.min(typeof MAX_LEVEL === "number" && Number.isFinite(MAX_LEVEL) ? MAX_LEVEL : 100, Math.floor(Number(level) || 1)));
+	const target = mpMaxForLevel(safeLevel);
+	const baseMax = typeof savedMaxMp === "number" && Number.isFinite(savedMaxMp) ? Math.max(1, Math.floor(savedMaxMp)) : target;
+	const maxMp = Math.max(baseMax, target);
+	const baseMp = typeof savedMp === "number" && Number.isFinite(savedMp) ? savedMp : baseMax;
+	return {
+		mp: Math.max(0, Math.min(maxMp, baseMp + (maxMp - baseMax))),
+		maxMp
+	};
+}
+/** 経験値獲得とレベルアップ処理 */
+function gainExp(fighter, amount) {
+	if (!fighter.level || fighter.level >= MAX_LEVEL) return;
+	// 食中毒システム (2026/08/01 追加): 発動中のステージはコイン・経験値が減る
+	if (typeof window.foodPoisonRewardMult === "number") amount = Math.round(amount * window.foodPoisonRewardMult);
+	fighter.exp += amount;
+	const startLevel = fighter.level;
+	const hpBeforeLevel = fighter.maxHp;
+	const atkBeforeLevel = fighter.atk;
+	const mpBeforeLevel = fighter.maxMp;
+	let hpGrowTotal = 0, atkGrowTotal = 0;
+	let leveledUp = false;
+	const maxMpBefore = fighter.maxMp;
+	while (fighter.exp >= calcNextExp(fighter.level) && fighter.level < MAX_LEVEL) {
+		fighter.exp -= calcNextExp(fighter.level);
+		fighter.level++;
+		leveledUp = true;
+		// ステータス上昇
+		const hpGrow = Math.floor(Math.random() * 3) + 3;
+		const atkGrow = Math.floor(Math.random() * 2) + 1;
+		fighter.maxHp += hpGrow;
+		fighter.atk += atkGrow;
+		fighter.hp = fighter.maxHp;
+		hpGrowTotal += hpGrow;
+		atkGrowTotal += atkGrow;
+	}
+	// 2026/10/08 追加: 最大MPもレベルで伸ばす。増えたぶんは現在MPにも足す(全回復はしない:
+	// MPは「使うたびに減り、回復地点でしか戻らない」資源という設計を保つため)。
+	let mpGrowTotal = 0;
+	if (leveledUp && typeof maxMpBefore === "number") {
+		// 2026/10/15 追加: 主人公は、食べた仲間で増えたMP(eatenBonus.mp)を土台に足したまま伸ばす
+		const eatenMp = fighter.isTrainer && typeof eatenBonus !== "undefined" ? eatenBonus.mp : 0;
+		// 2026/12/09 修正(プレゼント育成の横展開): 新鮮な魚で育てた最大MP(presentBonusMp)も
+		// 土台に足したまま伸ばす。足さないと、レベルの土台が育成分を超えた時点で
+		// 育てたMPがレベルアップの再計算で消えてしまう(eatenMp と同じ扱い)。
+		const presentMp = typeof fighter.presentBonusMp === "number" && Number.isFinite(fighter.presentBonusMp) ? Math.max(0, fighter.presentBonusMp) : 0;
+		const newMaxMp = mpMaxForLevel(fighter.level) + eatenMp + presentMp;
+		if (newMaxMp > maxMpBefore) {
+			mpGrowTotal = newMaxMp - maxMpBefore;
+			fighter.maxMp = newMaxMp;
+			fighter.mp = Math.min(newMaxMp, (fighter.mp || 0) + mpGrowTotal);
+		}
+	}
+	if (leveledUp) {
+		// 2026/12/06 追加: 図鑑「設定」の解放導出用に、種族別の最高到達レベルを残す
+		// (育てた個体を手放しても解放が閉じ直さないようにするため。対象外の名前は無視される)
+		if (typeof recordLoreMaxLevel === "function") {
+			recordLoreMaxLevel(fighter.typeRef ? fighter.typeRef.name : null, fighter.level);
+		}
+		showToast(`${escapeHtml(fighter.name)} は レベル ${fighter.level} にあがった！`);
+		if (typeof SFX !== "undefined") SFX.levelUp?.();
+		if (typeof log === "function" && document.getElementById("battle-overlay")?.style.display === "flex") {
+			log(`<span style="color:var(--gold); font-weight:bold;">${escapeHtml(fighter.name)} は レベル ${fighter.level} にあがった！</span>`);
+		}
+		// レベルアップ演出画面に載せる集計エントリ (キャラ1人につき1件、無ければ新規作成)
+		let luEntry = levelUpResultsQueue.find((r) => r.fighter === fighter);
+		if (!luEntry) {
+			luEntry = {
+				fighter,
+				startLevel,
+				hpGrow: 0,
+				atkGrow: 0,
+				mpGrow: 0,
+				evolved: false,
+				rarityUp: false,
+				newRarity: null,
+				skillUnlocked: false,
+				hpBefore: hpBeforeLevel,
+				hpAfter: fighter.maxHp,
+				atkBefore: atkBeforeLevel,
+				atkAfter: fighter.atk,
+				mpBefore: mpBeforeLevel,
+				mpAfter: fighter.maxMp
+			};
+			levelUpResultsQueue.push(luEntry);
+		}
+		luEntry.hpGrow += hpGrowTotal;
+		luEntry.atkGrow += atkGrowTotal;
+		luEntry.mpGrow += mpGrowTotal;
+		luEntry.hpAfter = fighter.maxHp;
+		luEntry.atkAfter = fighter.atk;
+		luEntry.mpAfter = fighter.maxMp;
+		// 2026/12/04 修正(実機報告・表示バグ): 以前は before に luEntry(戦闘全体の累計エントリ)の
+		// 「この戦闘で最初にレベルアップした時点」の値を使い、gain には今回の gainExp 呼び出しで
+		// 増えた分だけを渡していたため、1戦闘中に2回以上に分かれてレベルアップすると
+		// 「67 → 76 +3」のように、矢印前後の差(+9)と +表示(+3)が食い違って見えた。
+		// この演出は「いま起きたレベルアップ」を見せるものなので、今回の呼び出しの前後値と
+		// 今回の増加分でそろえる(戦闘全体の累計は、リザルト画面が luEntry で別途表示する)。
+		showStatChangeOverlay(`${escapeHtml(fighter.name)} が レベルアップ！`, [
+			{
+				label: "最大HP",
+				before: hpBeforeLevel,
+				after: fighter.maxHp,
+				gain: hpGrowTotal
+			},
+			{
+				label: "こうげき",
+				before: atkBeforeLevel,
+				after: fighter.atk,
+				gain: atkGrowTotal
+			},
+			...mpGrowTotal > 0 ? [{
+				label: "最大MP",
+				before: mpBeforeLevel,
+				after: fighter.maxMp,
+				gain: mpGrowTotal
+			}] : []
+		], "level");
+		// 2026/08/03 追加(2026/08/04 再復元): とくぎ解放(Lv到達)の検出。レベルアップ演出画面に専用バッジを出す
+		if (typeof SKILL_UNLOCK_LEVEL === "number" && startLevel < SKILL_UNLOCK_LEVEL && fighter.level >= SKILL_UNLOCK_LEVEL) {
+			luEntry.skillUnlocked = true;
+		}
+		// 主人公のレアリティ成長
+		if (fighter.isTrainer) {
+			const targetRarity = Math.min(5, Math.floor(fighter.level / 20) + 1);
+			if (targetRarity > (fighter.rarity ?? 0)) {
+				fighter.rarity = targetRarity;
+				luEntry.rarityUp = true;
+				luEntry.newRarity = fighter.rarity;
+				showToast(`主人公のレアリティが星 ${fighter.rarity} にあがった！`);
+			}
+		}
+		// モンスターのしんか (仲間のみ・Lv.30到達で見た目とステータスが強化される)
+		const canEvolve = typeof EVOLUTION_ALLOWED_NAMES === "undefined" ? !!(fighter.typeRef && fighter.typeRef.evolvedBuild) : !!(fighter.typeRef && EVOLUTION_ALLOWED_NAMES.has(fighter.typeRef.name ?? ""));
+		if (!fighter.isTrainer && !fighter.evolved && fighter.level >= EVOLVE_LEVEL && canEvolve && fighter.typeRef && fighter.typeRef.evolvedBuild) {
+			const preEvoName = fighter.name;
+			const preEvoIconUrl = getFighterIconUrl(fighter);
+			fighter.evolved = true;
+			fighter.name = fighter.typeRef.evolvedName ?? fighter.name;
+			const hpBoost = Math.round(fighter.maxHp * .3);
+			const atkBoost = Math.round(fighter.atk * .3);
+			fighter.maxHp += hpBoost;
+			fighter.atk += atkBoost;
+			fighter.hp = fighter.maxHp;
+			fighter._iconUrl = null;
+			fighter._statusPreviewUrl = null;
+			// 進化後専用技(EVOLVED_SKILL_PROFILES)の習得 (2026/08/17 追加)
+			let learnedSkill = null;
+			if (typeof EVOLVED_SKILL_PROFILES !== "undefined" && EVOLVED_SKILL_PROFILES[fighter.name]) {
+				fighter.skillProfile = Object.assign({}, EVOLVED_SKILL_PROFILES[fighter.name]);
+				learnedSkill = fighter.skillProfile;
+			}
+			// 2026/08/04 追加: 進化後の姿を見たら図鑑の進化後タブが解放される(17シート No.3)
+			if (typeof seenEvolvedMonsters !== "undefined" && fighter.typeRef) {
+				seenEvolvedMonsters.add(fighter.typeRef.name ?? "");
+			}
+			refreshFieldFollowerModel(fighter);
+			luEntry.hpGrow += hpBoost;
+			luEntry.atkGrow += atkBoost;
+			// 2026/12/09 夜間点検で修正: 変化後値(hpAfter/atkAfter)は進化前に確定していたため、
+			// 勝利リザルトで「100 → 103 +34」のように差と増加分が食い違って見えた。
+			luEntry.hpAfter = fighter.maxHp;
+			luEntry.atkAfter = fighter.atk;
+			luEntry.evolved = true;
+			if (typeof window !== "undefined" && typeof window.recordStageRunEvolution === "function") window.recordStageRunEvolution(preEvoName, fighter.name);
+			luEntry.preEvoName = preEvoName;
+			luEntry.preEvoIconUrl = preEvoIconUrl;
+			luEntry.postEvoName = fighter.name;
+			luEntry.postEvoIconUrl = getFighterIconUrl(fighter);
+			luEntry.learnedSkill = learnedSkill;
+			luEntry.hpBoost = hpBoost;
+			luEntry.atkBoost = atkBoost;
+			// 進化演出はモーダル側でもドラマチックに再生する
+			if (typeof triggerScreenFlashGlobal === "function") triggerScreenFlashGlobal("#fff3a6", .7);
+			if (typeof triggerCameraShake === "function") triggerCameraShake(.14);
+			showToast(`${escapeHtml(fighter.name)} の すがたが かわった！`);
+			if (typeof SFX !== "undefined") SFX.evolve?.();
+			if (typeof log === "function" && document.getElementById("battle-overlay")?.style.display === "flex") {
+				log(`<span style="color:var(--gold); font-weight:bold;">${escapeHtml(fighter.name)} に しんかした！</span>`);
+			}
+		}
+	}
+}
+/**
+* 仲間の進化情報を取得する (2026/08/17 追加)。
+* パーティ画面やステータス画面で「あと何Lvで進化するか」を表示するのに使用。
+*/
+function getEvolutionInfo(fighter) {
+	// 2026/09/25 追加: お絵かきの「はじめての仲間」も進化対象外に統一
+	// (実際にはEVOLUTION_ALLOWED_NAMESにプレイヤーが付けた名前が一致することはまず無いが、
+	//  タケオ/スイートポテトと同じ「特別枠の仲間」として明示的に除外しておく)
+	if (!fighter || fighter.isTrainer || fighter.isTakeoAlly || fighter.isSweetPotatoAlly || fighter.isDrawnAlly) return null;
+	const rawName = fighter.typeRef?.name || fighter.name;
+	if (typeof EVOLUTION_ALLOWED_NAMES === "undefined" || !EVOLUTION_ALLOWED_NAMES.has(rawName)) return null;
+	if (fighter.evolved) {
+		return {
+			evolved: true,
+			evolvedName: fighter.typeRef?.evolvedName || fighter.name
+		};
+	}
+	const levelReq = typeof EVOLVE_LEVEL !== "undefined" ? EVOLVE_LEVEL : 30;
+	const currentLv = fighter.level || 1;
+	const remainLv = Math.max(0, levelReq - currentLv);
+	return {
+		evolved: false,
+		levelReq,
+		currentLv,
+		remainLv,
+		evolvedName: fighter.typeRef?.evolvedName || rawName + "（進化後）"
+	};
+}
+window.getEvolutionInfo = getEvolutionInfo;
+/* ---------------------------------------------------------
+パーティアイコン (3Dモデルのサムネイル画像) 生成
+各キャラの見た目がひと目でわかるよう、実際の3Dモデルを
+正面からレンダリングした画像をアイコンとして使う。
+一度生成した画像は fighter._iconUrl にキャッシュする。
+--------------------------------------------------------- */
+/* ---------------------------------------------------------
+撮影用レンダラー (2026/12/03 統合 cu)
+アイコン(128x128)とポートレート(192x320)は、どちらも offscreen canvas に
+1回描いて dataURL にするだけの同じ用途。レンダラーは1つにまとめ、描くときに
+setSize() で大きさを切り替える(シーン・ライト・カメラは別々に持つ)。
+2つあった WebGL コンテキストが1つになる。
+--------------------------------------------------------- */
+const _captureCanvas = document.createElement("canvas");
+// 2026/12/04 変更: 撮影用レンダラーは遅延生成にする。読み込み直後は作らず、
+// 最初の撮影(アイコン/ポートレート/集合写真)のときに ensureCaptureRenderer()
+// で作る。同時に生きる WebGL コンテキストを読み込み直後の段階で減らし、
+// 白い画面(コンテキストロスト)を予防するため。作ったあとは今までどおり
+// 1個を使い回す(撮影のたびの作り直しはしない)。
+let _captureRenderer = null;
+function ensureCaptureRenderer() {
+	if (_captureRenderer) return _captureRenderer;
+	_captureRenderer = new THREE.WebGLRenderer({
+		canvas: _captureCanvas,
+		antialias: true,
+		alpha: true
+	});
+	if (typeof window.gameRuntime?.registerWebglContext === "function") window.gameRuntime.registerWebglContext("撮影", _captureCanvas);
+	return _captureRenderer;
+}
+const _iconScene = new THREE.Scene();
+_iconScene.add(new THREE.HemisphereLight(0xffffff, 0xffd9ec, 1.15));
+const _iconSun = new THREE.DirectionalLight(0xffffff, .75);
+_iconSun.position.set(2, 4, 3);
+_iconScene.add(_iconSun);
+const _iconCamera = new THREE.PerspectiveCamera(32, 1, .1, 20);
+/**
+* 2026/12/09 追加(レベルアップカード統一): アイコン撮影の共通フレーミング。
+* 以前は「最大寸法×0.7×2.3」の距離で撮っていたため、縦画角32°では
+* 最大寸法が枠の約108%になり、横に広いキャラは左右が、背の高いキャラは
+* 上下が見切れ、見かけの大きさもキャラごとにばらついていた。
+* バウンディングボックスの縦・横それぞれが必ず収まる距離を画角から計算し、
+* 中心をボックス中心にそろえることで、全キャラが同じ見かけの大きさ
+* (制限側の軸が枠の約89%を占める)で切れずに写るようにする。
+*/
+function frameIconCamera(model) {
+	const box = new THREE.Box3().setFromObject(model);
+	const size = new THREE.Vector3();
+	box.getSize(size);
+	const center = new THREE.Vector3();
+	box.getCenter(center);
+	const tanHalf = Math.tan(THREE.MathUtils.degToRad(_iconCamera.fov / 2));
+	const halfW = Math.max(size.x, size.z, .4) / 2;
+	const halfH = Math.max(size.y, .4) / 2;
+	// 奥行きぶん(size.z/2)を足し、手前の面が近づいて大きく見える分も収める
+	const dist = Math.max(halfW, halfH) / tanHalf * 1.12 + size.z / 2;
+	_iconCamera.position.set(center.x, center.y, center.z + dist);
+	_iconCamera.lookAt(center.x, center.y, center.z);
+	_iconCamera.updateProjectionMatrix();
+	return {
+		center,
+		dist
+	};
+}
+/**
+* 2026/12/09 追加(レベルアップカード統一): 撮影結果そのものを測って寄せ直す2段撮影。
+* バウンディングボックスだけでは、丸いキャラ(輪郭が中心面にある)と
+* 平らなキャラ(輪郭が手前にある)で見かけの大きさがずれるため、
+* 1回撮って不透明ピクセルの範囲を測り、枠の90%を占める距離と中心へ寄せ直して撮り直す。
+* これで全キャラの見かけの大きさと位置がそろう。
+*/
+let _measureCanvas = null;
+function renderFramedCapture(model, px) {
+	ensureCaptureRenderer();
+	_captureRenderer.setSize(px, px, false);
+	_captureRenderer.setClearColor(0, 0);
+	const { center, dist } = frameIconCamera(model);
+	_captureRenderer.clear();
+	_captureRenderer.render(_iconScene, _iconCamera);
+	if (!_measureCanvas) _measureCanvas = document.createElement("canvas");
+	const bw = _captureCanvas.width, bh = _captureCanvas.height;
+	_measureCanvas.width = bw;
+	_measureCanvas.height = bh;
+	const g = _measureCanvas.getContext("2d");
+	if (g && bw > 0 && bh > 0) {
+		g.clearRect(0, 0, bw, bh);
+		g.drawImage(_captureCanvas, 0, 0);
+		const data = g.getImageData(0, 0, bw, bh).data;
+		let minX = Infinity, minY = Infinity, maxX = -1, maxY = -1;
+		for (let y = 0; y < bh; y++) {
+			for (let x = 0; x < bw; x++) {
+				const alpha = data[(y * bw + x) * 4 + 3];
+				if (alpha !== undefined && alpha > 16) {
+					if (x < minX) minX = x;
+					if (x > maxX) maxX = x;
+					if (y < minY) minY = y;
+					if (y > maxY) maxY = y;
+				}
+			}
+		}
+		if (maxX >= 0) {
+			const cw = maxX - minX + 1, ch = maxY - minY + 1;
+			const fill = Math.max(cw / bw, ch / bh);
+			const targetFill = .9;
+			const newDist = dist * (fill / targetFill);
+			const tanHalf = Math.tan(THREE.MathUtils.degToRad(_iconCamera.fov / 2));
+			const worldPerPx = 2 * tanHalf * newDist / bw;
+			const offsetX = ((minX + maxX) / 2 - bw / 2) * worldPerPx;
+			const offsetY = ((minY + maxY) / 2 - bh / 2) * worldPerPx;
+			_iconCamera.position.set(center.x + offsetX, center.y - offsetY, center.z + newDist);
+			_iconCamera.lookAt(center.x + offsetX, center.y - offsetY, center.z);
+			_iconCamera.updateProjectionMatrix();
+			_captureRenderer.clear();
+			_captureRenderer.render(_iconScene, _iconCamera);
+		}
+	}
+	return _captureCanvas.toDataURL("image/png");
+}
+/**
+* 【2026/08/13 追加】会話ウィンドウの顔アイコン用。fighter(捕獲対象)に紐づかない
+* 任意のモデル(村人NPC・タケオ・スイートポテト等)も同じレンダリングパイプラインで
+* サムネイル化できるよう、cacheKeyで結果を使い回す汎用版。
+* @param {string} cacheKey - 同じ見た目なら同じキーを渡すことでキャッシュを効かせる
+* @param {function} buildModelFn - 呼ぶと THREE.Group 等のモデルを返す関数
+* @returns {string} dataURL
+*/
+const _portraitIconCache = {};
+function getPortraitIconUrl(cacheKey, buildModelFn) {
+	if (_portraitIconCache[cacheKey]) return _portraitIconCache[cacheKey];
+	if (typeof buildModelFn !== "function") return null;
+	const model = buildModelFn();
+	if (!model) return null;
+	_iconScene.add(model);
+	const url = renderFramedCapture(model, 128);
+	_portraitIconCache[cacheKey] = url;
+	_iconScene.remove(model);
+	model.traverse((o) => {
+		if (o.geometry) o.geometry.dispose();
+		if (o.material) {
+			(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+		}
+	});
+	return url;
+}
+window.getPortraitIconUrl = getPortraitIconUrl;
+/**
+* 主人公の見た目モデルを作る (2026/12/05 変更: 形態の生成入口に集約)。
+* 生成そのものは models-trainer.ts の buildHeroModel が担う(人間型/スライム型などの
+* 形態分岐はそちら)。buildHeroModel が無い環境(テスト等)では従来の生成式に落とす。
+*/
+function buildTrainerVisualModel(fighter) {
+	if (typeof window !== "undefined" && typeof window.buildHeroModel === "function") {
+		const m = window.buildHeroModel(fighter);
+		if (m) return m;
+	}
+	return (typeof window.buildBlockyHeroModel === "function" ? window.buildBlockyHeroModel({ fighter }) : null) ?? buildTrainerModel({
+		clothed: !!fighter.equips["服"],
+		hatless: !!fighter.equips["頭"],
+		bootless: !!fighter.equips["足"],
+		appearance: fighter.appearance,
+		gender: fighter.gender
+	});
+}
+/* ---------------------------------------------------------
+ポートレート撮影 (パーティ画面の大型カード用)
+アイコンより大きいcanvas(192x320)で、少し下からの
+ヒロイックアングルで撮影し、キャラの存在感を出す。
+--------------------------------------------------------- */
+const _portraitScene = new THREE.Scene();
+_portraitScene.add(new THREE.HemisphereLight(0xffffff, 0xffd9ec, 1.3));
+const _portraitSun = new THREE.DirectionalLight(0xfff5e0, .9);
+_portraitSun.position.set(1.5, 5, 4);
+_portraitScene.add(_portraitSun);
+const _portraitRim = new THREE.DirectionalLight(8964351, .5);
+_portraitRim.position.set(-3, 2, -2);
+_portraitScene.add(_portraitRim);
+const _portraitCamera = new THREE.PerspectiveCamera(28, 192 / 320, .1, 30);
+/**
+* パーティ画面の大型ポートレートカード用の画像(dataURL)を返す。
+* アイコンより大きく、ヒロイックアングルで撮影する。
+*/
+function getPartyPortraitUrl(fighter) {
+	if (fighter._portraitUrl) return fighter._portraitUrl;
+	// お絵かきの仲間はアイコン画像をそのまま使う
+	const drawnVisual = fighter.isDrawnAlly && fighter.typeRef ? fighter.typeRef.drawnVisual : undefined;
+	if (drawnVisual?.iconUrl) {
+		fighter._portraitUrl = drawnVisual.iconUrl;
+		return drawnVisual.iconUrl;
+	}
+	const model = fighter.isTrainer ? buildTrainerVisualModel(fighter) : fighter.evolved && fighter.typeRef?.evolvedBuild ? fighter.typeRef.evolvedBuild({ ally: true }) : fighter.typeRef?.build?.({
+		ally: true,
+		hatless: !!fighter.equips["頭"]
+	});
+	if (!model) return getFighterIconUrl(fighter);
+	if (typeof attachEquipmentVisuals === "function") attachEquipmentVisuals(model, fighter);
+	_portraitScene.add(model);
+	const box = new THREE.Box3().setFromObject(model);
+	const size = new THREE.Vector3();
+	box.getSize(size);
+	const center = new THREE.Vector3();
+	box.getCenter(center);
+	// 2026/11/18 修正: 以前はモデル最大寸法の0.7倍×2の距離から撮っていたため、縦画角28°・縦長(192x320)の枠では
+	// モデルの約4割しか写らず、横に広い仲間(もりのぬし・大福おばけ等)が見切れていた。
+	// 縦・横それぞれの画角から「全身が必ず収まる距離」を計算して撮影する。
+	const fitMargin = 1.14;
+	const tanV = Math.tan(THREE.MathUtils.degToRad(_portraitCamera.fov / 2));
+	const tanH = tanV * _portraitCamera.aspect;
+	const halfH = Math.max(size.y, .4) / 2 + size.y * .08;
+	const halfW = Math.max(size.x, size.z, .4) / 2;
+	const fitDist = Math.max(halfH / tanV, halfW / tanH) * fitMargin + size.z / 2;
+	const radius = fitDist / 2;
+	// ヒロイックアングル: 少し下から見上げ、やや斜め
+	_portraitCamera.position.set(center.x + radius * .3, center.y - size.y * .05, center.z + radius * 2);
+	_portraitCamera.lookAt(center.x, center.y + size.y * .08, center.z);
+	_portraitCamera.updateProjectionMatrix();
+	ensureCaptureRenderer();
+	_captureRenderer.setSize(192, 320, false);
+	_captureRenderer.setClearColor(0, 0);
+	_captureRenderer.clear();
+	_captureRenderer.render(_portraitScene, _portraitCamera);
+	// 2026/12/09 追加(レベルアップカード統一の横展開): パーティ画面の大型ポートレートも
+	// アイコンと同じ2段撮影で見かけの大きさをそろえる。バウンディングボックスだけでは
+	// 丸いキャラと平らなキャラで見かけがずれるため、撮影結果の不透明ピクセル範囲を測り、
+	// 制限側の軸が枠の88%を占める距離と中心へ寄せ直して撮り直す(カメラの向きは維持)。
+	if (!_measureCanvas) _measureCanvas = document.createElement("canvas");
+	const bw = _captureCanvas.width, bh = _captureCanvas.height;
+	_measureCanvas.width = bw;
+	_measureCanvas.height = bh;
+	const g = _measureCanvas.getContext("2d");
+	if (g && bw > 0 && bh > 0) {
+		g.clearRect(0, 0, bw, bh);
+		g.drawImage(_captureCanvas, 0, 0);
+		const data = g.getImageData(0, 0, bw, bh).data;
+		let minX = Infinity, minY = Infinity, maxX = -1, maxY = -1;
+		for (let y = 0; y < bh; y++) {
+			for (let x = 0; x < bw; x++) {
+				const alpha = data[(y * bw + x) * 4 + 3];
+				if (alpha !== undefined && alpha > 16) {
+					if (x < minX) minX = x;
+					if (x > maxX) maxX = x;
+					if (y < minY) minY = y;
+					if (y > maxY) maxY = y;
+				}
+			}
+		}
+		if (maxX >= 0) {
+			const cw = maxX - minX + 1, ch = maxY - minY + 1;
+			const fill = Math.max(cw / bw, ch / bh);
+			const targetFill = .88;
+			const scale = Math.min(2, Math.max(.5, fill / targetFill));
+			const lookAt = new THREE.Vector3(center.x, center.y + size.y * .08, center.z);
+			const dir = _portraitCamera.position.clone().sub(lookAt);
+			const dist = dir.length();
+			const newDist = dist * scale;
+			_portraitCamera.updateMatrixWorld();
+			const right = new THREE.Vector3().setFromMatrixColumn(_portraitCamera.matrixWorld, 0);
+			const up = new THREE.Vector3().setFromMatrixColumn(_portraitCamera.matrixWorld, 1);
+			const worldPerPx = 2 * tanV * newDist / bh;
+			const dx = ((minX + maxX) / 2 - bw / 2) * worldPerPx;
+			const dy = ((minY + maxY) / 2 - bh / 2) * worldPerPx;
+			const shift = right.multiplyScalar(dx).add(up.multiplyScalar(-dy));
+			const newLookAt = lookAt.clone().add(shift);
+			_portraitCamera.position.copy(newLookAt).add(dir.normalize().multiplyScalar(newDist));
+			_portraitCamera.lookAt(newLookAt);
+			_portraitCamera.updateProjectionMatrix();
+			_captureRenderer.clear();
+			_captureRenderer.render(_portraitScene, _portraitCamera);
+		}
+	}
+	fighter._portraitUrl = _captureCanvas.toDataURL("image/png");
+	_portraitScene.remove(model);
+	model.traverse((o) => {
+		if (o.geometry) o.geometry.dispose();
+		if (o.material) {
+			(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+		}
+	});
+	return fighter._portraitUrl;
+}
+window.getPartyPortraitUrl = getPartyPortraitUrl;
+/* ---------------------------------------------------------
+集合写真 (2026/12/04 追加・ed: 宴での記念撮影)
+主人公+パーティ仲間を横に並べて1枚に撮る。レンダラーは撮影用の
+_captureRenderer をそのまま使う(新しい WebGL コンテキストは作らない)。
+シーンとカメラだけ集合写真専用のものを用意する。
+--------------------------------------------------------- */
+const _groupPhotoScene = new THREE.Scene();
+_groupPhotoScene.background = new THREE.Color(8890568);
+_groupPhotoScene.add(new THREE.HemisphereLight(0xffffff, 0xffd9ec, 1.2));
+const _groupPhotoSun = new THREE.DirectionalLight(0xfff5e0, .9);
+_groupPhotoSun.position.set(2, 6, 5);
+_groupPhotoScene.add(_groupPhotoSun);
+const _groupPhotoGround = new THREE.Mesh(new THREE.CircleGeometry(30, 32), new THREE.MeshStandardMaterial({
+	color: 8367706,
+	roughness: 1
+}));
+_groupPhotoGround.rotation.x = -Math.PI / 2;
+_groupPhotoGround.position.y = -.01;
+_groupPhotoScene.add(_groupPhotoGround);
+// 後列用の段差 (使うときだけ大きさを合わせて見せる)
+const _groupPhotoStep = new THREE.Mesh(new THREE.BoxGeometry(1, .5, 1.4), new THREE.MeshStandardMaterial({
+	color: 0x9a8a76,
+	roughness: 1
+}));
+_groupPhotoStep.visible = false;
+_groupPhotoScene.add(_groupPhotoStep);
+const _groupPhotoCamera = new THREE.PerspectiveCamera(30, 960 / 540, .1, 60);
+/** 集合写真用に fighter の見た目モデルを作る (アイコン/ポートレートと同じ作り方) */
+function buildFighterPhotoModel(fighter) {
+	const drawnVisual = fighter.isDrawnAlly && fighter.typeRef ? fighter.typeRef.drawnVisual : undefined;
+	if (drawnVisual?.iconUrl) return null;
+	const model = fighter.isTrainer ? buildTrainerVisualModel(fighter) : fighter.evolved && fighter.typeRef?.evolvedBuild ? fighter.typeRef.evolvedBuild({ ally: true }) : fighter.typeRef?.build?.({
+		ally: true,
+		hatless: !!fighter.equips["頭"]
+	});
+	if (!model) return null;
+	if (typeof attachEquipmentVisuals === "function") attachEquipmentVisuals(model, fighter);
+	return model;
+}
+/**
+* 主人公+パーティ仲間を並べた集合写真を撮り、PNG の dataURL を返す。
+* 並びは主人公が前列中央、その両側に仲間。7人を超えたら後列も使う。
+* 失敗したときは空文字を返す(呼び出し側は写真なしで進める)。
+*/
+function captureGroupPhotoUrl(fighters) {
+	const list = (fighters || []).filter((f) => !!f);
+	if (list.length === 0) return "";
+	const placed = [];
+	try {
+		for (const fighter of list) {
+			const model = buildFighterPhotoModel(fighter);
+			if (!model) continue;
+			const box = new THREE.Box3().setFromObject(model);
+			const size = new THREE.Vector3();
+			box.getSize(size);
+			const targetH = fighter.isTrainer ? 1.75 : 1.55;
+			const s = size.y > .01 ? targetH / size.y : 1;
+			model.scale.set(s, s, s);
+			// 地面に足をつける (拡縮後の min.y を 0 に合わせる)
+			model.position.y = -box.min.y * s;
+			placed.push({
+				model,
+				w: Math.max(size.x * s, .5),
+				h: size.y * s,
+				isTrainer: !!fighter.isTrainer
+			});
+			_groupPhotoScene.add(model);
+		}
+		if (placed.length === 0) return "";
+		// 主人公を中央に、その他を左右交互に。前列は最大7人、それ以上は後列へ。
+		const trainerIdx = placed.findIndex((p) => p.isTrainer);
+		const order = placed.map((_, i) => i);
+		if (trainerIdx > 0) {
+			order.splice(trainerIdx, 1);
+			order.unshift(trainerIdx);
+		}
+		const front = order.slice(0, 7);
+		const back = order.slice(7);
+		const layoutRow = (idxs, z, y) => {
+			// 先頭(前列なら主人公)が中央に来る並びへ組み替える: 残りを左右交互に振り分ける
+			const arranged = [];
+			if (idxs.length > 0) {
+				const [first, ...rest] = idxs;
+				const left = [];
+				const right = [];
+				rest.forEach((v, k) => {
+					(k % 2 === 0 ? left : right).push(v);
+				});
+				arranged.push(...left.reverse(), first, ...right);
+			}
+			const gap = .28;
+			const totalW = arranged.reduce((sum, i) => sum + placed[i].w, 0) + gap * Math.max(0, arranged.length - 1);
+			let cursor = -totalW / 2;
+			arranged.forEach((i) => {
+				const m = placed[i].model;
+				m.position.x = cursor + placed[i].w / 2;
+				cursor += placed[i].w + gap;
+				m.position.z = z;
+				m.position.y += y;
+			});
+			return totalW;
+		};
+		const frontW = layoutRow(front, 0, 0);
+		const backW = back.length ? layoutRow(back, -1.15, .5) : 0;
+		_groupPhotoStep.visible = back.length > 0;
+		if (back.length > 0) {
+			_groupPhotoStep.scale.set(backW + .8, 1, 1);
+			_groupPhotoStep.position.set(0, .25, -1.15);
+		}
+		const totalW = Math.max(frontW, backW);
+		const maxH = Math.max(...placed.map((p) => p.h)) + (back.length ? .5 : 0);
+		const tanV = Math.tan(THREE.MathUtils.degToRad(_groupPhotoCamera.fov / 2));
+		const tanH = tanV * _groupPhotoCamera.aspect;
+		const fitDist = Math.max((maxH / 2 + .25) / tanV, (totalW / 2 + .3) / tanH) + 1.2;
+		_groupPhotoCamera.position.set(0, maxH * .55, fitDist);
+		_groupPhotoCamera.lookAt(0, maxH * .45, 0);
+		_groupPhotoCamera.updateProjectionMatrix();
+		ensureCaptureRenderer();
+		_captureRenderer.setSize(960, 540, false);
+		_captureRenderer.setClearColor(0, 1);
+		_captureRenderer.clear();
+		_captureRenderer.render(_groupPhotoScene, _groupPhotoCamera);
+		return _captureCanvas.toDataURL("image/png");
+	} catch (e) {
+		return "";
+	} finally {
+		_groupPhotoStep.visible = false;
+		placed.forEach((p) => {
+			_groupPhotoScene.remove(p.model);
+			p.model.traverse((o) => {
+				if (o.geometry) o.geometry.dispose();
+				if (o.material) {
+					(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+				}
+			});
+		});
+	}
+}
+window.captureGroupPhotoUrl = captureGroupPhotoUrl;
+/**
+* fighter (TRAINER または party の要素) の顔アイコン画像(dataURL)を返す。
+* @param fighter
+* @returns dataURL
+*/
+function getFighterIconUrl(fighter) {
+	if (fighter._iconUrl) return fighter._iconUrl;
+	// 2026/09/28 追加: お絵かきの仲間は、3Dモデルをオフスクリーン撮影するのではなく、
+	// 描いた絵そのものを正方形に収めた完成済みアイコン(DrawnAllyVisual.iconUrl)をそのまま使う。
+	// 無い(=見た目を切り抜けなかった/旧セーブ)場合だけ、このあと従来通り3D撮影にフォールバックする。
+	const drawnVisual = fighter.isDrawnAlly && fighter.typeRef ? fighter.typeRef.drawnVisual : undefined;
+	if (drawnVisual?.iconUrl) {
+		fighter._iconUrl = drawnVisual.iconUrl;
+		return drawnVisual.iconUrl;
+	}
+	const model = fighter.isTrainer ? buildTrainerVisualModel(fighter) : fighter.evolved && fighter.typeRef?.evolvedBuild ? fighter.typeRef.evolvedBuild({ ally: true }) : fighter.typeRef?.build?.({
+		ally: true,
+		hatless: !!fighter.equips["頭"]
+	});
+	if (!model) return "";
+	if (typeof attachEquipmentVisuals === "function") attachEquipmentVisuals(model, fighter);
+	_iconScene.add(model);
+	// モデル全体のバウンディングボックスに合わせてカメラを自動フレーミング
+	fighter._iconUrl = renderFramedCapture(model, 128);
+	// 使い終わったモデルは破棄してメモリリークを防ぐ
+	_iconScene.remove(model);
+	model.traverse((o) => {
+		if (o.geometry) o.geometry.dispose();
+		if (o.material) {
+			(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+		}
+	});
+	return fighter._iconUrl;
+}
+/**
+* 2026/12/09 追加(レベルアップカード統一): ステータス画面の大きなプレビュー用画像。
+* アイコン(128px)を拡大表示すると粗く、見かけの大きさもばらついていたため、
+* 384pxで撮り直し、frameIconCamera で全キャラ同じ見かけの大きさにそろえる。
+* お絵かきの仲間は完成済みアイコン(正方形に収めた絵)をそのまま使う。
+*/
+function getStatusPreviewUrl(fighter) {
+	if (fighter._statusPreviewUrl) return fighter._statusPreviewUrl;
+	const drawnVisual = fighter.isDrawnAlly && fighter.typeRef ? fighter.typeRef.drawnVisual : undefined;
+	if (drawnVisual?.iconUrl) {
+		fighter._statusPreviewUrl = drawnVisual.iconUrl;
+		return drawnVisual.iconUrl;
+	}
+	const model = fighter.isTrainer ? buildTrainerVisualModel(fighter) : fighter.evolved && fighter.typeRef?.evolvedBuild ? fighter.typeRef.evolvedBuild({ ally: true }) : fighter.typeRef?.build?.({
+		ally: true,
+		hatless: !!fighter.equips["頭"]
+	});
+	if (!model) return getFighterIconUrl(fighter);
+	if (typeof attachEquipmentVisuals === "function") attachEquipmentVisuals(model, fighter);
+	_iconScene.add(model);
+	fighter._statusPreviewUrl = renderFramedCapture(model, 384);
+	_iconScene.remove(model);
+	model.traverse((o) => {
+		if (o.geometry) o.geometry.dispose();
+		if (o.material) {
+			(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+		}
+	});
+	return fighter._statusPreviewUrl;
+}
+window.getStatusPreviewUrl = getStatusPreviewUrl;
+/**
+* ENEMY_TYPESの要素(type)から直接アイコン画像(dataURL)を作る。図鑑用。
+* getFighterIconUrl()はfighterインスタンス(捕獲後のステータス持ち)が必要だが、
+* 図鑑は「まだ捕まえていない種族」も表示するため、typeだけから作れるようにする。
+* @param type - ENEMY_TYPESの要素
+* @param evolved - 進化後の見た目を使うか
+* @returns dataURL
+*/
+function getMonsterTypeIconUrl(type, evolved = false) {
+	const cacheKey = evolved ? "_dexIconUrlEvolved" : "_dexIconUrl";
+	if (type[cacheKey]) return type[cacheKey];
+	const model = evolved && type.evolvedBuild ? type.evolvedBuild({ ally: true }) : type.build({ ally: true });
+	if (!model) return "";
+	_iconScene.add(model);
+	type[cacheKey] = renderFramedCapture(model, 128);
+	_iconScene.remove(model);
+	model.traverse((o) => {
+		if (o.geometry) o.geometry.dispose();
+		if (o.material) {
+			(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+		}
+	});
+	return type[cacheKey];
+}
+/* ---------------------------------------------------------
+パーティパネル UI 更新
+--------------------------------------------------------- */
+function updatePartyPanel() {
+	document.getElementById("party-count").textContent = String(party.length);
+	const list = document.getElementById("party-list");
+	const rows = getAllFighters().map((p) => {
+		const elemBadge = p.element ? `<span style="background:${ELEMENT_COLORS[p.element]}; color:#fff; font-size:var(--fs-xs); padding:1px 3px; border:1.5px solid var(--ink); margin-left:4px; font-weight:800; border-radius:2px;">${ELEMENT_NAMES[p.element]}</span>` : "";
+		const lvText = p.level ? `Lv.${p.level}` : "";
+		const stars = p.rarity ? "★".repeat(p.rarity) : "";
+		const freshDot = typeof getFreshnessDotHtml === "function" ? getFreshnessDotHtml(p) : "";
+		return `
+      <div class="party-member">
+        <span class="party-member-icon-wrap">
+          <img class="party-icon" src="${getFighterIconUrl(p)}" alt="${p.name}">
+          ${freshDot}
+        </span>
+        <div class="party-member-body">
+          <div class="party-member-nameline">
+            <span class="party-member-name">${p.name}</span>
+          </div>
+          <div class="party-member-level">${lvText}</div>
+          <div class="party-member-badges">${elemBadge}</div>
+          <div class="party-member-stars">${stars}</div>
+          <div class="party-member-hp">HP ${Math.max(0, Math.ceil(p.hp))}/${p.maxHp}</div>
+        </div>
+      </div>
+    `;
+	}).join("");
+	list.innerHTML = rows || "<span style=\"color:#999;\">まだ誰もいない……</span>";
+}
+/* ---------------------------------------------------------
+フィールド追従モデルの追加
+--------------------------------------------------------- */
+/**
+* 新しい仲間のフィールド追従モデルを生成してシーンに追加する
+* @param {object} type - ENEMY_TYPES の要素 (または { build, color } を持つオブジェクト)
+*/
+function addFieldFollower(type, fighter) {
+	if (!type.build) return;
+	const m = type.build({
+		ally: true,
+		hatless: !!fighter?.equips?.["頭"]
+	});
+	const behindDist = FOLLOW_GAP * (fieldPartyModels.length + 1);
+	const angle = player.rotation.y;
+	// 2026/11/04 変更: 一律0.65倍をやめ、素の高さに応じてゆるくそろえる(config.ts companionScaleFor)。装備の見た目を付ける前に測る
+	const followScale = typeof companionScaleFor === "function" ? companionScaleFor(m, "field") : .65;
+	m.scale.set(followScale, followScale, followScale);
+	if (fighter && typeof attachEquipmentVisuals === "function") attachEquipmentVisuals(m, fighter);
+	m.position.set(player.position.x - Math.sin(angle) * behindDist, 0, player.position.z - Math.cos(angle) * behindDist);
+	scene.add(m);
+	fieldPartyModels.push(m);
+}
+/**
+* 仲間がしんかしたときに、フィールド追従モデルを進化後の見た目に差し替える
+* @param {object} fighter - party 配列内のしんかした仲間
+*/
+function refreshFieldFollowerModel(fighter) {
+	const idx = party.indexOf(fighter);
+	if (idx === -1) return;
+	const oldModel = fieldPartyModels[idx];
+	if (!oldModel || !fighter.typeRef) return;
+	const build = fighter.evolved && fighter.typeRef.evolvedBuild ? fighter.typeRef.evolvedBuild : fighter.typeRef.build;
+	if (!build) return;
+	const newModel = build({
+		ally: true,
+		hatless: !!fighter.equips?.["頭"]
+	});
+	const followScale = typeof companionScaleFor === "function" ? companionScaleFor(newModel, "field") : .65;
+	newModel.scale.set(followScale, followScale, followScale);
+	newModel.position.copy(oldModel.position);
+	newModel.rotation.y = oldModel.rotation.y;
+	if (typeof attachEquipmentVisuals === "function") attachEquipmentVisuals(newModel, fighter);
+	scene.remove(oldModel);
+	oldModel.traverse((o) => {
+		if (o.geometry) o.geometry.dispose();
+		if (o.material) {
+			(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m.dispose());
+		}
+	});
+	scene.add(newModel);
+	fieldPartyModels[idx] = newModel;
+}
+/* ---------------------------------------------------------
+フィールド追従アニメーション (毎フレーム呼び出す)
+--------------------------------------------------------- */
+function updateFieldFollowers(dt) {
+	let leaderPos = player.position;
+	for (const model of fieldPartyModels) {
+		const dx = leaderPos.x - model.position.x;
+		const dz = leaderPos.z - model.position.z;
+		const dist = Math.hypot(dx, dz);
+		// 2026/12/09 追加(詰み・置き去り防止): 落とし穴・はしご・ワープなどで
+		// 主人公だけが大きく移動したときや、ステージ4の安全判定で仲間が
+		// 向こう岸に取り残されたときは、リーダーの位置へ寄せる。リーダーの
+		// 立ち位置は主人公が立てている場所なので安全側に倒れる。
+		if (dist > 14) {
+			model.position.x = leaderPos.x;
+			model.position.z = leaderPos.z;
+			model.userData._stairY = typeof window.stairsHeightAt === "function" ? window.stairsHeightAt(model.position.x, model.position.z) : 0;
+		} else if (dist > FOLLOW_GAP) {
+			const move = Math.min(FOLLOW_SPEED * dt, dist - FOLLOW_GAP);
+			const nextX = model.position.x + dx / dist * move;
+			const nextZ = model.position.z + dz / dist * move;
+			const isStage4Safe = window.isStage4SafePosition;
+			const isStage4Map = currentStageNo === 4 && currentMapMode === "stage";
+			if (!isStage4Map || typeof isStage4Safe !== "function" || isStage4Safe(nextX, nextZ)) {
+				model.position.x = nextX;
+				model.position.z = nextZ;
+				model.rotation.y = Math.atan2(dx, dz);
+			} else if (dist > 6) {
+				// 2026/12/10 追加(実機動画): ステージ4の細い板の上で安全判定に
+				// 阻まれて仲間が向こう側に取り残され、戻り道で重なって詰まって
+				// 見えた。進めないまま離れたらリーダーの位置へ寄せる
+				// (リーダーの立ち位置は主人公が立てている安全な場所)。
+				model.position.x = leaderPos.x;
+				model.position.z = leaderPos.z;
+			}
+		}
+		// 2026/12/10 追加(実機動画): 細い板の上で仲間同士・主人公と重なって
+		// 戻り道が見えなくなるのを防ぐ。近すぎたら少しだけ離れる
+		// (主人公の移動は仲間と衝突しないが、見た目の詰まりを解消する)。
+		{
+			const sepX = model.position.x - leaderPos.x;
+			const sepZ = model.position.z - leaderPos.z;
+			const sepDist = Math.hypot(sepX, sepZ);
+			if (sepDist > .001 && sepDist < .55) {
+				const pushX = model.position.x + sepX / sepDist * (.55 - sepDist);
+				const pushZ = model.position.z + sepZ / sepDist * (.55 - sepDist);
+				const isStage4Safe = window.isStage4SafePosition;
+				const isStage4Map = currentStageNo === 4 && currentMapMode === "stage";
+				if (!isStage4Map || typeof isStage4Safe !== "function" || isStage4Safe(pushX, pushZ)) {
+					model.position.x = pushX;
+					model.position.z = pushZ;
+				}
+			}
+			// 2026/12/12 追加(不具合5: 仲間の追従重なり): 押し出し先が塞がれて
+			// いる場合や、ちょうど重なって押し出し方向が決まらない場合は、
+			// リーダーの周囲で立てる場所へ譲らせる。仲間が主人公に重なった
+			// まま残る状態を作らない(主人公の移動自体は仲間と衝突しない)。
+			{
+				const nowDist = Math.hypot(model.position.x - leaderPos.x, model.position.z - leaderPos.z);
+				if (nowDist < .4) {
+					for (let k = 0; k < 8; k++) {
+						const ang = k / 8 * Math.PI * 2;
+						const cx = leaderPos.x + Math.cos(ang) * FOLLOW_GAP;
+						const cz = leaderPos.z + Math.sin(ang) * FOLLOW_GAP;
+						const isStage4Safe2 = window.isStage4SafePosition;
+						const isStage4Map2 = currentStageNo === 4 && currentMapMode === "stage";
+						if (isStage4Map2 && typeof isStage4Safe2 === "function" && !isStage4Safe2(cx, cz)) continue;
+						if (typeof collidesWithWalls === "function" && collidesWithWalls(cx, cz, .4)) continue;
+						if (typeof checkCollision === "function" && checkCollision(cx, cz, .5)) continue;
+						model.position.x = cx;
+						model.position.z = cz;
+						break;
+					}
+				}
+			}
+		}
+		// ふわふわ浮遊。階段の上では段の高さに乗せる(段に埋まって見えた実機報告への対処)
+		const stairY = typeof window.stairsHeightAt === "function" ? window.stairsHeightAt(model.position.x, model.position.z) : 0;
+		const prevStairY = typeof model.userData._stairY === "number" ? model.userData._stairY : 0;
+		const smoothStairY = prevStairY + (stairY - prevStairY) * Math.min(1, (dt || .016) * 10);
+		model.userData._stairY = smoothStairY;
+		model.position.y = smoothStairY + Math.sin(performance.now() / 400 + model.id) * .05;
+		if (typeof window.updateCharacterPresentation === "function") window.updateCharacterPresentation(model, performance.now());
+		leaderPos = model.position;
+	}
+}
+/* ---------------------------------------------------------
+パーティ全回復 (出発前のパーティ画面・いやしのいずみ等から呼び出し)
+--------------------------------------------------------- */
+function healPartyFully() {
+	const fighters = getAllFighters();
+	const needsHeal = fighters.some((f) => f.hp < f.maxHp || typeof f.mp === "number" && f.mp < f.maxMp);
+	fighters.forEach((f) => {
+		f.hp = f.maxHp;
+		// MPも一緒に全回復する (2026/07/27 追加)
+		if (typeof f.mp === "number") f.mp = f.maxMp;
+	});
+	updatePartyPanel();
+	if (needsHeal && typeof window.spawnWhiteHealRing === "function") {
+		[window.player, ...fieldPartyModels].filter(Boolean).forEach((model) => {
+			window.spawnWhiteHealRing(model);
+		});
+	}
+	return needsHeal;
+}
+/**
+* 2026/12/09 追加(実機指摘): トーストの位置を、今出ている画面部品に合わせて決める。
+* 会話ボックスが出ている間はその上へ逃がし、会話文に重ならないようにする。
+* 戦闘中は従来どおり下部バーの上。会話の開閉時にも呼び直す (story.ts)。
+*/
+function repositionToast() {
+	const t = document.getElementById("toast");
+	if (!t) return;
+	const battleOverlayEl = document.getElementById("battle-overlay");
+	const battleBarEl = document.getElementById("battle-bottom-bar");
+	if (battleOverlayEl && battleBarEl && getComputedStyle(battleOverlayEl).display !== "none") {
+		t.style.bottom = `${Math.round(window.innerHeight - battleBarEl.getBoundingClientRect().top + 12)}px`;
+		// 2026/12/04 修正(バグ): 戦闘中はCSS側の body:has(#battle-overlay[style*="flex"]) ルールで
+		// #toast に top も指定される。top と bottom が両方効くと fixed 要素は縦に引き伸ばされ、
+		// 1行のトーストが「上部に1行だけ＋残り全部空白の巨大な箱」になっていた
+		// (ステージ1のチュートリアル戦闘で「いいぞ！それが弱点を突く総攻撃だ！」がそう見えた)。
+		// bottom で位置決めしている間は top を無効化し、戦闘外では両方とも初期値に戻す。
+		t.style.top = "auto";
+		return;
+	}
+	const dialogueBoxEl = document.getElementById("dialogue-box");
+	if (dialogueBoxEl && getComputedStyle(dialogueBoxEl).display !== "none") {
+		const rect = dialogueBoxEl.getBoundingClientRect();
+		if (rect.height > 0) {
+			t.style.bottom = `${Math.round(window.innerHeight - rect.top + 12)}px`;
+			t.style.top = "auto";
+			return;
+		}
+	}
+	t.style.bottom = "";
+	t.style.top = "";
+}
+window.repositionToast = repositionToast;
+function showToast(msg, opts = {}) {
+	const t = document.getElementById("toast");
+	t.innerHTML = msg;
+	// 2026/10/22: 戦闘中は画面下に味方のHPカードが並んでいるため、通常位置(下から24px)だと
+	// 「せんせいこうげき チャンス！」などのトーストがカードの名前やHPを隠していた。
+	// 戦闘中だけ、下部バー(味方カード+コマンド状況)の上端より少し上に出す。
+	// 2026/12/09: 会話中は会話ボックスの上へ逃がす (repositionToast)。
+	repositionToast();
+	t.style.opacity = "1";
+	t.classList.toggle("suspense", !!opts.suspense);
+	const toastWithTimer = showToast;
+	clearTimeout(toastWithTimer._timer);
+	toastWithTimer._timer = setTimeout(() => {
+		t.style.opacity = "0";
+		t.classList.remove("suspense");
+	}, opts.duration || 2200);
+}
+/** 数値の変化を一瞬のトーストではなく、現在値つきのカードで見せる共通演出。 */
+function showStatChangeOverlay(title, rows, theme = "level") {
+	const valid = rows.filter((r) => r.gain !== 0);
+	if (!valid.length) return;
+	let el = document.getElementById("stat-change-overlay");
+	if (!el) {
+		el = document.createElement("div");
+		el.id = "stat-change-overlay";
+		document.body.appendChild(el);
+	}
+	el.className = `stat-change-overlay ${theme}`;
+	el.innerHTML = `<div class="stat-change-title">${title}</div>${valid.map((r) => `
+    <div class="stat-change-row"><span>${r.label}</span><b>${r.before}</b><i>→</i><strong>${r.after}</strong><em>+${r.gain}</em></div>`).join("")}`;
+	// 2026/10/23 追加: 島では画面上の看板・操作ヒント・「つぎの目的地」の下に出して、重ならないようにする。
+	// 以前は画面の上から18%固定で、ウィンドウの大きさによっては「つぎの目的地」に重なっていた。
+	// 島以外(戦闘のレベルアップ等)はCSSの初期位置のまま。
+	// 2026/12/09 修正(実機指摘): 上部カードが画面上端で切れることがあったため、
+	// 位置は常にJSで決め、上端から84px以上は必ず空ける (島HUDの下にも逃がす)。
+	let hudBottom = 0;
+	const islandEl = document.getElementById("island-overlay");
+	if (islandEl && islandEl.style.display !== "none" && typeof islandOverlayOpen !== "undefined" && islandOverlayOpen) {
+		[
+			"island-title",
+			"island-hint",
+			"island-guide-hint"
+		].forEach((id) => {
+			const hud = document.getElementById(id);
+			if (!hud) return;
+			const cs = getComputedStyle(hud);
+			if (cs.display === "none" || cs.visibility === "hidden") return;
+			hudBottom = Math.max(hudBottom, hud.getBoundingClientRect().bottom);
+		});
+	}
+	el.style.top = `${Math.round(Math.max(84, window.innerHeight * .18, hudBottom + 14))}px`;
+	el.classList.remove("hide");
+	el.classList.remove("show");
+	void el.offsetWidth;
+	el.classList.add("show");
+	const hideOverlay = () => {
+		if (!el) return;
+		el.classList.add("hide");
+		setTimeout(() => {
+			el?.classList.remove("show", "hide");
+		}, 320);
+	};
+	el.onclick = () => {
+		hideOverlay();
+	};
+	const withTimer = showStatChangeOverlay;
+	clearTimeout(withTimer.timer);
+	withTimer.timer = setTimeout(hideOverlay, 3500);
+}
+window.showStatChangeOverlay = showStatChangeOverlay;
+/**
+* 2026/12/05 追加(実機報告): レベルアップ表示(#stat-change-overlay)が戦闘終了後も
+* 島に残って見えることがあった。この表示は場面遷移時の掃除(closeAllVisibleOverlays)
+* の対象セレクタ(.modal-overlay等)に含まれず、消すのは3.5秒タイマーだけだったため、
+* 遷移と表示が重なると次の場面に持ち越され得た。遷移時に即座に消せるよう公開する
+* (消し方はクラスを外すだけで副作用はない。タイマーも止める)。
+*/
+function hideStatChangeOverlay() {
+	const withTimer = showStatChangeOverlay;
+	clearTimeout(withTimer.timer);
+	const el = document.getElementById("stat-change-overlay");
+	if (el) el.classList.remove("show", "hide");
+}
+window.hideStatChangeOverlay = hideStatChangeOverlay;
+/* ---------------------------------------------------------
+装備の装着・解除処理
+--------------------------------------------------------- */
+function canUseEquipment(fighter) {
+	return !!fighter && !!(fighter.isTrainer || fighter.isTakeoAlly && !fighter.isGuestNPC || fighter.isSweetPotatoAlly && !fighter.isGuestNPC || fighter.typeRef?.name === "タケオ" || fighter.typeRef?.name === "スイートポテト");
+}
+window.canUseEquipment = canUseEquipment;
+function normalizeEquipmentOwners() {
+	if (typeof playerEquipInventory === "undefined") return;
+	const fighters = [typeof TRAINER !== "undefined" ? TRAINER : null].concat(typeof party !== "undefined" ? party : [], typeof box !== "undefined" ? box : []).filter((f) => !!f);
+	fighters.forEach((fighter) => {
+		if (canUseEquipment(fighter)) return;
+		fighter.equips = fighter.equips || {
+			頭: null,
+			服: null,
+			足: null
+		};
+		[
+			"頭",
+			"服",
+			"足"
+		].forEach((part) => {
+			const item = fighter.equips[part];
+			if (!item) return;
+			fighter.maxHp = Math.max(1, fighter.maxHp - (item.hpBonus || 0));
+			fighter.atk = Math.max(1, fighter.atk - (item.atkBonus || 0));
+			fighter.hp = Math.min(fighter.maxHp, fighter.hp);
+			item.equippedTo = null;
+			if (!playerEquipInventory.includes(item)) playerEquipInventory.push(item);
+			fighter.equips[part] = null;
+		});
+		fighter._iconUrl = null;
+		fighter._statusPreviewUrl = null;
+	});
+}
+window.normalizeEquipmentOwners = normalizeEquipmentOwners;
+/* ---------------------------------------------------------
+雑魚専用装備 (2026/12/06 追加・宝箱と装備の見直し Phase 3)
+定義は config.ts の SIGNATURE_EQUIP_DEFS。ここでは所持・付け替え・
+効果の適用ヘルパーを担う。汎用装備 (playerEquipInventory) とは別の
+所持リストにし、売却・ガチャ・自動装備の対象にはしない (経済を壊さない)。
+--------------------------------------------------------- */
+/** 専用装備の所持リスト (誰にも付けていないものも、付けているものも全部ここに載る) */
+const signatureEquipInventory = [];
+window.signatureEquipInventory = signatureEquipInventory;
+/** その種族の名前 (進化後も土台の種族名。typeRef.name が基本で、無ければ fighter.name) */
+function getFighterSpeciesName(fighter) {
+	if (!fighter) return null;
+	return fighter.typeRef && fighter.typeRef.name || fighter.typeName || fighter.name || null;
+}
+/** その個体が専用装備を付けられる種族かどうか (定義がある種だけ) */
+function getSignatureEquipDefOf(fighter) {
+	if (typeof getSignatureEquipDefForSpecies !== "function") return null;
+	return getSignatureEquipDefForSpecies(getFighterSpeciesName(fighter));
+}
+/** 専用装備のアイテムを1個作る (所持リストへの追加はしない) */
+function createSignatureEquipInstance(key) {
+	const def = typeof getSignatureEquipDef === "function" ? getSignatureEquipDef(key) : null;
+	if (!def) return null;
+	return {
+		id: performance.now() + Math.random(),
+		key: def.key,
+		speciesName: def.speciesName,
+		equippedTo: null
+	};
+}
+/**
+* 専用装備を1個入手する (ドロップ・捕獲時の所持の共通入口)。
+* 所持リストへ追加し、図鑑の記録 (signatureEquipObtained) も付ける。
+* @returns { item, isFirstForSpecies } 失敗時は null
+*/
+function grantSignatureEquip(key) {
+	const item = createSignatureEquipInstance(key);
+	if (!item) return null;
+	signatureEquipInventory.push(item);
+	const isFirstForSpecies = typeof markSignatureEquipObtained === "function" ? markSignatureEquipObtained(item.speciesName) : false;
+	return {
+		item,
+		isFirstForSpecies
+	};
+}
+window.grantSignatureEquip = grantSignatureEquip;
+/** その個体が今付けている専用装備 (定義つきで返す)。付けていなければ null */
+function getEquippedSignature(fighter) {
+	if (!fighter || !fighter.signatureEquip) return null;
+	const def = typeof getSignatureEquipDef === "function" ? getSignatureEquipDef(fighter.signatureEquip.key) : null;
+	if (!def) return null;
+	return {
+		item: fighter.signatureEquip,
+		def
+	};
+}
+/** その個体が effectId の専用装備を付けているか */
+function hasSignatureEffect(fighter, effectId) {
+	const equipped = getEquippedSignature(fighter);
+	return !!equipped && equipped.def.effectId === effectId;
+}
+/* ---- 特技変更装備 (2026/12/06 追加・宝箱見直し Phase 4) ---- */
+/** 装備できる3人の識別キー。それ以外のキャラ (捕獲モンスター等) は null */
+function getSkillChangeCharaKey(fighter) {
+	if (!fighter) return null;
+	if (fighter.isTrainer) return "trainer";
+	if (fighter.isTakeoAlly) return "takeo";
+	if (fighter.isSweetPotatoAlly) return "sweetPotato";
+	return null;
+}
+/**
+* その個体が付けている特技変更装備の差し替え技を返す (コピーを返す)。
+* 対象キャラ本人が、自分の専用装備を付けているときだけ発動する。
+* 他人の専用装備を付けても何も起きない (ステータス補正だけが効く)。
+* 付けていなければ null = getFighterSkillInfo は通常の解決に進む。
+*/
+function getEquippedSkillChangeSkill(fighter) {
+	const chara = getSkillChangeCharaKey(fighter);
+	if (!chara || !fighter || !fighter.equips) return null;
+	for (const part of [
+		"頭",
+		"服",
+		"足"
+	]) {
+		const item = fighter.equips[part];
+		if (!item || typeof item.skillChangeKey !== "string") continue;
+		const def = typeof getSkillChangeEquipDef === "function" ? getSkillChangeEquipDef(item.skillChangeKey) : null;
+		if (def && def.forChara === chara) return { ...def.skill };
+	}
+	return null;
+}
+window.getEquippedSkillChangeSkill = getEquippedSkillChangeSkill;
+/* ---- 効果つき装備 (2026/12/06 追加・装備拡充) ---- */
+/** その個体が付けている効果つき装備の定義一覧 (頭→服→足の順) */
+function getEquippedEffectEquips(fighter) {
+	const out = [];
+	if (!fighter || !fighter.equips) return out;
+	for (const part of [
+		"頭",
+		"服",
+		"足"
+	]) {
+		const item = fighter.equips[part];
+		if (!item || typeof item.effectEquipKey !== "string") continue;
+		const def = typeof getEffectEquipDef === "function" ? getEffectEquipDef(item.effectEquipKey) : null;
+		if (def) out.push({
+			item,
+			def
+		});
+	}
+	return out;
+}
+window.getEquippedEffectEquips = getEquippedEffectEquips;
+function getFighterEquipEffects(fighter) {
+	const out = [];
+	if (!fighter || !fighter.equips) return out;
+	getEquippedEffectEquips(fighter).forEach(({ item, def }) => {
+		out.push({
+			item,
+			effectId: def.effectId,
+			buffMult: def.buffMult,
+			buffTurns: def.buffTurns,
+			regenPct: def.regenPct,
+			mpRegen: def.mpRegen,
+			nutrientCount: def.nutrientCount,
+			debuffChance: def.debuffChance,
+			debuffMult: def.debuffMult,
+			debuffTurns: def.debuffTurns
+		});
+	});
+	if (typeof getPlainEquipEffects === "function") {
+		[
+			"頭",
+			"服",
+			"足"
+		].forEach((part) => {
+			const item = fighter.equips[part];
+			if (!item) return;
+			getPlainEquipEffects(item).forEach((eff) => {
+				out.push({
+					item,
+					effectId: eff.effectId,
+					buffMult: eff.buffMult,
+					buffTurns: eff.buffTurns,
+					regenPct: eff.regenPct,
+					mpRegen: eff.mpRegen,
+					weaknessMult: eff.weaknessMult,
+					revivePct: eff.revivePct,
+					counterChance: eff.counterChance,
+					counterMult: eff.counterMult
+				});
+			});
+		});
+	}
+	return out;
+}
+window.getFighterEquipEffects = getFighterEquipEffects;
+/** 弱点ダメージ倍率 (星4頭=1.15 / 星5頭=1.35)。弱点に当たったときだけ掛ける */
+function getEquipWeaknessDamageMult(fighter) {
+	let mult = 1;
+	getFighterEquipEffects(fighter).forEach((eff) => {
+		if (eff.weaknessMult && eff.weaknessMult > mult) mult = eff.weaknessMult;
+	});
+	return mult;
+}
+window.getEquipWeaknessDamageMult = getEquipWeaknessDamageMult;
+/** 状態異常無効+反撃 (星5) を持つ装備。無ければ null */
+function getEquipStatusGuardItem(fighter) {
+	const found = getFighterEquipEffects(fighter).find((eff) => eff.effectId === "statusGuardCounter");
+	return found ? found.item : null;
+}
+window.getEquipStatusGuardItem = getEquipStatusGuardItem;
+/** 状態異常をはね返したときのログ (呼び出し側が付与を止めたうえで出す) */
+function equipStatusGuardLog(fighter) {
+	const item = getEquipStatusGuardItem(fighter);
+	if (item) equipEffectLog(fighter, item.name, "状態異常を はね返した！");
+}
+window.equipStatusGuardLog = equipStatusGuardLog;
+/** 装備効果のログ表示名 (装備名 + 効果)。log が無い環境 (検証) では何もしない */
+function equipEffectLog(fighter, itemName, text) {
+	if (typeof log !== "function") return;
+	const name = typeof escapeHtml === "function" ? escapeHtml(fighter.name) : fighter.name;
+	log(`<span style="color:var(--gold); font-weight:bold;">✦ ${name}の ${itemName}！</span> ${text}`);
+}
+/**
+* 戦闘開始時の装備効果 (栄養素+1・攻撃/すばやさバフ) を適用する。
+* actuallyStartBattle (battle-ui.ts) のステータスリセット直後に呼ばれる。
+* バフは既存のバフ欄へ「強い方を残す」形で書き、戦闘ログと技ログに残す。
+* 栄養素はパーティ共有の胃袋に入るため、戦闘ごとに1回だけ増やす。
+* 胃袋が満杯 (3つ) のときは、計画した組み合わせを押し出さないよう増やさない。
+* 対戦 (PvP) は別エンジンのため、この関数は呼ばれない (効果は持ち込まれない)。
+*/
+function applyBattleStartEquipEffects() {
+	const fighters = typeof getAllFighters === "function" ? getAllFighters() : [];
+	let nutrientDone = false;
+	// 2026/12/09 追加(星5は最強格): 復活効果の使用済みフラグは戦闘ごとにリセットする
+	fighters.forEach((fighter) => {
+		if (fighter) fighter._equipReviveUsed = false;
+	});
+	fighters.forEach((fighter) => {
+		if (!fighter || fighter.hp <= 0) return;
+		getFighterEquipEffects(fighter).forEach((eff) => {
+			const item = eff.item;
+			if (eff.effectId === "startAtkBuff" && eff.buffMult) {
+				const before = fighter.atkBuffMult || 1;
+				fighter.atkBuffMult = Math.max(before, eff.buffMult);
+				fighter.atkBuffTurns = Math.max(fighter.atkBuffTurns || 0, eff.buffTurns || 2);
+				if (typeof window !== "undefined" && typeof window.skillLogBuffApplied === "function") {
+					window.skillLogBuffApplied(fighter.name, item.name, "atk", before, fighter.atkBuffMult, fighter.atkBuffTurns);
+				}
+				equipEffectLog(fighter, item.name, "こうげきりょくが 上がった！");
+			} else if (eff.effectId === "startSpdBuff" && eff.buffMult) {
+				const before = fighter.spdBuffMult || 1;
+				fighter.spdBuffMult = Math.max(before, eff.buffMult);
+				fighter.spdBuffTurns = Math.max(fighter.spdBuffTurns || 0, eff.buffTurns || 3);
+				if (typeof window !== "undefined" && typeof window.skillLogBuffApplied === "function") {
+					window.skillLogBuffApplied(fighter.name, item.name, "spd", before, fighter.spdBuffMult, fighter.spdBuffTurns);
+				}
+				equipEffectLog(fighter, item.name, "すばやくなった！");
+			} else if (eff.effectId === "partyStartBuff" && eff.buffMult) {
+				// 星5固有: みかた全員のこうげき力を上げる (強い方を残す)
+				fighters.filter((f) => f && f.hp > 0).forEach((f) => {
+					const before = f.atkBuffMult || 1;
+					f.atkBuffMult = Math.max(before, eff.buffMult);
+					f.atkBuffTurns = Math.max(f.atkBuffTurns || 0, eff.buffTurns || 3);
+					if (typeof window !== "undefined" && typeof window.skillLogBuffApplied === "function") {
+						window.skillLogBuffApplied(f.name, item.name, "atk", before, f.atkBuffMult, f.atkBuffTurns);
+					}
+				});
+				equipEffectLog(fighter, item.name, "みかた全員の こうげきりょくが 上がった！");
+			} else if (eff.effectId === "nutrientBoost" && !nutrientDone) {
+				nutrientDone = true;
+				const ids = [
+					"protein",
+					"carb",
+					"fat",
+					"vitamin",
+					"mineral"
+				];
+				const names = {
+					protein: "たんぱく質",
+					carb: "炭水化物",
+					fat: "脂質",
+					vitamin: "ビタミン",
+					mineral: "ミネラル"
+				};
+				const want = Math.max(1, eff.nutrientCount || 1);
+				const added = [];
+				for (let i = 0; i < want; i++) {
+					const buffer = typeof window !== "undefined" && typeof window.getNutritionBuffer === "function" ? window.getNutritionBuffer() : [];
+					if (buffer.length >= 3) break;
+					const picked = ids[Math.floor(Math.random() * ids.length)];
+					if (typeof addNutrient === "function") addNutrient(picked);
+					added.push(names[picked] || picked);
+				}
+				if (added.length === 0) {
+					equipEffectLog(fighter, item.name, "胃袋の栄養が いっぱいで 増えなかった。");
+					return;
+				}
+				equipEffectLog(fighter, item.name, `胃袋に ${added.join("と")}が 増えた！`);
+				if (typeof window !== "undefined" && typeof window.updateNutritionBattleUI === "function") window.updateNutritionBattleUI();
+			}
+		});
+	});
+}
+window.applyBattleStartEquipEffects = applyBattleStartEquipEffects;
+/**
+* ラウンド終了時の装備効果 (継続回復) を適用する。
+* finishRoundBookkeeping (battle-ui.ts) の継続ダメージ処理の隣で呼ばれる。
+* 回復量は最大HPの割合で、実際に回復したときだけログを出す。
+*/
+function applyEquipRegenTick() {
+	const fighters = typeof getAllFighters === "function" ? getAllFighters() : [];
+	let healedAny = false;
+	fighters.forEach((fighter) => {
+		if (!fighter || fighter.hp <= 0) return;
+		if (fighter.rotting) return;
+		// 2026/12/09 変更(装備レア度の段階分け): 効果つき装備と星4・星5固有効果の
+		// 回復を合算する (重ね掛けの上限: HP15% / MP8。倒れた味方は回復しない)
+		let regenPct = 0;
+		let mpRegen = 0;
+		let regenItem = null;
+		let mpItem = null;
+		getFighterEquipEffects(fighter).forEach((eff) => {
+			if (eff.regenPct && eff.regenPct > 0) {
+				regenPct += eff.regenPct;
+				regenItem = eff.item;
+			}
+			if (eff.mpRegen && eff.mpRegen > 0) {
+				mpRegen += eff.mpRegen;
+				mpItem = eff.item;
+			}
+		});
+		regenPct = Math.min(.15, regenPct);
+		mpRegen = Math.min(8, mpRegen);
+		const regenItemNow = regenItem;
+		const mpItemNow = mpItem;
+		if (regenPct > 0 && regenItemNow && fighter.hp < fighter.maxHp) {
+			const amount = Math.max(1, Math.round(fighter.maxHp * regenPct));
+			const before = fighter.hp;
+			fighter.hp = Math.min(fighter.maxHp, fighter.hp + amount);
+			if (fighter.hp > before) {
+				healedAny = true;
+				equipEffectLog(fighter, regenItemNow.name, `HPが ${fighter.hp - before} 回復した！`);
+				const mesh = typeof findModelFor === "function" ? findModelFor(fighter) : null;
+				if (mesh && typeof window !== "undefined" && typeof window.spawnHealEffect === "function") {
+					window.spawnHealEffect(mesh, { color: 6021375 });
+				}
+			}
+		}
+		if (mpRegen > 0 && mpItemNow && typeof fighter.mp === "number" && typeof fighter.maxMp === "number" && fighter.mp < fighter.maxMp) {
+			const beforeMp = fighter.mp;
+			fighter.mp = Math.min(fighter.maxMp, fighter.mp + mpRegen);
+			if (fighter.mp > beforeMp) {
+				healedAny = true;
+				equipEffectLog(fighter, mpItemNow.name, `MPが ${fighter.mp - beforeMp} 回復した！`);
+			}
+		}
+	});
+	if (healedAny && typeof window !== "undefined" && typeof window.updateAllyHpList === "function") window.updateAllyHpList();
+}
+window.applyEquipRegenTick = applyEquipRegenTick;
+/**
+* 攻撃が当たったときの装備効果 (確率で敵のこうげき力を下げる) を判定する。
+* 通常攻撃 (executeSingleAttackCore) と攻撃とくぎ (executeSkillAttackCore) の
+* 着弾後に呼ばれる。倒れた敵には付けない。既存のデバフより弱い場合は上書きしない。
+*/
+function maybeApplyEquipDebuffOnHit(fighter, enemy) {
+	if (!fighter || !enemy || enemy.hp <= 0) return;
+	getFighterEquipEffects(fighter).forEach((eff) => {
+		if (eff.effectId !== "atkDownOnHit" || !eff.debuffMult) return;
+		if (Math.random() >= (eff.debuffChance || 0)) return;
+		const before = enemy.atkDebuffMult || 1;
+		if (eff.debuffMult >= before) return;
+		enemy.atkDebuffMult = eff.debuffMult;
+		enemy.atkDebuffTurns = Math.max(enemy.atkDebuffTurns || 0, eff.debuffTurns || 3);
+		if (typeof window !== "undefined" && typeof window.skillLogBuffApplied === "function") {
+			window.skillLogBuffApplied(enemy.type ? enemy.type.name : "てき", eff.item.name, "atkDown", before, eff.debuffMult, enemy.atkDebuffTurns);
+		}
+		equipEffectLog(fighter, eff.item.name, `<b>${typeof escapeHtml === "function" && enemy.type ? escapeHtml(enemy.type.name) : enemy.type ? enemy.type.name : "てき"}</b> の こうげきりょくが さがった！`);
+		if (typeof window !== "undefined" && typeof window.updateHpBar === "function") window.updateHpBar();
+	});
+}
+window.maybeApplyEquipDebuffOnHit = maybeApplyEquipDebuffOnHit;
+/**
+* 2026/12/09 追加(星5は最強格): 反撃 (状態異常無効+反撃の星5装備)。
+* 敵の攻撃でダメージを受けた直後に呼ばれ、30%で攻撃してきた敵へ
+* 自分のこうげき力の50%のダメージを返す。倒れた味方・倒れた敵には出ない。
+*/
+function maybeEquipCounterAttack(target, attacker) {
+	if (!target || !attacker || target.hp <= 0 || attacker.hp <= 0) return;
+	const eff = getFighterEquipEffects(target).find((e) => e.effectId === "statusGuardCounter");
+	if (!eff) return;
+	if (Math.random() >= (eff.counterChance || 0)) return;
+	let dmg = Math.max(1, Math.round((target.atk || 1) * (eff.counterMult || .5)));
+	if ((target.atkBuffTurns || 0) > 0) dmg = Math.round(dmg * (target.atkBuffMult ?? 1));
+	if ((target.atkDebuffTurns || 0) > 0) dmg = Math.round(dmg * (target.atkDebuffMult ?? 1));
+	if ((attacker.defBuffTurns || 0) > 0) dmg = Math.max(1, Math.round(dmg * (attacker.defBuffMult ?? 1)));
+	attacker.hp = Math.max(0, attacker.hp - dmg);
+	equipEffectLog(target, eff.item.name, `反撃！ <b>${typeof escapeHtml === "function" && attacker.type ? escapeHtml(attacker.type.name) : attacker.type ? attacker.type.name : "てき"}</b> に ${dmg} のダメージ！`);
+	const mesh = typeof window !== "undefined" && typeof window.enemyMeshFor === "function" ? window.enemyMeshFor(attacker) : attacker.mesh;
+	// 2026/12/11 追加: 反撃した瞬間が分かる短い動き(受け止めて返す)
+	if (typeof window !== "undefined" && typeof window.playCounterMotion === "function" && typeof findModelFor === "function") {
+		window.playCounterMotion(findModelFor(target), mesh);
+	}
+	if (typeof window !== "undefined" && typeof window.showDamagePopup === "function") {
+		window.showDamagePopup(dmg, false, false, "enemy", false, mesh, false, "", "", attacker.hp <= 0);
+	}
+	if (typeof window !== "undefined" && typeof window.updateHpBar === "function") window.updateHpBar();
+	if (attacker.hp <= 0 && typeof window !== "undefined" && typeof window.handleEnemyDefeated === "function") {
+		window.handleEnemyDefeated(attacker);
+	}
+}
+window.maybeEquipCounterAttack = maybeEquipCounterAttack;
+/**
+* 2026/12/11 追加(キャラ強さ調整): 反撃の構え (パイナップル鎧武者・カニ衛兵隊長・壱)。
+* 構え中 (counterStanceTurns>0) に直接攻撃を受けて生き残ったら、攻撃してきた敵へ
+* 自分のこうげき力×counterMult (既定0.7) のダメージを返す。1ラウンドに1回まで。
+* 継続ダメージ・こんらん攻撃・反撃同士では発動しない (呼び出し側が直接攻撃の
+* 着弾後にだけ呼ぶ)。倒れた味方・倒れた敵には出ない。ぼうぎょ中でも発動する。
+* ダメージには自分の攻撃バフ・攻撃デバフと敵の防御バフを反映する (装備反撃と同方式)。
+*/
+function maybeCounterStanceAttack(target, attacker) {
+	if (!target || !attacker || target.hp <= 0 || attacker.hp <= 0) return;
+	if ((target.counterStanceTurns || 0) <= 0) return;
+	if (target.counterUsedThisRound) return;
+	target.counterUsedThisRound = true;
+	let dmg = Math.max(1, Math.round((target.atk || 1) * (target.counterMult ?? .7)));
+	if ((target.atkBuffTurns || 0) > 0) dmg = Math.round(dmg * (target.atkBuffMult ?? 1));
+	if ((target.atkDebuffTurns || 0) > 0) dmg = Math.round(dmg * (target.atkDebuffMult ?? 1));
+	if ((target.angerTurns || 0) > 0) dmg = Math.round(dmg * (target.angerAtkMult ?? 1.3));
+	if ((attacker.defBuffTurns || 0) > 0) dmg = Math.max(1, Math.round(dmg * (attacker.defBuffMult ?? 1)));
+	attacker.hp = Math.max(0, attacker.hp - dmg);
+	const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+	const enemyName = attacker.type ? attacker.type.name : "てき";
+	log(`<span style="color:var(--gold); font-weight:bold;">${esc(target.name)}の 反撃！ <b>${esc(enemyName)}</b> に ${dmg} のダメージ！</span>`);
+	if (typeof window !== "undefined" && typeof window.skillLogRecordHit === "function") {
+		window.skillLogRecordHit(target.name, enemyName, dmg, { skill: "反撃の構え" });
+	}
+	const mesh = typeof window !== "undefined" && typeof window.enemyMeshFor === "function" ? window.enemyMeshFor(attacker) : attacker.mesh;
+	// 2026/12/11 追加: 反撃した瞬間が分かる短い動き(受け止めて返す)
+	if (typeof window !== "undefined" && typeof window.playCounterMotion === "function" && typeof findModelFor === "function") {
+		window.playCounterMotion(findModelFor(target), mesh);
+	}
+	if (typeof window !== "undefined" && typeof window.showDamagePopup === "function") {
+		// 2026/12/11 修正(夜間点検): とどめのときは保持表示にする (装備反撃・とげ反撃とそろえる)
+		window.showDamagePopup(dmg, false, false, "enemy", false, mesh, false, "", "", attacker.hp <= 0);
+	}
+	if (typeof window !== "undefined" && typeof window.updateHpBar === "function") window.updateHpBar();
+	if (attacker.hp <= 0 && typeof window !== "undefined" && typeof window.handleEnemyDefeated === "function") {
+		window.handleEnemyDefeated(attacker);
+	}
+}
+window.maybeCounterStanceAttack = maybeCounterStanceAttack;
+/**
+* 2026/12/11 追加(キャラ強さ調整): アリーナ敵の反撃の構え。
+* 味方の直接攻撃を受けて生き残った敵が、攻撃×counterMult で反撃する
+* (1ラウンド1回まで)。ダメージには敵の攻撃バフ・攻撃デバフ・おこりと
+* 味方の防御バフを反映する (味方側の反撃の構えと同方式)。
+*/
+function maybeEnemyCounterStanceAttack(enemy, fighter) {
+	if (!enemy || !fighter || enemy.hp <= 0 || fighter.hp <= 0) return;
+	if ((enemy.counterStanceTurns || 0) <= 0) return;
+	if (enemy.counterUsedThisRound) return;
+	enemy.counterUsedThisRound = true;
+	let dmg = Math.max(1, Math.round((enemy.type && enemy.type.atk || 1) * (enemy.counterMult ?? .7)));
+	if ((enemy.atkBuffTurns || 0) > 0) dmg = Math.round(dmg * (enemy.atkBuffMult ?? 1));
+	if ((enemy.atkDebuffTurns || 0) > 0) dmg = Math.round(dmg * (enemy.atkDebuffMult ?? 1));
+	if ((enemy.angerTurns || 0) > 0) dmg = Math.round(dmg * (enemy.angerAtkMult ?? 1.3));
+	if ((fighter.defBuffTurns || 0) > 0) dmg = Math.max(1, Math.round(dmg * (fighter.defBuffMult ?? 1)));
+	fighter.hp = Math.max(0, fighter.hp - dmg);
+	const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+	const enemyName = enemy.type ? enemy.type.name : "てき";
+	log(`<span style="color:var(--gold); font-weight:bold;">${esc(enemyName)}の 反撃！ <b>${esc(fighter.name)}</b> に ${dmg} のダメージ！</span>`);
+	if (typeof window !== "undefined" && typeof window.skillLogRecordHit === "function") {
+		window.skillLogRecordHit(enemyName, fighter.name, dmg, { skill: "反撃の構え" });
+	}
+	const mesh = typeof findModelFor === "function" ? findModelFor(fighter) : null;
+	// 2026/12/11 追加: 反撃した瞬間が分かる短い動き(受け止めて返す)
+	if (typeof window !== "undefined" && typeof window.playCounterMotion === "function") {
+		const counterMesh = typeof window.enemyMeshFor === "function" ? window.enemyMeshFor(enemy) : enemy.mesh;
+		if (counterMesh) window.playCounterMotion(counterMesh, mesh);
+	}
+	if (typeof window !== "undefined" && typeof window.showDamagePopup === "function") {
+		// 2026/12/11 修正(夜間点検): とどめのときは保持表示にする (装備反撃・とげ反撃とそろえる)
+		window.showDamagePopup(dmg, false, false, "ally", false, mesh, false, "", "", fighter.hp <= 0);
+	}
+	if (typeof window !== "undefined" && typeof window.updateAllyHpList === "function") window.updateAllyHpList();
+	if (fighter.hp <= 0) {
+		log(`${esc(fighter.name)} は たおれた！`);
+		if (typeof window !== "undefined" && typeof window.triggerFaintEffect === "function") window.triggerFaintEffect(mesh);
+	}
+}
+window.maybeEnemyCounterStanceAttack = maybeEnemyCounterStanceAttack;
+/**
+* 2026/12/11 追加(キャラ強さ調整): アリーナ敵のかばう(全員型)。
+* 挑発中の敵がいないときだけ、味方の単体直接攻撃の対象をかばう側の敵へ寄せる。
+* 通常の敵はかばう状態を持たないため、通常戦闘では何も起きない。
+*/
+function resolveEnemyCoverTarget(e) {
+	if (!e || e.hp <= 0) return {
+		target: e ?? null,
+		covered: false
+	};
+	const bs = typeof window !== "undefined" ? window.battleState : null;
+	const enemies = bs && Array.isArray(bs.enemies) ? bs.enemies : [];
+	const living = enemies.filter((x) => x.hp > 0 && x.alive !== false);
+	if (living.some((x) => (x.tauntTurns || 0) > 0)) return {
+		target: e,
+		covered: false
+	};
+	const coverer = living.find((x) => x !== e && (x.coverTurns || 0) > 0);
+	if (!coverer) return {
+		target: e,
+		covered: false
+	};
+	const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+	log(`<span style="color:var(--blue); font-weight:bold;">${esc(coverer.type.name)} が ${esc(e.type.name)} を かばった！</span>`);
+	const coverMesh = typeof window.enemyMeshFor === "function" ? window.enemyMeshFor(coverer) : coverer.mesh;
+	if (coverMesh && typeof window.flashStanceShield === "function") window.flashStanceShield(coverMesh);
+	const coveredMesh = typeof window.enemyMeshFor === "function" ? window.enemyMeshFor(e) : e.mesh;
+	if (coverMesh && typeof window.playCoverStepMotion === "function") window.playCoverStepMotion(coverMesh, coveredMesh);
+	return {
+		target: coverer,
+		covered: true
+	};
+}
+window.resolveEnemyCoverTarget = resolveEnemyCoverTarget;
+/**
+* 2026/12/10 追加(ユーザー提案): うに大王の「とげの反撃」。
+* 攻撃を受けて生き残ったとき、攻撃してきた相手にその相手の最大HPの2%の
+* ダメージを与える。割合ダメージなので属性相性・防御・バフは乗らない。
+* 発動するのは直接の攻撃(通常攻撃・とくぎ・必殺技・総攻撃・連携攻撃・
+* 魔法のフォーク・追撃)が当たったときだけで、どく等の継続ダメージ・
+* こんらん攻撃・反撃(装備反撃・とげ同士)では発動しない(連鎖防止)。
+* 倒れる一撃を受けたときは発動しない(生き残ったときだけ)。
+* 敵のうに大王・仲間のうに大王(進化形「深海のうに大王」を含む)の両方に付く。
+*/
+const URCHIN_THORN_PCT = .02;
+const URCHIN_THORN_DESC = "とくせい「とげの反撃」：こうげきを うけると、こうげきした相手に 相手の最大HPの2%のダメージを あたえる";
+function urchinThornDamage(maxHp) {
+	return Math.max(1, Math.round((maxHp || 1) * URCHIN_THORN_PCT));
+}
+function fighterHasUrchinThorns(fighter) {
+	return !!(fighter && fighter.typeRef && fighter.typeRef.thornCounter);
+}
+function enemyHasUrchinThorns(enemy) {
+	return !!(enemy && enemy.type && enemy.type.thornCounter);
+}
+/** 敵のうに大王が味方の攻撃を受けた直後に呼ぶ。攻撃した味方へとげのダメージを返す。 */
+function maybeUrchinThornCounterOnEnemyHit(enemy, fighter) {
+	if (!enemy || !fighter || enemy.hp <= 0 || fighter.hp <= 0) return;
+	if (!enemyHasUrchinThorns(enemy)) return;
+	const dmg = urchinThornDamage(fighter.maxHp);
+	fighter.hp = Math.max(0, fighter.hp - dmg);
+	const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+	log(`<span style="color:var(--dark);">${esc(enemy.type.name)}の とげが 刺さった！ ${esc(fighter.name)}に ${dmg} のダメージ！</span>`);
+	if (typeof window !== "undefined" && typeof window.skillLogRecordHit === "function") {
+		window.skillLogRecordHit(enemy.type.name, fighter.name, dmg, { skill: "とげの反撃" });
+	}
+	const mesh = typeof findModelFor === "function" ? findModelFor(fighter) : null;
+	if (typeof window !== "undefined" && typeof window.showDamagePopup === "function") {
+		window.showDamagePopup(dmg, false, false, "ally", false, mesh, false, "", "", fighter.hp <= 0);
+	}
+	if (typeof window !== "undefined" && typeof window.updateAllyHpList === "function") window.updateAllyHpList();
+	if (fighter.hp <= 0) {
+		log(`${esc(fighter.name)} は たおれた！`);
+		if (typeof window !== "undefined" && typeof window.triggerFaintEffect === "function") window.triggerFaintEffect(mesh);
+	}
+}
+window.maybeUrchinThornCounterOnEnemyHit = maybeUrchinThornCounterOnEnemyHit;
+/** 味方のうに大王が敵の攻撃を受けた直後に呼ぶ。攻撃した敵へとげのダメージを返す。 */
+function maybeUrchinThornCounterOnAllyHit(fighter, enemy) {
+	if (!fighter || !enemy || fighter.hp <= 0 || enemy.hp <= 0) return;
+	if (!fighterHasUrchinThorns(fighter)) return;
+	const dmg = urchinThornDamage(enemy.maxHp);
+	enemy.hp = Math.max(0, enemy.hp - dmg);
+	const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+	const enemyName = enemy.type ? enemy.type.name : "てき";
+	log(`<span style="color:var(--dark);">${esc(fighter.name)}の とげが 刺さった！ ${esc(enemyName)}に ${dmg} のダメージ！</span>`);
+	if (typeof window !== "undefined" && typeof window.skillLogRecordHit === "function") {
+		window.skillLogRecordHit(fighter.name, enemyName, dmg, { skill: "とげの反撃" });
+	}
+	const mesh = typeof window !== "undefined" && typeof window.enemyMeshFor === "function" ? window.enemyMeshFor(enemy) : enemy.mesh;
+	if (typeof window !== "undefined" && typeof window.showDamagePopup === "function") {
+		window.showDamagePopup(dmg, false, false, "enemy", false, mesh, false, "", "", enemy.hp <= 0);
+	}
+	if (typeof window !== "undefined" && typeof window.updateHpBar === "function") window.updateHpBar();
+	if (enemy.hp <= 0 && typeof window !== "undefined" && typeof window.handleEnemyDefeated === "function") {
+		window.handleEnemyDefeated(enemy);
+	}
+}
+window.maybeUrchinThornCounterOnAllyHit = maybeUrchinThornCounterOnAllyHit;
+window.URCHIN_THORN_DESC = URCHIN_THORN_DESC;
+/**
+* 2026/12/11 追加(ユーザー決定): 爆発系の技の自傷ダメージ。
+* 使用者の最大HPの割合 (config.ts の EXPLOSION_SELF_DAMAGE_PCT) を、
+* 技の使用1回につき1回だけ受ける。自傷では倒れずHP1で残る。
+* 自傷は反撃の発動経路 (装備反撃・とげの反撃) を通らないため、
+* 自傷に対して反撃は発動しない。割合ダメージのため防御・バフは乗らない。
+*/
+/** 爆発系のとくぎを使った味方へ自傷を適用する (通常戦闘・アリーナ)。 */
+function applyExplosionSelfDamageToFighter(fighter, skill) {
+	if (!fighter || !skill || fighter.hp <= 0) return;
+	const pct = typeof skill.selfDamagePct === "number" ? skill.selfDamagePct : 0;
+	if (pct <= 0) return;
+	const dmg = typeof window !== "undefined" && typeof window.explosionSelfDamageAmount === "function" ? window.explosionSelfDamageAmount(fighter.hp, fighter.maxHp, pct) : 0;
+	if (dmg <= 0) return;
+	fighter.hp = Math.max(1, fighter.hp - dmg);
+	const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+	log(`<span style="color:var(--dark);">${esc(fighter.name)} は ばくはつの はんどうで ${dmg} のダメージを うけた！</span>`);
+	if (typeof window !== "undefined" && typeof window.skillLogRecordHit === "function") {
+		window.skillLogRecordHit(fighter.name, fighter.name, dmg, { skill: "ばくはつの反動" });
+	}
+	const mesh = typeof findModelFor === "function" ? findModelFor(fighter) : null;
+	if (typeof window !== "undefined" && typeof window.showDamagePopup === "function") {
+		window.showDamagePopup(dmg, false, false, "ally", false, mesh);
+	}
+	if (typeof window !== "undefined" && typeof window.updateAllyHpList === "function") window.updateAllyHpList();
+}
+window.applyExplosionSelfDamageToFighter = applyExplosionSelfDamageToFighter;
+/** 爆発系の攻撃をした敵へ自傷を適用する (通常戦闘・アリーナ)。敵も自傷では倒れない。 */
+function applyExplosionSelfDamageToEnemy(enemy, pct) {
+	if (!enemy || enemy.hp <= 0 || pct <= 0) return;
+	const dmg = typeof window !== "undefined" && typeof window.explosionSelfDamageAmount === "function" ? window.explosionSelfDamageAmount(enemy.hp, enemy.maxHp, pct) : 0;
+	if (dmg <= 0) return;
+	enemy.hp = Math.max(1, enemy.hp - dmg);
+	const esc = typeof escapeHtml === "function" ? escapeHtml : (s) => s;
+	const enemyName = enemy.type ? enemy.type.name : "てき";
+	log(`<span style="color:var(--dark);">${esc(enemyName)} は ばくはつの はんどうで ${dmg} のダメージを うけた！</span>`);
+	if (typeof window !== "undefined" && typeof window.skillLogRecordHit === "function") {
+		window.skillLogRecordHit(enemyName, enemyName, dmg, { skill: "ばくはつの反動" });
+	}
+	const mesh = typeof window !== "undefined" && typeof window.enemyMeshFor === "function" ? window.enemyMeshFor(enemy) : enemy.mesh;
+	if (typeof window !== "undefined" && typeof window.showDamagePopup === "function") {
+		window.showDamagePopup(dmg, false, false, "enemy", false, mesh);
+	}
+	if (typeof window !== "undefined" && typeof window.updateHpBar === "function") window.updateHpBar();
+}
+window.applyExplosionSelfDamageToEnemy = applyExplosionSelfDamageToEnemy;
+/**
+* 2026/12/09 追加(星5は最強格): 復活効果 (再生のマント)。
+* ラウンド終了処理の全滅判定の前に呼ばれ、倒れた味方を戦闘中1回だけ
+* 最大HPの30%で復活させる。復活した人数を返す。
+*/
+function applyEquipReviveOnce() {
+	const fighters = typeof getAllFighters === "function" ? getAllFighters() : [];
+	let revived = 0;
+	fighters.forEach((fighter) => {
+		if (!fighter || fighter.hp > 0) return;
+		if (fighter._equipReviveUsed) return;
+		const eff = getFighterEquipEffects(fighter).find((e) => e.effectId === "reviveOnce");
+		if (!eff) return;
+		fighter._equipReviveUsed = true;
+		fighter.hp = Math.max(1, Math.round(fighter.maxHp * (eff.revivePct || .3)));
+		revived++;
+		equipEffectLog(fighter, eff.item.name, `${typeof escapeHtml === "function" ? escapeHtml(fighter.name) : fighter.name} は ふっかつした！`);
+		const mesh = typeof findModelFor === "function" ? findModelFor(fighter) : null;
+		if (mesh && typeof window !== "undefined") {
+			if (typeof window.triggerReviveVisual === "function") window.triggerReviveVisual(mesh);
+			if (typeof window.triggerSupportTargetReaction === "function") window.triggerSupportTargetReaction(mesh, "revive");
+			if (typeof window.spawnHealEffect === "function") window.spawnHealEffect(mesh, { color: 6021375 });
+		}
+	});
+	if (revived > 0 && typeof window !== "undefined" && typeof window.updateAllyHpList === "function") window.updateAllyHpList();
+	return revived;
+}
+window.applyEquipReviveOnce = applyEquipReviveOnce;
+/**
+* 2026/12/09 追加(星5は破格): 星4以上の装備のステータス補正を現在の表で
+* 再計算する。星5の性能引き上げと効果品の statRarity 変更を、所持済みの
+* 装備にも反映するため。装備中の個体は差分だけ最大HP・こうげき力を調整し、
+* 生存中なら増えたぶんHPも足す (装備し直したときと同じ扱い)。
+* 星3以下は従来どおり所持時の数値を保持する。読み込み時に1回だけ呼ぶ。
+*/
+function refreshHighRarityEquipStats() {
+	if (typeof playerEquipInventory === "undefined" || !Array.isArray(playerEquipInventory)) return;
+	if (typeof getEquipStat !== "function") return;
+	const ownerByItemId = new Map();
+	const fighters = [typeof TRAINER !== "undefined" ? TRAINER : null].concat(typeof party !== "undefined" ? party : [], typeof box !== "undefined" ? box : []).filter((f) => !!f);
+	fighters.forEach((fighter) => {
+		if (!fighter.equips) return;
+		[
+			"頭",
+			"服",
+			"足"
+		].forEach((part) => {
+			const item = fighter.equips[part];
+			if (item && typeof item.id === "number") ownerByItemId.set(item.id, fighter);
+		});
+	});
+	playerEquipInventory.forEach((item) => {
+		if (!item || (item.rarity || 0) < 4) return;
+		const statRarity = item.effectEquipKey ? typeof getEffectEquipDef === "function" && getEffectEquipDef(item.effectEquipKey) ? getEffectEquipDef(item.effectEquipKey).statRarity : item.rarity : item.rarity;
+		const bonus = getEquipStat(item.part, statRarity);
+		const dHp = bonus.hp - (item.hpBonus || 0);
+		const dAtk = bonus.atk - (item.atkBonus || 0);
+		if (dHp === 0 && dAtk === 0) return;
+		item.hpBonus = bonus.hp;
+		item.atkBonus = bonus.atk;
+		const owner = typeof item.id === "number" ? ownerByItemId.get(item.id) : undefined;
+		if (owner) {
+			owner.maxHp = Math.max(1, owner.maxHp + dHp);
+			owner.atk = Math.max(1, owner.atk + dAtk);
+			if (owner.hp > 0) owner.hp = Math.min(owner.maxHp, owner.hp + Math.max(0, dHp));
+			else owner.hp = Math.min(owner.maxHp, owner.hp);
+		}
+	});
+}
+window.refreshHighRarityEquipStats = refreshHighRarityEquipStats;
+/** 専用装備を付ける。種族が合わない・既に他の個体が付けているアイテムは不可。
+*  既に付けているものがあれば先に外す (付け替え)。ステータス補正は無いので数値は触らない。 */
+function equipSignatureItem(fighter, item) {
+	if (!fighter || !item) return false;
+	const def = getSignatureEquipDefOf(fighter);
+	if (!def || item.key !== def.key) return false;
+	if (item.equippedTo && item.equippedTo !== fighter) return false;
+	if (!signatureEquipInventory.includes(item)) return false;
+	if (fighter.signatureEquip === item) return true;
+	unequipSignatureItem(fighter);
+	fighter.signatureEquip = item;
+	item.equippedTo = fighter;
+	fighter._iconUrl = null;
+	fighter._statusPreviewUrl = null;
+	return true;
+}
+/** 専用装備を外す (アイテムは所持リストに残る)。外せたら true */
+function unequipSignatureItem(fighter) {
+	if (!fighter || !fighter.signatureEquip) return false;
+	fighter.signatureEquip.equippedTo = null;
+	fighter.signatureEquip = null;
+	fighter._iconUrl = null;
+	fighter._statusPreviewUrl = null;
+	return true;
+}
+/**
+* 個体が消えるとき (食べる・合成) の後始末。
+* 付けていた専用装備は所持リストに戻す (アイテム自体は消えない)。
+*/
+function detachSignatureEquip(fighter) {
+	if (!fighter || !fighter.signatureEquip) return;
+	fighter.signatureEquip.equippedTo = null;
+	fighter.signatureEquip = null;
+}
+window.detachSignatureEquip = detachSignatureEquip;
+/**
+* ロード後の整合性チェック (normalizeEquipmentOwners の専用装備版)。
+* 種族が合わない装備・所持リストに無い装備・二重リンクを外して所持に戻す。
+*/
+function normalizeSignatureEquips() {
+	const fighters = [typeof TRAINER !== "undefined" ? TRAINER : null].concat(typeof party !== "undefined" ? party : [], typeof box !== "undefined" ? box : []).filter((f) => !!f);
+	const claimed = new Set();
+	fighters.forEach((fighter) => {
+		const item = fighter.signatureEquip;
+		if (!item) return;
+		const def = getSignatureEquipDefOf(fighter);
+		const valid = !!def && item.key === def.key && signatureEquipInventory.includes(item) && !claimed.has(item);
+		if (valid) {
+			claimed.add(item);
+			item.equippedTo = fighter;
+		} else {
+			// 外すだけ (アイテムは所持リスト側に残る。リストに無いものはリンクを切る)
+			if (item.equippedTo === fighter) item.equippedTo = null;
+			fighter.signatureEquip = null;
+		}
+	});
+	// 誰も付けていないのに equippedTo が残っているアイテムはリンクを切る
+	signatureEquipInventory.forEach((item) => {
+		if (item.equippedTo && item.equippedTo.signatureEquip !== item) item.equippedTo = null;
+	});
+}
+window.normalizeSignatureEquips = normalizeSignatureEquips;
+/* ---- 戦闘での効果適用ヘルパー (倍率は config.ts の SIGNATURE_EFFECT_VALUES) ---- */
+function signatureEffectValues() {
+	return typeof SIGNATURE_EFFECT_VALUES !== "undefined" ? SIGNATURE_EFFECT_VALUES : {
+		darkSkillMult: 1.15,
+		aoeSkillMult: 1.1,
+		healMult: 1.15,
+		confuseBonus: .15,
+		tauntDamageMult: .85,
+		bindStickyChance: .5
+	};
+}
+/** 攻撃技の威力への専用装備倍率。闇技 (カカオのかけら) と全体攻撃 (ソースの極意書) */
+function getSignatureSkillDamageMult(fighter, skill, skillElement) {
+	if (!fighter || !skill) return 1;
+	const v = signatureEffectValues();
+	let mult = 1;
+	if (skillElement === "dark" && hasSignatureEffect(fighter, "darkSkillUp")) mult *= v.darkSkillMult;
+	if (skill.aoe && hasSignatureEffect(fighter, "aoeSkillUp")) mult *= v.aoeSkillMult;
+	return mult;
+}
+window.getSignatureSkillDamageMult = getSignatureSkillDamageMult;
+/** 回復技の回復量への専用装備倍率 (ベリーのティアラ) */
+function getSignatureHealMult(fighter) {
+	return hasSignatureEffect(fighter, "healUp") ? signatureEffectValues().healMult : 1;
+}
+window.getSignatureHealMult = getSignatureHealMult;
+/** 挑発中の被ダメージへの専用装備倍率 (ハサミの勲章)。挑発していなければ 1 */
+function getSignatureTauntDamageMult(fighter) {
+	if (!fighter || (fighter.tauntTurns || 0) <= 0) return 1;
+	return hasSignatureEffect(fighter, "tauntGuard") ? signatureEffectValues().tauntDamageMult : 1;
+}
+window.getSignatureTauntDamageMult = getSignatureTauntDamageMult;
+/**
+* デバフ系の技への専用装備の上乗せを反映した技のコピーを返す。
+* - あんこの手裏剣: こんらん付与率 +confuseBonus (上限 0.95)
+* - もちもちお守り: デバフ命中率 +0.25 (上限 1)。もちもちバインド自体は必中 (hitRate 1)
+*   なので、お守りの主効果は「ねばり」(足止めが長引く) 側で出す (battle 側の bindSticky 参照)。
+* 上乗せが無い場合は元の skill をそのまま返す (コピーを作らない)。
+*/
+function applySignatureSkillAdjust(fighter, skill) {
+	if (!fighter || !skill) return skill;
+	let adjusted = null;
+	if ((skill.confuseChance || 0) > 0 && hasSignatureEffect(fighter, "confuseUp")) {
+		adjusted = Object.assign({}, skill);
+		adjusted.confuseChance = Math.min(.95, (skill.confuseChance || 0) + signatureEffectValues().confuseBonus);
+	}
+	if (hasSignatureEffect(fighter, "bindSticky") && (skill.bindTarget || skill.atkDebuffMult)) {
+		adjusted = adjusted || Object.assign({}, skill);
+		adjusted.hitRate = Math.min(1, (typeof skill.hitRate === "number" ? skill.hitRate : 1) + .25);
+	}
+	return adjusted || skill;
+}
+window.applySignatureSkillAdjust = applySignatureSkillAdjust;
+/** もちもちお守りの「ねばり」抽選: 足止めがもう1行動ぶん長引くか */
+function rollSignatureBindSticky(fighter) {
+	if (!hasSignatureEffect(fighter, "bindSticky")) return false;
+	return Math.random() < signatureEffectValues().bindStickyChance;
+}
+window.rollSignatureBindSticky = rollSignatureBindSticky;
+function equipItem(fighter, item) {
+	if (!canUseEquipment(fighter)) return false;
+	if (!item) return false;
+	fighter.equips = fighter.equips || {
+		頭: null,
+		服: null,
+		足: null
+	};
+	const part = item.part;
+	if (fighter.equips[part]) {
+		unequipItem(fighter, part);
+	}
+	fighter.equips[part] = item;
+	item.equippedTo = fighter;
+	fighter.maxHp += item.hpBonus;
+	fighter.atk += item.atkBonus;
+	fighter.hp = Math.min(fighter.maxHp, fighter.hp + item.hpBonus);
+	// 2026/08/04 追加: 頭・服は見た目に反映されるため、装備し直したらアイコンを作り直す
+	// 2026/10/08 修正: 足(ブーツ)も見た目に反映される(外す側は元から対象だった)ので、装備側も対象にする
+	if (part === "頭" || part === "服" || part === "足") fighter._iconUrl = null;
+	// 2026/08/06 追加: プレイヤー本人の「服」なら、フィールド上の見た目(裸⇔着用)も即反映する
+	// 2026/10/08 修正: 頭・足も同様に即反映する。以前は「服」だけ作り直していたため、ぼうしやブーツを
+	// 付けても島の主人公に出ず(標準の帽子のまま)、外しても残り、次に服を着替えた瞬間に突然切り替わっていた
+	if (part === "頭" || part === "服" || part === "足") {
+		fighter._statusPreviewUrl = null;
+		if (fighter.isTrainer && typeof window.refreshPlayerFieldModel === "function") window.refreshPlayerFieldModel();
+		else if (typeof refreshFieldFollowerModel === "function") refreshFieldFollowerModel(fighter);
+	}
+	updatePartyPanel();
+	if (typeof updateAllyHpList === "function" && document.getElementById("battle-overlay").style.display === "flex") {
+		updateAllyHpList();
+	}
+	return true;
+}
+function unequipItem(fighter, part) {
+	if (!canUseEquipment(fighter)) return false;
+	fighter.equips = fighter.equips || {
+		頭: null,
+		服: null,
+		足: null
+	};
+	const item = fighter.equips[part];
+	if (!item) return false;
+	fighter.maxHp = Math.max(1, fighter.maxHp - item.hpBonus);
+	fighter.atk = Math.max(1, fighter.atk - item.atkBonus);
+	fighter.hp = Math.min(fighter.maxHp, fighter.hp);
+	item.equippedTo = null;
+	fighter.equips[part] = null;
+	// すべての部位が見た目に反映されるため、外したらアイコンを作り直す
+	if (part === "頭" || part === "服" || part === "足") fighter._iconUrl = null;
+	// 2026/08/06 追加: プレイヤー本人の「服」なら、フィールド上の見た目(裸⇔着用)も即反映する
+	// 2026/10/08 修正: 頭・足も即反映する(装備側と同じ理由)
+	if (part === "頭" || part === "服" || part === "足") {
+		fighter._statusPreviewUrl = null;
+		if (fighter.isTrainer && typeof window.refreshPlayerFieldModel === "function") window.refreshPlayerFieldModel();
+		else if (typeof refreshFieldFollowerModel === "function") refreshFieldFollowerModel(fighter);
+	}
+	updatePartyPanel();
+	if (typeof updateAllyHpList === "function" && document.getElementById("battle-overlay").style.display === "flex") {
+		updateAllyHpList();
+	}
+	return true;
+}
+/**
+* 装備の自動装着 (2026/08/03 追加)
+* 装備可能な主人公・タケオについて、各部位(頭/服/足)ごとに
+* 持っている中で一番強い(HP+ATKボーナス合計が高い)未装備のそうびを付ける。
+* すでに何か装備していても、より強いものがあれば付け替える。
+* @returns 実際に装着(付け替え含む)した回数
+*/
+function autoEquipAll() {
+	if (typeof playerEquipInventory === "undefined") return 0;
+	const score = (it) => (it.hpBonus || 0) + (it.atkBonus || 0);
+	const parts = [
+		"頭",
+		"服",
+		"足"
+	];
+	const fighters = getAllFighters().filter(canUseEquipment);
+	let changedCount = 0;
+	parts.forEach((part) => {
+		fighters.forEach((fighter) => {
+			fighter.equips = fighter.equips || {
+				頭: null,
+				服: null,
+				足: null
+			};
+			const current = fighter.equips[part];
+			const currentScore = current ? score(current) : -1;
+			// まだ誰にも装備されていない、この部位のそうびの中で一番強いものを探す
+			const best = playerEquipInventory.filter((it) => it.part === part && !it.equippedTo).sort((a, b) => score(b) - score(a))[0];
+			if (best && score(best) > currentScore) {
+				equipItem(fighter, best);
+				changedCount++;
+			}
+		});
+	});
+	return changedCount;
+}
+window.autoEquipAll = autoEquipAll;
+// 2026/08/28 追加: const宣言がwindowに自動で乗らないバグの一括修正(詳細はconfig.ts参照)
+window.TRAINER = TRAINER;
+window.party = party;
+window.box = box;
+window.fieldPartyModels = fieldPartyModels;
+/* =========================================================
+ムキムキマンの仲間化ルート (2026/12/03 追加 da)
+タンパク質の仲間10体を全員集めたら、ムキムキマンとの1対1の
+ボス戦に挑戦できる。勝てば仲間になる(捕獲ではなく勝利で加入)。
+判定は「今までに捕獲したことがある」(caughtMonsters)に、
+パーティ・ボックスにいる仲間を足したものを使う。
+たべられたり期限切れになったりして今いなくても、挑戦権は残る。
+========================================================= */
+/** タンパク質の仲間10体(js/stomach.ts のタンパク質表と同じ顔ぶれ) */
+const PROTEIN_COMPANION_NAMES = [
+	"カニマン",
+	"さけにぎり坊や",
+	"たこやきボンバー",
+	"まぐろ一太刀",
+	"ハンバーグ小僧",
+	"ぎょうざ忍者",
+	"からあげ番長",
+	"うでぐるぐるソーセージ",
+	"しゃぶしゃぶゆらり",
+	"溶岩ステーキ王"
+];
+/** 今までに捕獲したことがある仲間・今パーティ/ボックスにいる仲間の名前一覧 */
+function getOwnedCompanionNames() {
+	const owned = new Set();
+	// 捕獲済み図鑑(今までに捕獲したことがあるもの)
+	try {
+		const caught = typeof caughtMonsters !== "undefined" && caughtMonsters ? caughtMonsters : null;
+		if (caught && typeof caught.forEach === "function") caught.forEach((n) => owned.add(n));
+	} catch (e) {}
+	// 今パーティ/ボックスにいる仲間(捕獲済み図鑑が読めない環境のフォールバックにもなる)
+	try {
+		(party || []).forEach((f) => {
+			if (f && f.typeRef && f.typeRef.name) owned.add(f.typeRef.name);
+		});
+		(box || []).forEach((f) => {
+			if (f && f.typeRef && f.typeRef.name) owned.add(f.typeRef.name);
+		});
+	} catch (e) {}
+	return owned;
+}
+/** タンパク質の仲間10体を全員集めたか(ムキムキマンへの挑戦権) */
+function hasAllProteinCompanions() {
+	const owned = getOwnedCompanionNames();
+	return PROTEIN_COMPANION_NAMES.every((n) => owned.has(n));
+}
+/** まだ集めていないタンパク質の仲間の名前一覧(ヒント表示用) */
+function getMissingProteinCompanions() {
+	const owned = getOwnedCompanionNames();
+	return PROTEIN_COMPANION_NAMES.filter((n) => !owned.has(n));
+}
+/** ムキムキマンが仲間になっているか(加入フラグ or パーティ/ボックスにいる) */
+function hasMukimukimanCompanion() {
+	try {
+		if (typeof storyFlags !== "undefined" && storyFlags && storyFlags.mukimukiJoined) return true;
+	} catch (e) {}
+	return getOwnedCompanionNames().has("ムキムキマン");
+}
+/** ムキムキマン挑戦中かどうかのフラグ。1対1のボス戦の間だけ true。 */
+let mukimukiChallengeActive = false;
+function isMukimukimanChallengeActive() {
+	return mukimukiChallengeActive;
+}
+/**
+* 挑戦開始時のパーティ入れ替え。1対1(主人公だけ)にするため、
+* 仲間をいったん退避して party を空にする。戦闘終了時に
+* endMukimukiChallengeParty() で必ず元に戻す。
+* (保存は戦闘中に行われないので、途中でリロードしてもセーブは壊れない)
+*/
+let savedChallengeParty = null;
+function beginMukimukiChallengeParty() {
+	if (mukimukiChallengeActive) return;
+	mukimukiChallengeActive = true;
+	savedChallengeParty = party.slice();
+	party.length = 0;
+	if (typeof window !== "undefined") window.party = party;
+}
+function endMukimukiChallengeParty() {
+	if (!mukimukiChallengeActive && !savedChallengeParty) return;
+	mukimukiChallengeActive = false;
+	if (savedChallengeParty) {
+		party.length = 0;
+		savedChallengeParty.forEach((f) => party.push(f));
+		savedChallengeParty = null;
+	}
+	if (typeof window !== "undefined") window.party = party;
+}
+window.PROTEIN_COMPANION_NAMES = PROTEIN_COMPANION_NAMES;
+window.getOwnedCompanionNames = getOwnedCompanionNames;
+window.hasAllProteinCompanions = hasAllProteinCompanions;
+window.getMissingProteinCompanions = getMissingProteinCompanions;
+window.hasMukimukimanCompanion = hasMukimukimanCompanion;
+window.isMukimukimanChallengeActive = isMukimukimanChallengeActive;
+window.beginMukimukiChallengeParty = beginMukimukiChallengeParty;
+window.endMukimukiChallengeParty = endMukimukiChallengeParty;
+/* =========================================================
+編成ボーナス (2026/12/03 追加: 栄養を学べる要素)
+パーティ編成(主人公+仲間)の「主な栄養」の種類がそろうほど、
+戦闘で味方の与ダメージが少しだけ上がる上乗せボーナス。
+狙い: 「いろいろな食べ物を組み合わせると強くなる」を、戦闘中に
+食べる栄養(胃袋)だけでなく、仲間の顔ぶれ(編成)でも学べるようにする。
+
+胃袋側の「連携ボーナス」(stomach.ts のバランスボーナス。連携攻撃に
+最大+10%)とは別の仕組み。あちらは戦闘中に食べた栄養、こちらは
+編成した仲間の顔ぶれで決まる。名前も表示も分けてある。
+
+設計:
+- 判定は編成(主人公+パーティの仲間。ゲスト参戦は含めない)から都度計算する。
+セーブには保存しない(編成からいつでも再計算できる)。
+- 主人公を含む各メンバーの栄養は、食べたときと同じ割り当て
+(stomach.ts の getNutrientOfFighter)で引く。主人公もその既存の
+割り当てに従う(個別指定が無いので炭水化物になる)。
+- 数値は控えめ: 種類が 2つで+2%、3つで+4%、4つ以上で+6%(上限)。
+下げる調整は一切なし(そろわない編成は今まで通り)。
+- 適用は戦闘中だけ。戦闘開始時(actuallyStartBattle)に確定させて持ち、
+戦闘終了時(endBattle)に手放す「戦闘中の実効倍率」として扱う。
+基礎ステータス(fighter.atk)は書き換えない。
+- ダメージへの掛け方は、鮮度倍率(getFreshnessAtkMult)と同じ場所に
+並べて掛ける(battle-commands.ts / battle-coop.ts の味方ダメージ式)。
+連携攻撃では連携倍率(上限2.50で丸め済み)とは別枠で、1人ぶんの
+ダメージに鮮度と同じ並びで掛かるため、上限と喧嘩しない。
+- 対戦(PvP)はダメージ計算自体が別(pvp-battle.ts の resolvePvpRound)
+で、上の式を通らない。さらに開始フックも通常戦闘専用なので、
+対戦にこのボーナスが入る経路は無い。
+========================================================= */
+/** 編成ボーナスの上限 (+6%)。これ以上には絶対にならない。 */
+const PARTY_FORMATION_BONUS_MAX = .06;
+/** 栄養の種類数 → 編成ボーナス率。種類が増えるほど少しずつ上がり、+6%で頭打ち。 */
+function partyFormationBonusRateForCount(distinctCount) {
+	if (distinctCount >= 4) return .06;
+	if (distinctCount === 3) return .04;
+	if (distinctCount === 2) return .02;
+	return 0;
+}
+/** 編成ボーナスの対象メンバー (主人公+パーティの仲間。ゲスト参戦は編成ではないので含めない) */
+function getPartyFormationMembers() {
+	return [TRAINER, ...party];
+}
+/** メンバーの主な栄養を、食べたときと同じ割り当てで引く。stomach.ts 未読込なら null。 */
+function partyFormationNutrientOf(fighter) {
+	if (typeof window.getNutrientOfFighter === "function") {
+		const n = window.getNutrientOfFighter(fighter);
+		return typeof n === "string" && n ? n : null;
+	}
+	return null;
+}
+/** 今の編成の栄養の顔ぶれとボーナス率を計算する (編成画面の表示はこちらを使う)。 */
+function getPartyFormationBonusInfo() {
+	const icons = typeof window.NUTRIENT_ICONS !== "undefined" && window.NUTRIENT_ICONS ? window.NUTRIENT_ICONS : {};
+	const entries = getPartyFormationMembers().map((f) => {
+		const nutrient = partyFormationNutrientOf(f);
+		return {
+			memberName: f.name || "",
+			nutrient,
+			nutrientName: nutrient ? typeof window.getNutritionDisplayName === "function" ? window.getNutritionDisplayName(nutrient) : nutrient : "",
+			icon: nutrient ? icons[nutrient] || "" : ""
+		};
+	});
+	const distinct = new Set(entries.map((e) => e.nutrient).filter((n) => !!n));
+	const rate = Math.min(PARTY_FORMATION_BONUS_MAX, partyFormationBonusRateForCount(distinct.size));
+	return {
+		rate,
+		distinctCount: distinct.size,
+		entries
+	};
+}
+/** 今の編成の編成ボーナス率 (0〜0.06)。 */
+function getPartyFormationBonusRate() {
+	return getPartyFormationBonusInfo().rate;
+}
+/** いま戦闘に適用中の編成ボーナス率。戦闘の外では 0。 */
+let activePartyFormationBonusRate = 0;
+/** 戦闘開始時に、今の編成からボーナスを確定させる。通常戦闘の開始時だけ呼ぶ。 */
+function beginPartyFormationBonus() {
+	activePartyFormationBonusRate = getPartyFormationBonusRate();
+	return activePartyFormationBonusRate;
+}
+/** 戦闘終了時に、適用中のボーナスを手放す。 */
+function endPartyFormationBonus() {
+	activePartyFormationBonusRate = 0;
+}
+/** いま戦闘に適用中の編成ボーナス率 (表示用)。 */
+function getActivePartyFormationBonusRate() {
+	return activePartyFormationBonusRate;
+}
+/**
+* 戦闘中の味方の与ダメージ倍率 (編成ボーナスぶん)。
+* 鮮度倍率(getFreshnessAtkMult)と同じ並びで、味方のダメージ式に掛ける。
+* 戦闘の外・対戦では beginPartyFormationBonus が呼ばれないため、常に 1。
+*/
+function getPartyFormationBonusMult(_fighter) {
+	return 1 + activePartyFormationBonusRate;
+}
+window.getPartyFormationBonusInfo = getPartyFormationBonusInfo;
+window.getPartyFormationBonusRate = getPartyFormationBonusRate;
+window.beginPartyFormationBonus = beginPartyFormationBonus;
+window.endPartyFormationBonus = endPartyFormationBonus;
+window.getActivePartyFormationBonusRate = getActivePartyFormationBonusRate;
+window.getPartyFormationBonusMult = getPartyFormationBonusMult;
+window.PARTY_FORMATION_BONUS_MAX = PARTY_FORMATION_BONUS_MAX;

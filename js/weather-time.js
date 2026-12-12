@@ -1,0 +1,560 @@
+// 2026/12/06 変更: 天気・時間帯の常時表示(島画面のピル)は廃止した
+// (ユーザー要望「くもりとかの情報いらない」)。表示専用のラベル定数は削除。
+// 天気そのものの演出・効果(空の見た目、雨、見つかりやすさ、速度)は残る。
+/* Intl のフォーマッタは作り直すと重いので、1つだけ作って使い回す。 */
+let jstHourFormatter = null;
+let jstDayFormatter = null;
+function getJstHourFormatter() {
+	if (jstHourFormatter) return jstHourFormatter;
+	try {
+		jstHourFormatter = new Intl.DateTimeFormat("sv-SE", {
+			timeZone: "Asia/Tokyo",
+			hour: "2-digit",
+			hour12: false
+		});
+	} catch (_e) {
+		jstHourFormatter = null;
+	}
+	return jstHourFormatter;
+}
+function getJstDayFormatter() {
+	if (jstDayFormatter) return jstDayFormatter;
+	try {
+		jstDayFormatter = new Intl.DateTimeFormat("sv-SE", {
+			timeZone: "Asia/Tokyo",
+			year: "numeric",
+			month: "2-digit",
+			day: "2-digit"
+		});
+	} catch (_e) {
+		jstDayFormatter = null;
+	}
+	return jstDayFormatter;
+}
+/** Asia/Tokyo の「今」の時(0-23)。端末の時刻は使わない(ログインボーナス等と同じ)。 */
+function getGameJstHour(date) {
+	const fmt = getJstHourFormatter();
+	if (fmt) {
+		try {
+			const parts = fmt.formatToParts(date || new Date());
+			const hourPart = parts.find((p) => p.type === "hour");
+			const h = hourPart ? parseInt(hourPart.value, 10) : NaN;
+			if (Number.isFinite(h)) return h === 24 ? 0 : h;
+		} catch (_e) {}
+	}
+	return (date || new Date()).getHours();
+}
+window.getGameJstHour = getGameJstHour;
+/** Asia/Tokyo の日付キー 'YYYY-MM-DD'。天気のハッシュと夜宝箱のIDに使う。 */
+function getGameDayKey(date) {
+	const fmt = getJstDayFormatter();
+	if (fmt) {
+		try {
+			return fmt.format(date || new Date());
+		} catch (_e) {}
+	}
+	const d = date || new Date();
+	const y = d.getFullYear(), m = String(d.getMonth() + 1).padStart(2, "0"), day = String(d.getDate()).padStart(2, "0");
+	return `${y}-${m}-${day}`;
+}
+window.getGameDayKey = getGameDayKey;
+/** 時間帯: 朝 5-10 / 昼 10-18 / 夜 18-5 (島の発見物と同じ区切り)。 */
+function getGameTimeSlot(date) {
+	const h = getGameJstHour(date);
+	if (h >= 5 && h < 10) return "morning";
+	if (h >= 10 && h < 18) return "day";
+	return "evening";
+}
+window.getGameTimeSlot = getGameTimeSlot;
+/** 今日の天気を日付のハッシュで決める(1日中同じ。セーブ項目なし)。
+*  日付ハッシュで決める考え方。
+*  雨 20% / くもり 30% / 晴れ 50%。 */
+function getTodayWeather(date) {
+	const key = getGameDayKey(date);
+	let hash = 7;
+	for (let i = 0; i < key.length; i++) hash = hash * 31 + key.charCodeAt(i) >>> 0;
+	const roll = hash % 10;
+	if (roll < 2) return "rainy";
+	if (roll < 5) return "cloudy";
+	return "sunny";
+}
+window.getTodayWeather = getTodayWeather;
+/** 天気による移動速度の倍率(晴れ=少し速い、くもり=少し遅い、雨=遅い)。 */
+function getWeatherMoveSpeedMult(weather) {
+	const w = weather || getTodayWeather();
+	if (w === "sunny") return 1.05;
+	if (w === "cloudy") return .95;
+	return .9;
+}
+window.getWeatherMoveSpeedMult = getWeatherMoveSpeedMult;
+/** 天気による敵の視界の倍率(くもり=見つかりにくい、雨=少し見つかりにくい)。 */
+function getWeatherVisionMult(weather) {
+	const w = weather || getTodayWeather();
+	if (w === "cloudy") return .8;
+	if (w === "rainy") return .9;
+	return 1;
+}
+window.getWeatherVisionMult = getWeatherVisionMult;
+/** レアな魚(ブリ・マグロ)の出やすさの倍率(雨の日は×2、夜は×2。釣りで使う)。 */
+function getFishingRareWeightMult(date) {
+	let mult = 1;
+	if (getTodayWeather(date) === "rainy") mult *= 2;
+	if (getGameTimeSlot(date) === "evening") mult *= 2;
+	return mult;
+}
+window.getFishingRareWeightMult = getFishingRareWeightMult;
+/** 夜の深さ(0=昼、1=真夜中)。19-4時は1、8-16時は0、その間はなめらかに変わる。
+* 2026/12/03 修正(第1周QA): 4-8時と16-19時のランプが逆向きだった。
+* 旧: 4時→0・8時→1(朝になるほど暗くなる)／16時→1・19時→0(夕方になるほど明るくなる)。
+* 8時・16時・19時の境目で明るさが跳んでいた。正: 4時→1・8時→0／16時→0・19時→1。 */
+function getNightFactor(hour) {
+	const h = typeof hour === "number" ? hour : getGameJstHour();
+	if (h >= 19 || h < 4) return 1;
+	if (h >= 8 && h < 16) return 0;
+	if (h >= 4 && h < 8) return 1 - (h - 4) / 4;
+	return (h - 16) / 3;
+}
+window.getNightFactor = getNightFactor;
+/** 朝の暖かさ(0-1)。5-9時だけ。朝日で少し暖色に寄せる。 */
+function getMorningFactor(hour) {
+	const h = typeof hour === "number" ? hour : getGameJstHour();
+	if (h >= 5 && h < 7) return (h - 5) / 2;
+	if (h >= 7 && h < 9) return 1 - (h - 7) / 2;
+	return 0;
+}
+window.getMorningFactor = getMorningFactor;
+/** 16進カラーを t (0-1) で補間する。 */
+function lerpColorHex(a, b, t) {
+	const ar = a >> 16 & 255, ag = a >> 8 & 255, ab = a & 255;
+	const br = b >> 16 & 255, bg = b >> 8 & 255, bb = b & 255;
+	const r = Math.round(ar + (br - ar) * t), g = Math.round(ag + (bg - ag) * t), bl = Math.round(ab + (bb - ab) * t);
+	return r << 16 | g << 8 | bl;
+}
+window.lerpColorHex = lerpColorHex;
+/** 時間帯・天気から目標の雰囲気を計算する(純粋関数。テストしやすい形)。
+*  夜は hemi×0.6・sun×0.55 まで暗くするが、下限(hemi 0.4・sun 0.2)を下回らない。
+*  ステージ11のような暗いステージでも、元の値の6割までしか暗くならない。 */
+function computeAtmosphereTarget(base, weather, hour) {
+	const night = getNightFactor(hour);
+	const morning = getMorningFactor(hour);
+	let hemi = base.hemi, sun = base.sun;
+	let hemiSky = base.hemiSky, hemiGround = base.hemiGround, sunColor = base.sunColor;
+	let fog = base.fog, fogNear = base.fogNear, fogFar = base.fogFar, bg = base.bg;
+	// 夜: 暗くする(ただし下限あり)。空と霧は紺色に寄せる。
+	hemi *= 1 - .4 * night;
+	sun *= 1 - .45 * night;
+	hemiSky = lerpColorHex(hemiSky, 2766160, night * .7);
+	hemiGround = lerpColorHex(hemiGround, 1709606, night * .7);
+	sunColor = lerpColorHex(sunColor, 9414872, night * .7);
+	fog = lerpColorHex(fog, 1712184, night * .7);
+	bg = lerpColorHex(bg, 1317422, night * .7);
+	fogNear *= 1 - .3 * night;
+	fogFar *= 1 - .2 * night;
+	// 朝: 少し暖色に寄せる。
+	sunColor = lerpColorHex(sunColor, 0xffd9a0, morning * .6);
+	hemiSky = lerpColorHex(hemiSky, 0xffe3b3, morning * .3);
+	// 雨: さらに暗く、霧を濃く。くもり: 少し暗く。
+	if (weather === "rainy") {
+		hemi *= .85;
+		sun *= .7;
+		fog = lerpColorHex(fog, 6978186, .5);
+		bg = lerpColorHex(bg, 5925498, .4);
+		fogNear *= .85;
+		fogFar *= .9;
+	} else if (weather === "cloudy") {
+		hemi *= .9;
+		sun *= .75;
+	}
+	// 明るさの下限(暗くしすぎない)。
+	hemi = Math.max(hemi, .4);
+	sun = Math.max(sun, .2);
+	return {
+		hemi,
+		sun,
+		hemiSky,
+		hemiGround,
+		sunColor,
+		fog,
+		fogNear,
+		fogFar,
+		bg,
+		nightFactor: night
+	};
+}
+window.computeAtmosphereTarget = computeAtmosphereTarget;
+/** シーン内の PointLight を夜だけ明るくする(たいまつ・ランタン・街灯の光)。
+*  消えている明かり(今の強さが0)は起こさない。元の強さは userData に一度だけ記録する
+*  (ステージ12の松明パズルのように、後から点いたり消えたりする明かりにも対応する)。 */
+function applyNightLightBoost(scene, nightFactor) {
+	if (!scene || typeof scene.traverse !== "function") return;
+	const boost = 1 + .35 * nightFactor;
+	scene.traverse((obj) => {
+		if (!obj || !obj.isPointLight) return;
+		if (obj.intensity <= 0) return;
+		if (typeof obj.userData._weatherBaseIntensity !== "number" || obj.userData._weatherBaseIntensity <= 0) {
+			obj.userData._weatherBaseIntensity = obj.intensity;
+		}
+		obj.intensity = obj.userData._weatherBaseIntensity * boost;
+	});
+}
+window.applyNightLightBoost = applyNightLightBoost;
+/* ---- フィールド(迷宮・村) ---- */
+let fieldAtmosphereBase = null;
+let fieldAtmosphereBaseGeneration = null;
+let lastFieldAtmosphereKey = "";
+/** 今のフィールドシーンの雰囲気を「元」として記録する。 */
+function captureFieldAtmosphereBase() {
+	const scene = typeof window.scene !== "undefined" ? window.scene : null;
+	const hemi = typeof window.hemi !== "undefined" && window.hemi ? window.hemi : null;
+	const sun = typeof window.sun !== "undefined" && window.sun ? window.sun : null;
+	return {
+		hemi: hemi ? hemi.intensity : .67,
+		sun: sun ? sun.intensity : .55,
+		hemiSky: hemi && hemi.color ? hemi.color.getHex() : 0xffffff,
+		hemiGround: hemi && hemi.groundColor ? hemi.groundColor.getHex() : 5597999,
+		sunColor: sun && sun.color ? sun.color.getHex() : 0xfff6e0,
+		fog: scene && scene.fog ? scene.fog.color.getHex() : 9425128,
+		fogNear: scene && scene.fog ? scene.fog.near : 30,
+		fogFar: scene && scene.fog ? scene.fog.far : 70,
+		bg: scene && scene.background && typeof scene.background.getHex === "function" ? scene.background.getHex() : 9425128
+	};
+}
+/** 記録した「元」を捨てる(resetFieldAtmosphere() が雰囲気を初期値に戻したときに呼ぶ)。 */
+function invalidateFieldAtmosphereBase() {
+	fieldAtmosphereBase = null;
+	fieldAtmosphereBaseGeneration = null;
+	lastFieldAtmosphereKey = "";
+}
+window.invalidateFieldAtmosphereBase = invalidateFieldAtmosphereBase;
+/** フィールド(迷宮・村)の雰囲気を時間帯・天気に合わせる。
+*  ステージごとの雰囲気上書き(ステージ10・11など)は「元」として取り込むため、
+*  シーンが切り替わったタイミング(mazeSceneGeneration の変化)で元を取り直す。 */
+function applyFieldAtmosphere() {
+	const scene = typeof window.scene !== "undefined" ? window.scene : null;
+	if (!scene) return;
+	// 2026/12/03 追加(第3周QA・R3-1): 村の家の中では適用しない。vtSetIndoor() が一度だけ
+	// 設定する室内の暗い背景・光を、時間帯・天気の雰囲気で上書きしてしまうため。
+	// ここで return すると「元」の取り直しもしないので、屋外の雰囲気を元にしたまま保てる。
+	// 外へ出ると vtSetIndoor(false) でフラグが落ち、次回の適用からまた反映される。
+	if (typeof window !== "undefined" && window.vtIndoor) return;
+	const generation = typeof mazeSceneGeneration === "number" ? mazeSceneGeneration : null;
+	if (fieldAtmosphereBase === null || generation !== fieldAtmosphereBaseGeneration) {
+		fieldAtmosphereBase = captureFieldAtmosphereBase();
+		fieldAtmosphereBaseGeneration = generation;
+	}
+	const hour = getGameJstHour();
+	const weather = getTodayWeather();
+	const key = `${hour}:${weather}:${generation}`;
+	if (key === lastFieldAtmosphereKey) return;
+	lastFieldAtmosphereKey = key;
+	const target = computeAtmosphereTarget(fieldAtmosphereBase, weather, hour);
+	const hemi = typeof window.hemi !== "undefined" && window.hemi ? window.hemi : null;
+	const sun = typeof window.sun !== "undefined" && window.sun ? window.sun : null;
+	if (hemi) {
+		hemi.intensity = target.hemi;
+		if (hemi.color) hemi.color.setHex(target.hemiSky);
+		if (hemi.groundColor) hemi.groundColor.setHex(target.hemiGround);
+	}
+	if (sun) {
+		sun.intensity = target.sun;
+		if (sun.color) sun.color.setHex(target.sunColor);
+	}
+	if (scene.fog) {
+		scene.fog.color.setHex(target.fog);
+		scene.fog.near = target.fogNear;
+		scene.fog.far = target.fogFar;
+	}
+	if (scene.background && typeof scene.background.setHex === "function") scene.background.setHex(target.bg);
+	applyNightLightBoost(scene, target.nightFactor);
+}
+window.applyFieldAtmosphere = applyFieldAtmosphere;
+/* ---- 島 ---- */
+let islandAtmosphereBase = null;
+let lastIslandAtmosphereKey = "";
+/** タイトル画面のキービジュアル表示中か(main.ts の titleScreenOpen)。
+*  タイトルでは実時刻が夜でも島を明るい昼の姿で見せるため、雰囲気の計算だけ
+*  昼・晴れに寄せる。夜の敵・釣り等のゲーム側の判定は実時刻のまま変えない。 */
+function isTitlePreviewActive() {
+	return typeof titleScreenOpen !== "undefined" && !!titleScreenOpen;
+}
+window.isTitlePreviewActive = isTitlePreviewActive;
+/** 島の雰囲気を時間帯・天気に合わせる。オープニングカットシーン中は触らない
+*  (カットシーンが STORM→CLEAR の光を補間しているため。終わった後の更新で反映される)。
+*  タイトル画面表示中は、夜でもキービジュアルが暗くならないよう昼・晴れで計算する。 */
+function applyIslandAtmosphere() {
+	if (typeof openingCutscenePlaying !== "undefined" && openingCutscenePlaying) return;
+	const scene = typeof islandScene !== "undefined" ? islandScene : null;
+	if (!scene) return;
+	if (islandAtmosphereBase === null) {
+		const hemi = typeof islandHemi !== "undefined" && islandHemi ? islandHemi : null;
+		const sun = typeof islandSun !== "undefined" && islandSun ? islandSun : null;
+		islandAtmosphereBase = {
+			hemi: hemi ? hemi.intensity : .67,
+			sun: sun ? sun.intensity : .55,
+			hemiSky: hemi && hemi.color ? hemi.color.getHex() : 0xffe3b3,
+			hemiGround: hemi && hemi.groundColor ? hemi.groundColor.getHex() : 0x9a7a5a,
+			sunColor: sun && sun.color ? sun.color.getHex() : 0xffd9a0,
+			fog: scene.fog ? scene.fog.color.getHex() : 0xa8d8e8,
+			fogNear: scene.fog ? scene.fog.near : 45,
+			fogFar: scene.fog ? scene.fog.far : 120,
+			bg: scene.background && typeof scene.background.getHex === "function" ? scene.background.getHex() : 8893910
+		};
+	}
+	const titlePreview = isTitlePreviewActive();
+	const hour = titlePreview ? 12 : getGameJstHour();
+	const weather = titlePreview ? "sunny" : getTodayWeather();
+	const key = `${titlePreview ? "title:" : ""}${hour}:${weather}`;
+	if (key === lastIslandAtmosphereKey) return;
+	lastIslandAtmosphereKey = key;
+	const target = computeAtmosphereTarget(islandAtmosphereBase, weather, hour);
+	const hemi = typeof islandHemi !== "undefined" && islandHemi ? islandHemi : null;
+	const sun = typeof islandSun !== "undefined" && islandSun ? islandSun : null;
+	if (hemi) {
+		hemi.intensity = target.hemi;
+		if (hemi.color) hemi.color.setHex(target.hemiSky);
+		if (hemi.groundColor) hemi.groundColor.setHex(target.hemiGround);
+	}
+	if (sun) {
+		sun.intensity = target.sun;
+		if (sun.color) sun.color.setHex(target.sunColor);
+	}
+	if (scene.fog) {
+		scene.fog.color.setHex(target.fog);
+		scene.fog.near = target.fogNear;
+		scene.fog.far = target.fogFar;
+	}
+	if (scene.background && typeof scene.background.setHex === "function") scene.background.setHex(target.bg);
+	updateIslandStreetlights(target.nightFactor);
+	applyNightLightBoost(scene, target.nightFactor);
+}
+window.applyIslandAtmosphere = applyIslandAtmosphere;
+/* ---------------------------------------------------------
+雨(THREE.Points。1つの Points につき1シーン分。新しい PointLight は作らない)
+--------------------------------------------------------- */
+const RAIN_DROP_COUNT = 500;
+const RAIN_AREA = 34;
+const RAIN_HEIGHT = 16;
+const RAIN_FALL_SPEED = 14;
+const RAIN_DRIFT_X = -2.5;
+let fieldRain = null;
+let islandRain = null;
+function createRainPoints() {
+	const geo = new THREE.BufferGeometry();
+	const positions = new Float32Array(RAIN_DROP_COUNT * 3);
+	for (let i = 0; i < RAIN_DROP_COUNT; i++) {
+		positions[i * 3] = (Math.random() - .5) * RAIN_AREA;
+		positions[i * 3 + 1] = Math.random() * RAIN_HEIGHT;
+		positions[i * 3 + 2] = (Math.random() - .5) * RAIN_AREA;
+	}
+	geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+	const mat = new THREE.PointsMaterial({
+		color: 0xaaccee,
+		size: .14,
+		transparent: true,
+		opacity: .55,
+		depthWrite: false
+	});
+	const points = new THREE.Points(geo, mat);
+	points.frustumCulled = false;
+	return points;
+}
+/** 雨の表示・非表示を切り替える(雨の日だけ表示する)。 */
+function setRainVisible(visible) {
+	const fieldScene = typeof window.scene !== "undefined" ? window.scene : null;
+	const islandSceneObj = typeof islandScene !== "undefined" ? islandScene : null;
+	if (visible && fieldScene && !fieldRain) {
+		fieldRain = createRainPoints();
+		fieldScene.add(fieldRain);
+	}
+	if (visible && islandSceneObj && !islandRain) {
+		islandRain = createRainPoints();
+		islandSceneObj.add(islandRain);
+	}
+	if (fieldRain) fieldRain.visible = visible;
+	if (islandRain) islandRain.visible = visible;
+}
+window.setRainVisible = setRainVisible;
+/** 雨粒を落とす(毎フレーム)。カメラのまわりに留まるよう包み込む。 */
+function updateRainPoints(points, camera, dt) {
+	if (!points || !camera) return;
+	const attr = points.geometry.getAttribute("position");
+	const arr = attr.array;
+	const cx = camera.position.x, cz = camera.position.z;
+	const fall = RAIN_FALL_SPEED * dt;
+	const drift = RAIN_DRIFT_X * dt;
+	const half = RAIN_AREA / 2;
+	for (let i = 0; i < RAIN_DROP_COUNT; i++) {
+		let y = (arr[i * 3 + 1] ?? 0) - fall;
+		let x = (arr[i * 3] ?? 0) + drift;
+		let z = arr[i * 3 + 2] ?? 0;
+		if (y < 0) {
+			// 下まで落ちたら上に戻す(dtが大きくても1回で正しく戻るよう剰余で包み込む)。
+			y = RAIN_HEIGHT + y % RAIN_HEIGHT;
+			x = cx + (Math.random() - .5) * RAIN_AREA;
+			z = cz + (Math.random() - .5) * RAIN_AREA;
+		}
+		if (x < cx - half) x += RAIN_AREA;
+		if (x > cx + half) x -= RAIN_AREA;
+		if (z < cz - half) z += RAIN_AREA;
+		if (z > cz + half) z -= RAIN_AREA;
+		arr[i * 3] = x;
+		arr[i * 3 + 1] = y;
+		arr[i * 3 + 2] = z;
+	}
+	attr.needsUpdate = true;
+}
+/* ---------------------------------------------------------
+夜の街灯・ホタル・夜の釣り場(島)
+--------------------------------------------------------- */
+/* 2026/12/08 撤去: ここで広場の四隅に街灯を4本立てていたが、island-scene.ts の
+広場の街灯(±3.8)とほぼ同じ位置に重なって8本に見えていた(実機指摘)。
+街灯は island-scene.ts 側の2本に一本化し、こちらは何もしない。
+呼び出し側(island-stage.ts)と夜の明るさ更新は残しても害がない形にしておく。 */
+let islandStreetlightGlows = [];
+let islandStreetlightsMounted = false;
+/** 旧・夜の街灯の配置。街灯は island-scene.ts 側に一本化したため何もしない。 */
+function mountIslandStreetlights() {
+	islandStreetlightsMounted = true;
+}
+window.mountIslandStreetlights = mountIslandStreetlights;
+/** 夜は街灯の玉を明るく、昼は消えた色にする。 */
+function updateIslandStreetlights(nightFactor) {
+	islandStreetlightGlows.forEach((mat) => {
+		if (!mat || !mat.color) return;
+		mat.color.setHex(nightFactor > .5 ? 0xffe9a0 : 9075290);
+	});
+}
+window.updateIslandStreetlights = updateIslandStreetlights;
+/* ---- ホタル ---- */
+const FIREFLY_COUNT = 24;
+let islandFireflies = null;
+let islandFirefliesBase = null;
+let islandFirefliesPhase = null;
+/** 島の噴水のまわりにホタルを置く(初回だけ。泉の浮く光の粒と同じ作り)。 */
+function mountIslandFireflies() {
+	if (islandFireflies) return;
+	const scene = typeof islandScene !== "undefined" ? islandScene : null;
+	if (!scene || typeof THREE === "undefined") return;
+	const geo = new THREE.BufferGeometry();
+	const positions = new Float32Array(FIREFLY_COUNT * 3);
+	const base = new Float32Array(FIREFLY_COUNT * 3);
+	const phase = new Float32Array(FIREFLY_COUNT);
+	for (let i = 0; i < FIREFLY_COUNT; i++) {
+		const angle = Math.random() * Math.PI * 2;
+		const radius = 2.5 + Math.random() * 5;
+		const x = Math.cos(angle) * radius;
+		const z = Math.sin(angle) * radius;
+		const y = .4 + Math.random() * 1.4;
+		positions[i * 3] = x;
+		positions[i * 3 + 1] = y;
+		positions[i * 3 + 2] = z;
+		base[i * 3] = x;
+		base[i * 3 + 1] = y;
+		base[i * 3 + 2] = z;
+		phase[i] = Math.random() * Math.PI * 2;
+	}
+	geo.setAttribute("position", new THREE.BufferAttribute(positions, 3));
+	const mat = new THREE.PointsMaterial({
+		color: 0xd8ff9a,
+		size: .18,
+		transparent: true,
+		opacity: .9,
+		depthWrite: false
+	});
+	const points = new THREE.Points(geo, mat);
+	points.frustumCulled = false;
+	points.visible = false;
+	scene.add(points);
+	islandFireflies = points;
+	islandFirefliesBase = base;
+	islandFirefliesPhase = phase;
+}
+window.mountIslandFireflies = mountIslandFireflies;
+let fireflyTime = 0;
+function updateFireflies(dt, nightFactor) {
+	if (!islandFireflies || !islandFirefliesBase || !islandFirefliesPhase) return;
+	islandFireflies.visible = nightFactor > .5;
+	if (!islandFireflies.visible) return;
+	fireflyTime += dt;
+	const attr = islandFireflies.geometry.getAttribute("position");
+	const arr = attr.array;
+	const base = islandFirefliesBase;
+	const phase = islandFirefliesPhase;
+	for (let i = 0; i < FIREFLY_COUNT; i++) {
+		arr[i * 3] = (base[i * 3] ?? 0) + Math.sin(fireflyTime * .6 + (phase[i] ?? 0)) * .5;
+		arr[i * 3 + 1] = (base[i * 3 + 1] ?? 0) + Math.sin(fireflyTime * 1.1 + (phase[i] ?? 0) * 2) * .3;
+		arr[i * 3 + 2] = (base[i * 3 + 2] ?? 0) + Math.cos(fireflyTime * .5 + (phase[i] ?? 0)) * .5;
+	}
+	attr.needsUpdate = true;
+	islandFireflies.material.opacity = .55 + .35 * Math.sin(fireflyTime * 2);
+}
+/* ---- 夜の釣り場 ---- */
+let nightFishingSpotMarker = null;
+let nightFishingSpotMounted = false;
+/** 夜だけの釣り場(島の桟橋の先に浮かぶ月明かりの魚影マーカー)。
+*  夜に島の桟橋で釣ると、レアな魚(ブリ・マグロ)が出やすくなる。 */
+function mountNightFishingSpot() {
+	if (nightFishingSpotMounted) return;
+	const scene = typeof islandScene !== "undefined" ? islandScene : null;
+	if (!scene || typeof THREE === "undefined") return;
+	nightFishingSpotMounted = true;
+	const dockEnd = typeof FISHING_DOCK_END !== "undefined" && FISHING_DOCK_END ? FISHING_DOCK_END : {
+		x: -13.5,
+		z: 12
+	};
+	const marker = new THREE.Mesh(new THREE.SphereGeometry(.28, 10, 8), new THREE.MeshBasicMaterial({
+		color: 8247295,
+		transparent: true,
+		opacity: .9
+	}));
+	marker.position.set(dockEnd.x, .7, dockEnd.z);
+	marker.visible = false;
+	scene.add(marker);
+	nightFishingSpotMarker = marker;
+}
+window.mountNightFishingSpot = mountNightFishingSpot;
+let nightSpotTime = 0;
+function updateNightFishingSpot(dt, nightFactor) {
+	if (!nightFishingSpotMarker) return;
+	nightFishingSpotMarker.visible = nightFactor > .5;
+	if (!nightFishingSpotMarker.visible) return;
+	nightSpotTime += dt;
+	nightFishingSpotMarker.position.y = .7 + Math.sin(nightSpotTime * 1.4) * .15;
+	const s = 1 + Math.sin(nightSpotTime * 2.2) * .15;
+	nightFishingSpotMarker.scale.set(s, s, s);
+}
+/* ---------------------------------------------------------
+毎フレームの更新(main.ts の animate() から呼ぶ)
+--------------------------------------------------------- */
+let lastWeatherTimeCheckMs = 0;
+let lastWeatherTimeKey = "";
+function getRainCamera(isIsland) {
+	if (typeof window === "undefined") return null;
+	if (isIsland && window.islandCamera) return window.islandCamera;
+	if (window.camera) return window.camera;
+	return null;
+}
+/** 毎フレーム main.ts の animate() から呼ぶ。
+*  雰囲気の適用はキーが変わったときだけ(1時間に1回程度+1秒ごとの再確認)。
+*  雨・ホタルの動きは毎フレーム。 */
+function updateWeatherTime(dt) {
+	const now = typeof performance !== "undefined" ? performance.now() : 0;
+	const titlePreview = isTitlePreviewActive();
+	const key = `${getGameJstHour()}:${getTodayWeather()}:${titlePreview ? "title" : "game"}`;
+	if (key !== lastWeatherTimeKey || now - lastWeatherTimeCheckMs >= 1e3) {
+		lastWeatherTimeCheckMs = now;
+		lastWeatherTimeKey = key;
+		applyFieldAtmosphere();
+		applyIslandAtmosphere();
+		// タイトルのキービジュアルには雨を降らせない(明るい昼の島を見せる)
+		setRainVisible(!titlePreview && getTodayWeather() === "rainy");
+	}
+	// 雨の動き(毎フレーム)
+	if (fieldRain && fieldRain.visible) updateRainPoints(fieldRain, getRainCamera(false), dt);
+	if (islandRain && islandRain.visible) updateRainPoints(islandRain, getRainCamera(true), dt);
+	// ホタル・夜の釣り場(毎フレーム)。タイトルでは昼扱いで消す。
+	const night = titlePreview ? 0 : getNightFactor();
+	updateFireflies(dt, night);
+	updateNightFishingSpot(dt, night);
+}
+window.updateWeatherTime = updateWeatherTime;

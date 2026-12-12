@@ -1,0 +1,2079 @@
+﻿<!DOCTYPE html>
+<html lang="ja">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
+<title>くうたび｜食べて、集めて、強くなる冒険RPG</title>
+<meta name="description" content="くうたび。食べて、集めて、栄養で仲間と強くなる食べもの冒険RPG。">
+<meta property="og:title" content="くうたび｜食べて、集めて、強くなる冒険RPG">
+<meta property="og:description" content="くうたび。食べて、集めて、栄養で仲間と強くなる食べもの冒険RPG。">
+<meta property="og:type" content="website">
+<meta property="og:url" content="https://tayu135711.github.io/kuutabi/">
+<meta property="og:image" content="https://tayu135711.github.io/kuutabi/icons/icon-512.png">
+<meta name="twitter:card" content="summary">
+
+<!-- ========================================================
+     PWA (スマホでホーム画面に追加してアプリのように起動できるようにする)
+     2026/07/26 追加
+======================================================== -->
+<link rel="manifest" href="manifest.json">
+<meta name="theme-color" content="#fbecc8">
+<link rel="icon" type="image/png" sizes="192x192" href="./assets/icon-192-BXWtDVLj.png">
+<link rel="icon" type="image/png" sizes="512x512" href="./assets/icon-512-xlBZf8W7.png">
+<!-- iOS向け (Android/ChromeはWeb App Manifestだけで足りるが、iOS SafariはPWAへの対応が独自仕様のため個別に指定する) -->
+<link rel="apple-touch-icon" href="./assets/apple-touch-icon-D_mCNuV5.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
+<meta name="apple-mobile-web-app-title" content="くうたび">
+
+<!-- Google Fonts -->
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link href="https://fonts.googleapis.com/css2?family=Mochiy+Pop+One&family=M+PLUS+Rounded+1c:wght@400;700;800&display=swap" rel="stylesheet">
+
+<!-- ゲームスタイルシート -->
+  <script type="module" crossorigin src="./assets/main-C3XJkQjB.js"></script>
+  <link rel="stylesheet" crossorigin href="./assets/main-HDwf5NRz.css">
+</head>
+<body class="title-screen-active">
+<div id="orientation-hint" role="dialog" aria-modal="true" aria-labelledby="orientation-hint-title" aria-describedby="orientation-hint-desc" aria-hidden="true" tabindex="-1">
+  <div class="orientation-hint-card">
+    <div class="orientation-hint-phone" aria-hidden="true"><span></span></div>
+    <div class="orientation-hint-logo" aria-hidden="true">くうたび</div>
+    <strong id="orientation-hint-title">横画面で遊んでね</strong>
+    <span id="orientation-hint-desc" style="text-wrap:balance">スマホを横向きに回してください。<br>横にすると、続きからそのまま遊べます。</span>
+  </div>
+</div>
+<div id="app-update-hint" role="status" aria-live="polite">
+  <span>新しいバージョンがあります</span>
+  <button id="btn-apply-app-update" type="button">更新する</button>
+</div>
+<!-- 2026/09/16 追加: 「起動時のローディング画面がない」との指摘を受けて追加。
+     src/main.tsのbootstrap()が60個近いレガシースクリプトを順番に読み込む間、
+     真っ白/真っ黒な画面が見えてしまわないよう最初から覆っておく静的な起動画面。
+     JSに一切依存せず素のHTML/CSSだけで最初のペイントから表示され、
+     bootstrap()が実際の読み込み進捗に応じて#boot-loading-barの幅を更新し、
+     完了時にフェードアウトして自身を消す(src/main.ts参照)。 -->
+<!-- 2026/12/06 刷新(タイトル作り込み): 商業ゲームの起動動画をお手本に、
+     スプラッシュ演出(食べ物キャラが弾んで集まり、ロゴが1字ずつ組み上がる)と
+     読み込みステータス(実進捗の％)を足した。演出はCSSのみで最初のペイントから
+     動き、src/main.ts が進捗とステータス文言を更新し、タップ/キーで演出を
+     早送りできる。読み込み自体は並行して進む。 -->
+<div id="boot-loading-screen" class="effect-overlay" role="status" aria-label="読み込み中">
+  <div class="boot-splash-motes" aria-hidden="true"></div>
+  <div class="loading-ground" aria-hidden="true">
+    <div class="loading-hill loading-hill-back"></div>
+    <div class="loading-hill loading-hill-front"></div>
+    <div class="loading-sea"></div>
+    <div class="loading-path"></div>
+  </div>
+  <div id="boot-splash-stage" aria-hidden="true">
+    <div id="boot-loading-logo" class="display"><span>く</span><span>う</span><span>た</span><span>び</span></div>
+    <!-- 2026/12/07 変更(ロード画面の見直し): 絵文字は安っぽく見えるため、
+         CSS図形の食べ物シルエットに置き換えた(中身は空で見た目はCSS)。 -->
+    <div class="boot-splash-foods">
+      <span class="boot-food boot-food-rice"></span>
+      <span class="boot-food boot-food-carrot"></span>
+      <span class="boot-food boot-food-fish"></span>
+      <span class="boot-food boot-food-berry"></span>
+      <span class="boot-food boot-food-cake"></span>
+    </div>
+  </div>
+  <div id="boot-loading-sub">〜 食べて、集めて、強くなる 〜</div>
+  <div id="boot-loading-status">ゲームに必要なデータを確認しています</div>
+  <div id="boot-loading-bar-outer"><div id="boot-loading-bar"></div></div>
+  <!-- 2026/12/07 追加(ロード画面の見直し): 起動画面にも豆知識カードを出す。
+       中身は getLoadingTip が使えるようになった時点で src/main.ts が入れる
+       (入るまでは空で隠れている)。豆知識は主役ではないため進捗バーの下に
+       控えめに置く。 -->
+  <div id="boot-loading-tip-card" class="loading-tip-card" aria-hidden="true">
+    <span class="loading-tip-label">豆知識</span>
+    <strong id="boot-loading-tip-title"></strong>
+    <span id="boot-loading-tip-body"></span>
+  </div>
+  <div id="boot-splash-skip-hint">タップでスキップ</div>
+</div>
+
+<!-- 2026/12/07 刷新(ロード画面の見直し): 全シーン共通のロード画面。
+     空のグラデーション+島の景色(丘・海・小道)+歩く食べ物キャラ+豆知識カード+
+     進捗バーで構成する。シーンごとの色味は data-scene で切り替える。
+     表示・最低表示・進捗の制御は modal-manager.ts 側で、ここは見た目専用。 -->
+<div id="scene-transition-screen" role="status" aria-live="polite" aria-hidden="true">
+  <div class="scene-transition-sky" aria-hidden="true">
+    <div class="scene-transition-sun"></div>
+    <div class="scene-transition-cloud scene-transition-cloud-a"></div>
+    <div class="scene-transition-cloud scene-transition-cloud-b"></div>
+  </div>
+  <div class="loading-ground" aria-hidden="true">
+    <div class="loading-hill loading-hill-back"></div>
+    <div class="loading-hill loading-hill-front"></div>
+    <div class="loading-sea"></div>
+    <div class="loading-path"></div>
+    <div class="scene-transition-food">
+      <span class="scene-walker scene-walker-rice"></span>
+      <span class="scene-walker scene-walker-carrot"></span>
+      <span class="scene-walker scene-walker-fish"></span>
+      <span class="scene-walker scene-walker-berry"></span>
+      <span class="scene-walker scene-walker-cake"></span>
+    </div>
+    <!-- 2026/12/08 追加: 階段のロード画面では、階段とゲートを分けて描く -->
+    <div class="scene-transition-stairs" aria-hidden="true"></div>
+    <div class="scene-transition-gate" aria-hidden="true"></div>
+  </div>
+  <div class="scene-transition-content">
+    <div class="scene-transition-logo" aria-hidden="true">くうたび</div>
+    <div class="scene-transition-copy">
+      <strong id="scene-transition-title">場面を準備中</strong>
+    </div>
+    <div id="scene-transition-destination" class="scene-transition-destination" style="display:none"></div>
+    <div id="scene-transition-loading" aria-hidden="true">LOADING<span class="loading-dots"><span>.</span><span>.</span><span>.</span></span></div>
+    <div class="scene-transition-bar-outer" aria-hidden="true"><div id="scene-transition-bar" class="scene-transition-bar"></div></div>
+    <div id="scene-transition-progress" aria-hidden="true"></div>
+    <!-- 豆知識は主役ではないため、進捗バーの下に控えめに置く -->
+    <div id="scene-transition-tip-card" class="loading-tip-card">
+      <span id="scene-transition-tip-label" class="loading-tip-label">豆知識</span>
+      <strong id="scene-transition-tip-title"></strong>
+      <span id="scene-transition-caption">たべものたちが てくてく移動中……</span>
+    </div>
+  </div>
+</div>
+
+<!-- 全画面は常時全画面(2026/12/08 ユーザー指示)。切替ボタンは置かず、
+     「タップしてスタート」で全画面化し、解除されたら次のタップで戻る(js/main.ts) -->
+
+<!-- ========================================================
+     フィールドキャンバス
+======================================================== -->
+<div id="canvas-container"></div>
+
+<!-- ステージ11「消えゆく灯り」ギミック: 画面中央だけが見えるスポットライト演出
+     (2026/08/15追加。JS側でstage11探索中だけdisplay:blockにする) -->
+<div id="stage11-vignette"></div>
+<div id="chase-vignette"></div>
+<!-- 悪夢ピエロの登場演出: 赤い幕とタイトル (2026/12/10 追加) -->
+<div id="nightmare-curtain" aria-hidden="true">
+  <div class="nightmare-curtain-panel left"></div>
+  <div class="nightmare-curtain-panel right"></div>
+  <div class="nightmare-curtain-spot"></div>
+  <div class="nightmare-curtain-title">
+    <div class="nightmare-curtain-sub">サーカスの悪夢</div>
+    <div class="nightmare-curtain-name">悪夢のポップコーンピエロ</div>
+  </div>
+</div>
+
+<!-- ========================================================
+     HUD (フィールド操作ガイド)
+======================================================== -->
+<div id="hud" class="tag-panel">
+  移動： WASD / 矢印キー<br>
+  てきシンボルに近づくとエンカウント
+</div>
+
+<!-- 探索中メニュー(パーティ確認・もちもの・リタイア) (2026/08/03 追加, 2026/10/15 もちもの追加) -->
+<!-- 並び順は島メニュー(パーティ→もちもの→ずかん)とそろえる。「リタイア」は動作が分かるよう「島にもどる」表記に統一 -->
+<div id="explore-menu-buttons">
+  <button class="btn" id="btn-explore-party" title="仲間を確認する">パーティ</button>
+  <button class="btn" id="btn-explore-inventory" title="アイテムを見る・使う">もちもの</button>
+  <button class="btn" id="btn-explore-dex" title="仲間の記録を見る">ずかん</button>
+  <button class="btn" id="btn-retire" style="background:var(--red);" title="探索をやめて島に戻る">島にもどる</button>
+</div>
+
+<!-- ダイヤショップアイテム確認パネル (捕獲保険「もういっかい!」など) -->
+<div id="diamond-confirm-panel" class="modal-box tag-panel modal-centered confirm-panel" style="display:none;">
+  <div id="diamond-confirm-title" class="modal-title display" style="margin-bottom:12px;"></div>
+  <div id="diamond-confirm-desc" style="font-size:var(--fs-xs); opacity:0.8; margin-bottom:14px;"></div>
+  <div class="modal-actions">
+    <button class="btn" id="btn-diamond-confirm-no">やめる</button>
+    <button class="btn btn-danger" id="btn-diamond-confirm-yes">つかう</button>
+  </div>
+</div>
+
+<!-- スタミナ表示 (2026/07/26 追加) -->
+<div id="stamina-badge" class="tag-panel">
+  <span class="icon-kanji-badge" title="胃袋">胃</span>
+  <span id="stamina-count">3/3</span>
+</div>
+
+<!-- ダッシュゲージ: B/Shiftで消費する、プレイヤー追従型の円形ゲージ -->
+<div id="dash-stamina-badge" class="dash-stamina-radial" aria-label="ダッシュスタミナ">
+  <div id="dash-stamina-ring" aria-hidden="true">
+    <span data-dash-segment="0"></span><span data-dash-segment="1"></span>
+    <span data-dash-segment="2"></span><span data-dash-segment="3"></span>
+    <span data-dash-segment="4"></span><span data-dash-segment="5"></span>
+    <span data-dash-segment="6"></span><span data-dash-segment="7"></span>
+    <span data-dash-segment="8"></span><span data-dash-segment="9"></span>
+  </div>
+  <span id="dash-stamina-count" aria-label="ダッシュ残量">B</span>
+</div>
+
+<!-- 食中毒ステータスバッジ (2026/08/16 追加・仕様会議⑪追補)
+     いままでトースト通知が数秒おきに一瞬出るだけで、「今まさに食中毒中かどうか」が
+     画面から常に読み取れる場所が無かったため、発動中はずっと表示され続けるバッジを追加した。
+     severity(EXPIRED/SPOILED)に応じて色・アイコンを変え、のこり回数もその場で見えるようにする。 -->
+<div id="food-poison-badge" class="tag-panel" style="display:none;">
+  <span class="icon-kanji-badge" id="food-poison-icon" title="食中毒">毒</span>
+  <span id="food-poison-label"></span>
+</div>
+
+<!-- ステージ11 残り時間バッジ (2026/08/15追加。stage11探索中だけ表示) -->
+<div id="stage11-timer-badge" class="tag-panel">
+  <span class="icon-kanji-badge" title="のこり時間">時</span>
+  <span id="stage11-timer-count">3:00</span>
+</div>
+
+<!-- ========================================================
+     ミニマップ (フィールド右上・迷路探索時のみ表示)
+======================================================== -->
+<div id="minimap-wrap">
+  <div id="minimap-floor-label" class="display">ステージ</div>
+  <canvas id="minimap-canvas" width="140" height="140"></canvas>
+  <button id="btn-minimap-zoom">拡大</button>
+</div>
+
+<!-- ミニマップ拡大表示 -->
+<div id="minimap-zoom-overlay" class="modal-overlay">
+  <div id="minimap-zoom-box" class="modal-box tag-panel">
+    <div id="minimap-zoom-title" class="display">ちず</div>
+    <canvas id="minimap-zoom-canvas" width="340" height="340"></canvas>
+    <button class="btn" id="btn-minimap-zoom-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     パーティパネル (フィールド右上)
+======================================================== -->
+<div id="party-panel" class="tag-panel">
+  <h3 class="display" id="party-panel-header"><span id="party-panel-toggle-icon">▾</span> パーティ （<span id="party-count">0</span>/3)</h3>
+  <div id="party-list" style="color:#999;">まだ誰もいない……</div>
+</div>
+
+<!-- ========================================================
+     バトルオーバーレイ
+======================================================== -->
+<div id="battle-overlay" class="game-screen">
+  <!-- 2026/12/09 追加(ボスラッシュ20連戦): 「○戦目 / 20」表示。中身は js/boss-rush.ts が出す -->
+  <div id="boss-rush-indicator" aria-label="20連戦の進行" style="display:none;"></div>
+  <!-- 2026/12/10 追加(無限の島): 「○F / 30」表示。中身は js/infinite-island.ts が出す -->
+  <div id="infinite-island-indicator" aria-label="無限の島の進行" style="display:none;"></div>
+  <!-- 2026/09/24 追加 / 2026/10/07 修正: オートバトル撤廃、倍速切り替えのみ維持 -->
+  <div id="battle-speed-controls" style="position:absolute; top:12px; right:calc(max(14px, env(safe-area-inset-right)) + 50px); display:flex; gap:8px; z-index:50;">
+    <button id="btn-battle-speed" class="btn" style="padding: 4px 12px; font-size:13px; background: rgba(20,15,20,0.7); border:1.5px solid rgba(255,255,255,0.2); border-radius:6px; color:white;">速度 1.0倍</button>
+  </div>
+  <div id="battle-tutorial-hint" class="tag-panel" style="display:none;"></div>
+
+  <!-- バトル3Dビュー (フルスクリーン背景) -->
+  <div id="battle-stage-wrap">
+    <canvas id="battle-canvas"></canvas>
+    <div id="boss-entrance-cinematic" aria-hidden="true">
+      <div class="boss-entrance-letterbox top"></div>
+      <div class="boss-entrance-letterbox bottom"></div>
+      <div id="boss-entrance-caption"></div>
+    </div>
+    <div id="battle-flash"></div>
+    <div id="battle-shockwave"></div>
+    <div id="battle-nutrition-feedback" role="status" aria-live="polite" aria-label="戦闘中の栄養状態"></div>
+    <div id="damage-popup-container"></div>
+    <div id="skill-burst"></div>
+    <div id="skill-banner"><span id="skill-banner-text"></span></div>
+    <!-- 2026/12/02 追加(戦闘の刷新B): 技の結果を画面中央に大きく出す表示。技名は #skill-banner が出すので、ここは「結果」だけを出す -->
+    <div id="battle-result-display" aria-hidden="true"><span id="battle-result-text"></span></div>
+    <!-- 2026/09 追加: 必殺技カットイン(顔アイコン+技名が斜めにスライドイン) -->
+    <div id="skill-cutin">
+      <div id="skill-cutin-bar"></div>
+      <div id="skill-cutin-art"></div>
+      <div id="skill-cutin-who"><span id="skill-cutin-who-text"></span></div>
+      <div id="skill-cutin-name"><span id="skill-cutin-name-text"></span></div>
+    </div>
+    <!-- 2026/09 追加: 会心の一撃カットインスタンプ -->
+    <div id="crit-stamp">会心の一撃！</div>
+
+    <!-- 2026/10/07 追加: ステージクリアバナー & ゲームオーバーシネマティック -->
+    <div id="stage-clear-banner">
+      <div class="stage-clear-title">ステージクリア！</div>
+      <div class="stage-clear-sub">ステージクリア！</div>
+    </div>
+    <div id="game-over-overlay" class="modal-overlay">
+      <div class="game-over-box">
+        <div class="game-over-title">ゲームオーバー</div>
+        <div class="game-over-desc">みんな たおれてしまった……</div>
+      </div>
+    </div>
+
+    <!-- 2026/09/11 追加 / 2026/10/21 更新: 「魔法のフォーク」でひらがな一文字をなぞるミニゲーム -->
+    <div id="finisher-draw-overlay" class="modal-overlay">
+      <div id="finisher-draw-prompt">フォークで 画面をなぞって とどめを刺せ！</div>
+      <div id="finisher-draw-timer-track"><div id="finisher-draw-timer-fill"></div></div>
+      <canvas id="finisher-draw-canvas"></canvas>
+      <div id="finisher-draw-result"></div>
+    </div>
+
+    <!-- 上部: タイトル -->
+    <!-- 2026/08/04 修正: 以前はメニューボタン+ボーナス表示を1本の横長バーにまとめて画面上部中央に
+         固定していたため、ボス(特に縦に大きいモンスター)の頭が隠れてしまっていた。
+         メニューボタンは左上に小さく残し、けいけんち/ゴールド/ドロップのボーナス表示は
+         その下に縦積みのコンパクトな表示にして、画面中央〜上部を空けるようにした。 -->
+    <div id="battle-top-row">
+      <button id="battle-menu-button" class="btn battle-menu-btn" type="button">
+        <span class="menu-icon">
+          <span></span>
+          <span></span>
+          <span></span>
+        </span>
+        <span class="menu-label">メニュー</span>
+      </button>
+    </div>
+    <div id="battle-top-bonus">
+    </div>
+    <div id="battle-title" class="display">やせいの ？？？ があらわれた！</div>
+
+    <!-- てきHPバー (背景の上にフロート表示) -->
+    <div id="enemy-hp-float">
+      <div class="hpbar-label">
+        <span id="enemy-name">てき</span>
+        <span class="hp-label-tag">HP</span>
+        <span id="enemy-hp-text">0/0</span>
+      </div>
+      <div class="hpbar-outer">
+        <div id="enemy-hpbar" class="hpbar-inner" style="width:100%"></div>
+      </div>
+      <div id="enemy-status-badges"></div>
+      <div id="enemy-weakness-badge" class="enemy-weakness-badge" style="display:none"></div>
+    </div>
+
+    <!-- てきが複数いるときのターゲット切り替え行 (2026/07/25 追加) -->
+    <!-- 2026/10/07 修正: ターゲット行と「候補」札が別々の固定位置(top:160/196px)で、
+         ターゲット行の背が伸びる(HPバー・状態表示)と札が重なっていた。1つの縦並びの枠に入れて、
+         上から順に自然に積むようにした。位置の基準は #enemy-target-stack のtopだけ。 -->
+    <div id="enemy-target-stack">
+      <div id="enemy-target-row"></div>
+    </div>
+
+  </div>
+
+  <!-- 下部UI: コマンド + 味方HPカード (常に画面内におさまる固定エリア)
+       2026/08/01 修正: 以前はHPカードが上・コマンドが下だったが、コマンドを上にして
+       HPカードを一番下(黒い帯の中)に置くよう並び順を変更した -->
+  <div id="battle-bottom-bar">
+    <div id="battle-action-status" role="status" aria-live="polite"></div>
+    <!-- コマンドボタン (固定グリッド。行動中のキャラによって使えない物はグレーアウトするだけで、
+         位置そのものは絶対に動かさない。2026/08/01 修正: 以前はボタンごとにdisplay:none/flexを
+         切り替えていたため、行動中のキャラが変わるたびにボタンの並びがガタガタ動いてしまっていた) -->
+    <div id="battle-actions">
+      <button class="btn cmd" id="btn-normal-atk">
+        <span class="cmd-icon icon-attack"></span>
+        <span>こうげき</span>
+      </button>
+      <button class="btn cmd" id="btn-skill">
+        <span class="cmd-icon icon-skill" id="skill-icon"></span>
+        <span id="skill-element-badge" aria-hidden="true"></span>
+        <span id="skill-text">とくぎ！</span>
+      </button>
+      <!-- 2026/12/04 変更: 第2のとくぎ(ボス級の仲間の属性とくぎ)は、コマンド列の独立ボタン
+           (旧 btn-skill2)を廃止し、「とくぎ！」を開いた先のパネル内の選択リストから
+           選ぶ形に統一した(ユーザーの要望)。コマンド列の枠は持たない。 -->
+      <!-- 総攻撃: パーティにまだ行動していない仲間が2人以上いる時だけ有効(2026/08/01 追加) -->
+      <button class="btn cmd all-out-btn" id="btn-all-out">
+        <span class="cmd-icon icon-allout"></span>
+        <span>総攻撃</span>
+        <!-- 2026/10/14 追加: 食べた栄養で総攻撃の属性が変わる時だけ、その属性を小さく出す(stomach.tsのupdateAllOutNutrientUI) -->
+        <span id="all-out-nutrient" style="display:none; margin-left:4px; padding:0 5px; font-size:var(--fs-xs); font-weight:900; color:#fff; background:#e8541c; border:1px solid var(--ink); border-radius:3px; vertical-align:middle;"></span>
+      </button>
+      <!-- 2026/09/11 追加: 「魔法のフォーク」バトルコマンド。ステージ5で入手するまでは
+           非表示(display:none)にする。表示/非表示はセーブに紐づく一方向の解放なので、
+           「行動中のキャラで毎回グリッドが動く」問題(このコメント冒頭参照)には該当しない。 -->
+      <button class="btn cmd fork-btn" id="btn-magic-fork" style="display:none;">
+        <span class="cmd-icon icon-attack"></span>
+        <span>フォーク<span id="magic-fork-count"></span></span>
+      </button>
+      <button class="btn cmd item-btn" id="btn-item">
+        <span class="cmd-icon icon-item"></span>
+        <span>アイテム</span>
+      </button>
+      <button class="btn cmd defend-btn" id="btn-defend">
+        <span class="cmd-icon icon-shield"></span>
+        <span>ぼうぎょ</span>
+      </button>
+      <button class="btn cmd capture-btn" id="btn-capture">
+        <span class="cmd-icon icon-capture"></span>
+        <span id="capture-text">弁当につめる</span>
+      </button>
+      <button class="btn cmd run-btn" id="btn-run">
+        <span class="cmd-icon icon-run"></span>
+        <span>にげる</span>
+      </button>
+      <button class="btn cmd back-btn" id="btn-cmd-back">
+        <span class="cmd-icon icon-back"></span>
+        <span>もどる</span>
+      </button>
+      <!-- 2026/08/01 削除: 属性攻撃ボタンは完全に廃止(とくぎと重複のため) -->
+    </div>
+
+    <!-- 2026/12/10 変更(戦闘リタイアの配置): コマンド欄の「にげる」の隣だと誤ってタップしそう
+         という指摘を受け、コマンド欄(右下)から離して下部バーの左上に独立配置した。
+         にげるが選べない戦闘でも選べる(逃走とは別扱い)。押すと確認ダイアログが出る。
+         下部バーの子にしておくことで、対戦画面へバーごと移す既存の仕組みでもそのまま使える -->
+    <button class="btn cmd retire-btn" id="btn-battle-retire-cmd" title="戦闘をあきらめて島に戻る（報酬なし）">
+      <span class="cmd-icon icon-retire"></span>
+      <span>リタイア</span>
+    </button>
+
+    <!-- 味方HPカードリスト -->
+    <div id="ally-hp-list"></div>
+
+    <!-- アイテム選択ミニウィンドウ
+         2026/12/07 修正: 以前は画面下端から固定距離 (bottom:128px) に浮かせていたため、
+         下部バーの高さが伸びるとターン表示に重なった。下部バーの子にして
+         バーの上端を基準に置くことで、バーの高さによらず重ならないようにした -->
+    <div id="item-panel">
+      <div id="item-panel-title" class="display">アイテム</div>
+      <div id="item-panel-list"></div>
+      <button class="btn" id="btn-item-close">とじる</button>
+    </div>
+
+    <!-- とくぎ 説明ミニウィンドウ (2026/08/12 追加: 使う前に効果が分かるように)
+         2026/12/07 修正: パネル全体がスクロールする形だと「つかう/とじる」が
+         下端で切れて半分しか見えなかった。リスト+説明だけをスクロールさせ、
+         ボタン列は常に見える形にした。配置の基準はアイテムパネルと同じく下部バー -->
+    <div id="skill-panel">
+      <div id="skill-panel-title" class="display">とくぎ</div>
+      <div id="skill-panel-scroll">
+        <!-- 2026/12/04 追加: 技が2つある仲間(ボス級)だけ、ここに選択リストが出る。
+             1つだけの仲間では空のまま(display:none)。中身は renderSkillPanel が作る。 -->
+        <div id="skill-panel-list" style="display:none"></div>
+        <div id="skill-panel-body">
+          <div id="skill-panel-name"></div>
+          <div id="skill-panel-desc"></div>
+          <div id="skill-panel-mp"></div>
+        </div>
+      </div>
+      <div id="skill-panel-buttons">
+        <button class="btn" id="btn-skill-use">つかう</button>
+        <button class="btn" id="btn-skill-close">とじる</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 戦闘中メニュー。フィールドのメニューを開けないため、戦闘専用の説明をここにまとめる。 -->
+  <div id="battle-menu-backdrop" aria-hidden="true"></div>
+  <!-- 2026/12/09 変更(戦闘リタイア): 長い説明テキストは戦闘中には読まれないため削除し、
+       操作ボタンだけ残した。説明の内容は「あそびかた」の「たたかう」へ移した -->
+  <div id="battle-menu-panel" class="battle-help-panel" style="display:none;" role="dialog" aria-label="せんとうメニュー">
+    <div class="battle-help-title display">せんとうメニュー</div>
+    <div class="battle-help-section">
+      <p><b>リタイア</b>：戦闘をあきらめて島に戻る（報酬なし）。<br>探索を終えて帰る「島にもどる」は、探索中のメニューから。</p>
+    </div>
+    <div class="battle-help-buttons">
+      <button class="btn" id="btn-battle-retire" style="background:var(--red);" title="戦闘をあきらめて島に戻る（報酬なし）">リタイア</button>
+      <button class="btn" id="btn-battle-menu-close">とじる</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========================================================
+     トレーナー戦の開始演出 (2026/12/07 追加)
+     トレーナー戦が始まるときだけ、トレーナーのアイコンと
+     「バトル！」を短く出してから戦闘画面を見せる。タップで短縮できる。
+     表示・消去は battle-ui.ts の showTrainerBattleIntro が担う。
+======================================================== -->
+<div id="trainer-battle-intro" aria-hidden="true">
+  <div id="trainer-battle-intro-band"></div>
+  <div id="trainer-battle-intro-main">
+    <div id="trainer-battle-intro-art"></div>
+    <div id="trainer-battle-intro-name"></div>
+    <div id="trainer-battle-intro-call">バトル！</div>
+  </div>
+  <div id="trainer-battle-intro-hint">タップでスキップ</div>
+</div>
+
+<!-- ========================================================
+     タイトル画面 (2026/07/26 追加)
+     起動時に最初に表示する。「はじめから」「つづきから」を選ぶまで
+     ゲーム内の操作は受け付けない(裏では島マップがそのまま動いている)。
+======================================================== -->
+<!-- 2026/12/06 刷新(タイトル作り込み): 商業ゲームのタイトル画面をお手本に、
+     島のキービジュアル(背景の3Dプレビューを全景の引き画に変更)+大きなロゴ+
+     「タップしてスタート」→メニュー、という流れにした。下部には読み込みの
+     進行ステータスとバージョン表記を置く。横画面前提のレイアウト。 -->
+<div id="title-screen" class="game-screen">
+  <div class="title-motes" aria-hidden="true"></div>
+  <div id="title-logo-wrap">
+    <h1 id="title-logo" class="display" aria-label="くうたび"><span>くう</span><span>たび</span></h1>
+    <div id="title-sub">食べて、集めて、強くなる</div>
+  </div>
+  <div id="title-tap-start" role="button" tabindex="0" aria-label="タップしてスタート">タップしてスタート</div>
+  <!-- 右上の小さな入口(2026/12/08 ユーザー指定): ⚙設定 / 📢お知らせ / ポスター(ご意見箱) / プレゼントボックス。
+       「タップしてスタート」の前から押せるよう、メニューとは別の層に置く。 -->
+  <div id="title-icon-rail" aria-label="タイトル画面の入口">
+    <button class="title-icon-btn" id="btn-title-settings" type="button"><span class="title-icon-mark" aria-hidden="true">⚙</span><span class="title-icon-label">設定</span></button>
+    <button class="title-icon-btn" id="btn-title-announce" type="button"><span class="title-icon-mark" aria-hidden="true">📢</span><span class="title-icon-label">お知らせ</span><span id="title-announce-badge" class="title-icon-badge" style="display:none;" aria-label="未読あり"></span></button>
+    <button class="title-icon-btn" id="btn-title-feedback" type="button"><span class="title-icon-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" aria-hidden="true"><rect x="5" y="3" width="14" height="18" rx="1.5"/><circle cx="12" cy="6.4" r="1.1" fill="currentColor" stroke="none"/><path d="M8.5 10.8h7M8.5 14.2h7M8.5 17.6h4.5"/></svg></span><span class="title-icon-label">ご意見箱</span></button>
+    <button class="title-icon-btn" id="btn-title-presents" type="button"><span class="title-icon-mark" aria-hidden="true"><svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="10.5" width="16" height="9.5" rx="1"/><path d="M12 10.5V20M4 14.5h16"/><path d="M12 10.5C9.2 10.5 7.5 9.4 7.5 7.9 7.5 6.4 9 5.6 10.1 6.2c1.2.7 1.9 2.3 1.9 4.3zm0 0c2.8 0 4.5-1.1 4.5-2.6 0-1.5-1.5-2.3-2.6-1.7-1.2.7-1.9 2.3-1.9 4.3z"/></svg></span><span class="title-icon-label">プレゼント</span><span id="title-present-badge" class="title-icon-badge" style="display:none;" aria-label="未受取あり"></span></button>
+  </div>
+  <!-- 左下: つづきから(主)と はじめから。セーブがない初回は「はじめから」だけ(JSで出し分け) -->
+  <div id="title-menu" role="menu">
+    <button class="btn title-btn title-btn-primary" id="btn-title-continue" role="menuitem"><span>つづきから</span></button>
+    <button class="btn title-btn title-btn-secondary" id="btn-title-new" role="menuitem"><span>はじめから</span></button>
+  </div>
+  <div id="title-load-status" role="status" aria-live="polite"></div>
+  <div class="title-bottom-bar">
+    <span class="title-version-corner">ver. 1.0</span>
+    <span class="title-copyright">© 2026 kuutabi — 食べて、集めて、強くなる冒険RPG</span>
+  </div>
+  <div class="title-tip-hidden" hidden><div id="title-tip"></div></div>
+  <button id="btn-mute-toggle" title="サウンド オン/オフ">♪ オン</button>
+</div>
+
+<!-- 今日のお知らせカード (2026/12/06 追加・タイトル作り込み)
+     ゲーム開始直後(島に入ったとき)に、ログインボーナス→今日のお知らせの順で
+     ポップアップを順次表示する。曜日イベントのお知らせは
+     このカード1枚にまとめる(従来のトーストの上書き競合を解消)。
+     表示条件(1日1回)は従来の記録(noticeDay / weekdayNoticeDay)を踏襲する。 -->
+<div id="daily-notice-modal" class="modal-overlay" aria-hidden="true">
+  <div id="daily-notice-box" class="modal-box tag-panel" role="dialog" aria-modal="true" aria-labelledby="daily-notice-title">
+    <button class="modal-close-x" id="btn-daily-notice-close" type="button" aria-label="とじる">×</button>
+    <div class="daily-notice-heading">
+      <span class="daily-notice-kicker">TODAY'S NEWS</span>
+      <h2 id="daily-notice-title">今日のお知らせ</h2>
+    </div>
+    <div id="daily-notice-body"></div>
+    <div class="daily-notice-footer">
+      <span id="daily-notice-queue-hint"></span>
+      <button class="btn" id="btn-daily-notice-ok" type="button">とじる</button>
+    </div>
+  </div>
+</div>
+
+<!-- 新規開始時の主人公外見選択 -->
+<div id="appearance-modal" class="modal-overlay" aria-hidden="true">
+  <div id="appearance-box" class="modal-box tag-panel" role="dialog" aria-modal="true" aria-labelledby="appearance-title">
+    <div class="appearance-heading"><span class="appearance-kicker" id="appearance-kicker">NEW ADVENTURE</span><h2 id="appearance-title">主人公の見た目をえらぶ</h2><p>あとから装備で着せ替えもできるよ</p></div>
+    <div class="appearance-body">
+      <div class="appearance-stage">
+        <canvas id="appearance-preview-canvas" aria-hidden="true"></canvas>
+        <img id="appearance-preview-fallback" alt="" hidden draggable="false">
+        <div id="appearance-preview-name" aria-live="polite"></div>
+      </div>
+      <div class="appearance-controls">
+        <div class="appearance-group-label" id="appearance-form-label">すがた</div>
+        <div id="appearance-form-options" role="radiogroup" aria-labelledby="appearance-form-label"></div>
+        <div id="appearance-name-group">
+          <div class="appearance-group-label" id="appearance-name-label">なまえを教えてね！</div>
+          <input id="appearance-name-input" type="text" maxlength="12" placeholder="オンラインで表示される名前" autocomplete="off" aria-labelledby="appearance-name-label">
+          <div class="appearance-name-note">あとから設定で変えられるよ（空でもOK）</div>
+        </div>
+        <div class="appearance-group-label" id="appearance-gender-label">① 男の子・女の子</div>
+        <div id="appearance-gender-options" role="radiogroup" aria-labelledby="appearance-gender-label"></div>
+        <div class="appearance-group-label" id="appearance-style-label">② かみがた・かざり</div>
+        <div id="appearance-current-selection" class="appearance-current-selection" aria-live="polite"></div>
+        <div id="appearance-options" role="radiogroup" aria-labelledby="appearance-style-label"></div>
+      </div>
+    </div>
+    <div class="appearance-footer"><span>選んだ見た目はセーブされます</span><button class="btn" id="btn-appearance-start" type="button">この見た目ではじめる</button></div>
+  </div>
+</div>
+
+<!-- タイトル画面の音量設定 -->
+<div id="audio-settings-modal" class="modal-overlay" aria-hidden="true">
+  <div id="audio-settings-box" class="modal-box tag-panel">
+    <div class="appearance-heading"><span class="appearance-kicker">GAME SETTINGS</span><h2>設定</h2><p>画質・音量・セーブの引き継ぎを、この端末に合わせて調整できます</p></div>
+    <div class="settings-scroll">
+    <section class="settings-section" aria-label="画質">
+      <h3 class="settings-heading">画質</h3>
+      <div class="gfx-presets" role="group" aria-label="画質プリセット">
+        <button class="gfx-preset-btn" type="button" data-gfx-preset="light"><strong>かるい</strong><small>処理がおもい端末向け</small></button>
+        <button class="gfx-preset-btn" type="button" data-gfx-preset="normal"><strong>ふつう</strong><small>これまでと同じ</small></button>
+        <button class="gfx-preset-btn" type="button" data-gfx-preset="high"><strong>きれい</strong><small>性能の高いPC向け</small></button>
+      </div>
+      <p id="gfx-preset-note" class="gfx-note">いまの画質： ふつう</p>
+      <div class="gfx-row"><span class="gfx-label">解像度<small>大きいほどくっきり・おもい</small></span>
+        <div class="gfx-seg" data-gfx-key="renderScale"><button type="button" data-value="0.75">75%</button><button type="button" data-value="1">100%</button><button type="button" data-value="1.5">150%</button><button type="button" data-value="native">画面に合わせる</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">影<small>おもい端末は「なし」</small></span>
+        <div class="gfx-seg" data-gfx-key="shadow"><button type="button" data-value="off">なし</button><button type="button" data-value="normal">ふつう</button><button type="button" data-value="high">きれい</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">まぶしさ<small>光のにじみ。眩しい時は弱める</small></span>
+        <div class="gfx-seg" data-gfx-key="bloom"><button type="button" data-value="off">なし</button><button type="button" data-value="weak">よわい</button><button type="button" data-value="normal">ふつう</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">雰囲気<small>四隅を暗くして色味を整える</small></span>
+        <div class="gfx-seg" data-gfx-key="look"><button type="button" data-value="off">なし</button><button type="button" data-value="weak">よわい</button><button type="button" data-value="normal">ふつう</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">最大FPS<small>低いほど省電力</small></span>
+        <div class="gfx-seg" data-gfx-key="fpsLimit"><button type="button" data-value="30">30</button><button type="button" data-value="60">60</button><button type="button" data-value="0">制限なし</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">FPS表示<small>画面の左上に出す</small></span>
+        <div class="gfx-seg" data-gfx-key="showFps"><button type="button" data-value="false">オフ</button><button type="button" data-value="true">オン</button></div></div>
+    </section>
+    <section class="settings-section" aria-label="あそびやすさ">
+      <h3 class="settings-heading">あそびやすさ</h3>
+      <div class="gfx-row"><span class="gfx-label">画面のゆれ<small>戦闘のカメラのゆれ</small></span>
+        <div class="gfx-seg" data-gfx-key="shake"><button type="button" data-value="off">なし</button><button type="button" data-value="weak">よわい</button><button type="button" data-value="normal">ふつう</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">画面のフラッシュ<small>攻撃や必殺技の光。まぶしい時に</small></span>
+        <div class="gfx-seg" data-gfx-key="flash"><button type="button" data-value="off">なし</button><button type="button" data-value="weak">よわい</button><button type="button" data-value="normal">ふつう</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">ヒットストップ<small>着弾の一瞬の止まり</small></span>
+        <div class="gfx-seg" data-gfx-key="hitStop"><button type="button" data-value="off">なし</button><button type="button" data-value="weak">よわい</button><button type="button" data-value="normal">ふつう</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">技のカメラ演出<small>顔のアップなどの切り替え。長く感じる時は「かんたん」</small></span>
+        <div class="gfx-seg" data-gfx-key="cinema"><button type="button" data-value="off">なし</button><button type="button" data-value="weak">かんたん</button><button type="button" data-value="normal">ふつう</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">文字の速さ<small>主人公のセリフ</small></span>
+        <div class="gfx-seg" data-gfx-key="textSpeed"><button type="button" data-value="normal">ふつう</button><button type="button" data-value="fast">はやい</button><button type="button" data-value="instant">すぐ表示</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">文字の大きさ<small>会話ウィンドウ</small></span>
+        <div class="gfx-seg" data-gfx-key="textSize"><button type="button" data-value="normal">ふつう</button><button type="button" data-value="large">大きい</button><button type="button" data-value="xlarge">とても大きい</button></div></div>
+      <div class="gfx-row"><span class="gfx-label">カメラの距離<small>島とフィールド</small></span>
+        <div class="gfx-seg" data-gfx-key="cameraDistance"><button type="button" data-value="near">近い</button><button type="button" data-value="normal">ふつう</button><button type="button" data-value="far">遠い</button></div></div>
+    </section>
+    <section class="settings-section" id="cloud-settings-section" aria-label="セーブの引き継ぎ">
+      <h3 class="settings-heading">セーブの引き継ぎ</h3>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;">
+        <p id="cloud-display-name" style="font-size:14px;color:#eee;margin:0;flex:1;min-width:140px;"></p>
+        <button class="btn" id="btn-cloud-display-name" type="button" style="background:#4a5568;">✏️ 表示名を変える</button>
+      </div>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:10px;">
+        <p id="cloud-settings-status" style="font-size:12px;color:#aaa;margin:0;flex:1;min-width:140px;">セーブ：未設定</p>
+        <button class="btn" id="btn-cloud-sync-now" type="button" style="background:#2b6cb0;">🔄 今すぐ保存</button>
+      </div>
+      <button class="btn" id="btn-cloud-start" type="button" style="display:none;margin-top:10px;background:#2b6cb0;">🔄 自動保存を始める</button>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;margin-top:10px;">
+        <button class="btn" id="btn-cloud-issue-code" type="button" style="flex:1;min-width:140px;background:#2f855a;">🔑 引き継ぎコード発行</button>
+        <button class="btn" id="btn-cloud-redeem" type="button" style="flex:1;min-width:140px;background:#b7791f;">📲 コードで引き継ぐ</button>
+      </div>
+      <details style="margin-top:10px;">
+        <summary style="font-size:12px;color:#aaa;cursor:pointer;">セーブの引き継ぎについて（保存するもの・引き継ぎコード・削除）</summary>
+        <div style="font-size:12px;color:#888;line-height:1.7;margin-top:6px;">
+          <p style="margin:0 0 6px;">セーブを自動で保存します。端末を変えても、引き継ぎコードで続きから遊べます。</p>
+          <p style="margin:0 0 2px;color:#aaa;">保存するもの</p>
+          <ul style="margin:0 0 6px;padding-left:18px;">
+            <li>セーブデータ（ゲームの進行状況）</li>
+            <li>端末を識別するための情報（ランダムなIDのハッシュ値。元のIDは保存しません）</li>
+            <li>不正利用を防ぐための記録（操作の種類と、IPアドレスを変換した値。90日で自動的に消えます）</li>
+          </ul>
+          <p style="margin:0 0 6px;">メールアドレスや名前などの個人情報は集めません。表示名を設定した場合のみ、その表示名を保存します。</p>
+          <p style="margin:0 0 2px;color:#aaa;">引き継ぎコードについて</p>
+          <ul style="margin:0 0 6px;padding-left:18px;">
+            <li>端末を変えたときにセーブを取り戻すための合言葉です</li>
+            <li>発行したときに1回だけ表示されます。あとから見ることはできません</li>
+            <li>コードと端末の両方を失うと、保存されたセーブは取り戻せません。大切に控えてください。ファイルに保存しておくと、そちらからも読み込めます。</li>
+            <li>他の人に見せないでください。知っている人はセーブを引き継げてしまいます</li>
+            <li>部屋コード対戦・協力ボスの部屋コードは6文字です。古い4文字の部屋コードは使えなくなりました。新しい部屋コード（6文字）で遊んでください</li>
+          </ul>
+          <p style="margin:0;">データの削除：この画面から、保存されたセーブデータをいつでも削除できます。削除すると元に戻せません。端末内のセーブは消えません。</p>
+        </div>
+      </details>
+      <button class="btn" id="btn-cloud-delete" type="button" style="margin-top:10px;background:#9b2c2c;">保存されたデータを削除</button>
+    </section>
+    <!-- 2026/12/09 変更: 表向きはサーバーへの自動保存だけにし、ファイルの書き出し/復元は
+         折りたたみに残した(機能はそのまま。ボタンとinputのidは不変) -->
+    <details class="settings-section" id="file-backup-details" aria-label="くわしい人向けのバックアップ">
+      <summary class="settings-heading" style="cursor:pointer;padding:12px 0;">くわしい人向けのバックアップ</summary>
+      <p style="font-size:12px;color:#aaa;margin:0 0 10px;">普段は使わなくて大丈夫です。自動保存できないときや、不具合を報告するときに、セーブデータをファイルに書き出して使います。</p>
+      <div style="display:flex;gap:10px;flex-wrap:wrap;">
+        <button class="btn" id="btn-export-save" type="button" style="flex:1;min-width:140px;background:#2b6cb0;">💾 ファイルに保存</button>
+        <button class="btn" id="btn-import-save-trigger" type="button" style="flex:1;min-width:140px;background:#b7791f;">📂 ファイルから読み込む</button>
+        <input type="file" id="input-import-save" accept=".json,application/json" style="display:none;">
+      </div>
+    </details>
+    <h3 class="settings-heading">サウンド</h3>
+    <label class="audio-setting-row"><span>音楽</span><input id="bgm-volume-range" type="range" min="0" max="100" step="1" value="40"><output id="bgm-volume-value">40%</output></label>
+    <label class="audio-setting-row"><span>効果音</span><input id="sfx-volume-range" type="range" min="0" max="100" step="1" value="50"><output id="sfx-volume-value">50%</output></label>
+    <div class="gfx-row"><span class="gfx-label">タケオのボイス<small>会話の音声</small></span>
+      <div class="gfx-seg" id="voice-enabled-seg"><button type="button" data-value="false">オフ</button><button type="button" data-value="true">オン</button></div></div>
+    <label class="audio-setting-row"><span>ボイス</span><input id="voice-volume-range" type="range" min="0" max="100" step="1" value="90"><output id="voice-volume-value">90%</output></label>
+    
+    
+    </div>
+    <button class="btn audio-settings-close" id="btn-audio-settings-close" type="button">とじる</button>
+  </div>
+</div>
+
+<!-- BGM再生用 (音源ファイルは別途 audio/ フォルダなどに追加して js/audio.ts の playBgm() から鳴らす想定) -->
+<audio id="bgm-player" loop></audio>
+<!-- 2026/09/16 追加: BGMクロスフェード用の2枚目のプレイヤー。曲切り替え時にこの2つを
+     交互に使い、片方をフェードアウトしながらもう片方をフェードインすることで
+     ハードカットではないなめらかな切り替えを実現する(js/audio.ts参照)。 -->
+<audio id="bgm-player-2" loop></audio>
+
+<!-- ========================================================
+     島オーバーレイ (ステージ選択ハブ)
+======================================================== -->
+<div id="island-overlay" class="game-screen">
+  <div id="island-title" class="tag-panel display">しまマップ</div>
+  <div id="island-hint">WASD / 矢印キー で あるける</div>
+  <div id="island-guide-hint" class="tag-panel">まずは タケオに 話しかけよう</div>
+  <div id="island-discovery-hint">Z / Enter / Space で しらべる</div>
+  <div id="takeo-talk-hint" style="display:none;">Z / Enter / Space で 話す</div>
+  <div id="mukimuki-talk-hint" style="display:none;">Z / Enter / Space で 話す</div>
+  <div id="fishing-talk-hint" style="display:none;">Z / Enter / Space で つりを する</div>
+  <div id="corridor-talk-hint" style="display:none;">近づくと 学びの回廊への 入場を たずねられます</div>
+  <div id="villager-talk-hint" style="display:none;">Z / Enter / Space で 話す</div>
+  <div id="stage8-guard-hint" style="display:none;"></div>
+  <div id="stage7-heat-gauge" style="display:none;"></div>
+  <div id="stage6-tide-badge" style="display:none;"></div>
+  <div id="decoration-talk-hint" style="display:none;">Z / Enter / Space で かざる</div>
+  <div id="dexstand-talk-hint" style="display:none;">Z / Enter / Space で しらべる</div>
+
+  <!-- 通貨表示 -->
+  <div id="island-currency">
+    <div class="currency-badge">
+      <span class="icon-kanji-badge" title="胃袋">胃</span>
+      <span id="stamina-count-island">3/3</span>
+    </div>
+    <div class="currency-badge">
+      <span class="icon-diamond"></span>
+      <span id="diamond-count">0</span>
+    </div>
+    <div class="currency-badge">
+      <span class="icon-coin"></span>
+      <span id="coin-count">0</span>
+    </div>
+    <div class="currency-badge fish-currency-badge" title="食べられる魚">
+      <span class="icon-fish"></span>
+      <span id="fish-food-count">0</span>
+    </div>
+  </div>
+
+  <!-- メニューボタン -->
+  <!-- 2026/07/31 修正: 「ガチャ」「パーティ」ボタンが他のUIと被っていたため、
+       右上の「メニュー」ボタン1つにまとめ、開くとプルダウンで選べるようにした -->
+  <div id="island-menu-buttons">
+    <div id="island-menu-dropdown">
+      <button class="btn" id="btn-island-menu-toggle">メニュー ▾</button>
+      <div id="island-menu-dropdown-panel">
+        <div id="island-menu-now" class="island-menu-now" role="status" aria-live="polite">
+          <span class="island-menu-now-label">いまのおすすめ</span>
+          <strong id="island-menu-now-text">パーティを確認して、島の外へ出よう</strong>
+        </div>
+        <div class="island-menu-section" data-menu-section="common">
+          <div class="island-menu-section-title">よく使う</div>
+          <button class="btn" id="btn-open-party"><span class="menu-btn-icon" style="--menu-icon-bg:#ffcf99" aria-hidden="true">👥</span><span class="menu-btn-text"><span class="menu-btn-label">パーティ</span><span class="menu-btn-desc">仲間を編成する</span></span></button>
+          <button class="btn" id="btn-open-inventory"><span class="menu-btn-icon" style="--menu-icon-bg:#ffe066" aria-hidden="true">🎒</span><span class="menu-btn-text"><span class="menu-btn-label">もちもの</span><span class="menu-btn-desc">アイテムを見る・使う</span></span></button>
+          <button class="btn" id="btn-open-dex"><span class="menu-btn-icon" style="--menu-icon-bg:#8ecae6" aria-hidden="true">📖</span><span class="menu-btn-text"><span class="menu-btn-label">ずかん</span><span class="menu-btn-desc">仲間の記録を見る</span></span></button>
+          <button class="btn" id="btn-open-sea-chart"><span class="menu-btn-icon" style="--menu-icon-bg:#a8dcf0" aria-hidden="true">🗺️</span><span class="menu-btn-text"><span class="menu-btn-label">海図</span><span class="menu-btn-desc">海と島の場所を見る</span></span></button>
+          <button class="btn" id="btn-open-todo"><span class="menu-btn-icon" style="--menu-icon-bg:#ffb3c1" aria-hidden="true">📝</span><span class="menu-btn-text"><span class="menu-btn-label">やること帳 <span id="todo-attention-badge" aria-label="未達成の目標">0</span></span><span class="menu-btn-desc">目標と報酬を見る</span></span></button>
+          <button class="btn" id="btn-open-login-bonus"><span class="menu-btn-icon" style="--menu-icon-bg:#ffe9a8" aria-hidden="true">🎁</span><span class="menu-btn-text"><span class="menu-btn-label">ログインボーナス</span><span class="menu-btn-desc">毎日のごほうびを見る</span></span></button>
+          <button class="btn" id="btn-open-appearance"><span class="menu-btn-icon" style="--menu-icon-bg:#c8f2e0" aria-hidden="true">🪞</span><span class="menu-btn-text"><span class="menu-btn-label">みため</span><span class="menu-btn-desc">主人公の見た目・すがたを変える</span></span></button>
+        </div>
+        <div class="island-menu-section" data-menu-section="play">
+          <div class="island-menu-section-title">あそぶ・つくる</div>
+          <button class="btn island-menu-action" id="btn-open-cooking"><span class="menu-btn-icon" style="--menu-icon-bg:#ffab8a" aria-hidden="true">🍱</span><span class="menu-btn-text"><span class="menu-btn-label">料理・おべんとう</span><span class="menu-btn-desc">料理を作って準備する</span></span></button>
+          <button class="btn" id="btn-open-pvp"><span class="menu-btn-icon" style="--menu-icon-bg:#b8c6db" aria-hidden="true">🤝</span><span class="menu-btn-text"><span class="menu-btn-label">部屋コード対戦</span><span class="menu-btn-desc">友だちと対戦する</span></span></button>
+          <button class="btn" id="btn-open-arena"><span class="menu-btn-icon" style="--menu-icon-bg:#ffd6a5" aria-hidden="true">⚔️</span><span class="menu-btn-text"><span class="menu-btn-label">みんなと対戦</span><span class="menu-btn-desc">ほかのプレイヤーの編成と戦う</span></span></button>
+          <button class="btn" id="btn-open-coop"><span class="menu-btn-icon" style="--menu-icon-bg:#a8e6cf" aria-hidden="true">👨‍👩‍👧</span><span class="menu-btn-text"><span class="menu-btn-label">協力ボス</span><span class="menu-btn-desc">みんなでボスに挑む</span></span></button>
+          <button class="btn" id="btn-decoration-mode"><span class="menu-btn-icon" style="--menu-icon-bg:#e6c79c" aria-hidden="true">🛋️</span><span class="menu-btn-text"><span class="menu-btn-label">島をデコる</span><span class="menu-btn-desc">島に家具を置く</span></span></button>
+          <button class="btn" id="btn-open-ally-draw-hut"><span class="menu-btn-icon" style="--menu-icon-bg:#e0aaff" aria-hidden="true">🎨</span><span class="menu-btn-text"><span class="menu-btn-label">おえかき小屋</span><span class="menu-btn-desc">仲間を描いて増やす</span></span></button>
+        </div>
+        <div class="island-menu-section island-menu-section-row" data-menu-section="otayori">
+          <div class="island-menu-section-title">おたより</div>
+          <button class="btn island-menu-compact-btn" id="btn-open-announcements"><span class="menu-btn-icon" style="--menu-icon-bg:#ffe9a8" aria-hidden="true">📢</span><span class="menu-btn-text"><span class="menu-btn-label">お知らせ<span id="island-announce-badge" class="menu-unread-dot" style="display:none;" aria-label="未読あり"></span></span><span class="menu-btn-desc">運営からのお知らせ</span></span></button>
+          <button class="btn island-menu-compact-btn" id="btn-open-presents"><span class="menu-btn-icon" style="--menu-icon-bg:#ffc8dd" aria-hidden="true">🎁</span><span class="menu-btn-text"><span class="menu-btn-label">プレゼント<span id="island-present-badge" class="menu-unread-dot" style="display:none;" aria-label="未受取あり"></span></span><span class="menu-btn-desc">受け取れるプレゼント</span></span></button>
+        </div>
+        <div class="island-menu-section island-menu-section-last" data-menu-section="system">
+          <div class="island-menu-section-title">システム</div>
+          <button class="btn" id="btn-open-help"><span class="menu-btn-icon" style="--menu-icon-bg:#d0d7ff" aria-hidden="true">❓</span><span class="menu-btn-text"><span class="menu-btn-label">あそびかた</span><span class="menu-btn-desc">ルールと操作の説明</span></span></button>
+          <button class="btn" id="btn-open-feedback"><span class="menu-btn-icon" style="--menu-icon-bg:#c8f2e0" aria-hidden="true">✉️</span><span class="menu-btn-text"><span class="menu-btn-label">ご意見箱</span><span class="menu-btn-desc">バグ報告・感想を送る</span></span></button>
+          <button class="btn" id="btn-open-settings"><span class="menu-btn-icon" style="--menu-icon-bg:#cfd8dc" aria-hidden="true">⚙️</span><span class="menu-btn-text"><span class="menu-btn-label">設定</span><span class="menu-btn-desc">画質・音量・遊びやすさ</span></span></button>
+          <button class="btn" id="btn-save-game" style="background:var(--defend);"><span class="menu-btn-icon" style="--menu-icon-bg:#a7e8bd" aria-hidden="true">💾</span><span class="menu-btn-text"><span class="menu-btn-label">セーブ</span><span class="menu-btn-desc">今の状態を記録する</span></span></button>
+          <button class="btn" id="btn-return-title" title="セーブしてタイトル画面へ戻る"><span class="menu-btn-icon" style="--menu-icon-bg:#cdeac0" aria-hidden="true">🏠</span><span class="menu-btn-text"><span class="menu-btn-label">タイトルに戻る</span><span class="menu-btn-desc">セーブしてタイトル画面へ</span></span></button>
+          <span id="save-meta" aria-live="polite"></span>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- 大きな強敵船の気配の暗転 (2026/12/07 追加)。航行HUDより下、キャンバスより上に重ねる -->
+  <div id="sailing-presence-veil" aria-hidden="true"></div>
+
+  <!-- 渦潮ブーストのスピードライン (2026/12/10 追加)。画面端だけに風の線を出し、操作は邪魔しない -->
+  <div id="sailing-speed-lines" aria-hidden="true"></div>
+
+  <!-- 航行中HUD (2026/12/06 追加・船移動)。航行中だけ出す -->
+  <div id="sailing-hud" style="display:none;">
+    <div id="sailing-dest-label">🧭 島を探そう</div>
+    <div id="sailing-hull-label" style="display:none;">船体 100%</div>
+    <button class="btn" id="btn-sail-return" type="button">⚓ 港にもどる</button>
+    <button class="btn" id="btn-sail-chart" type="button">🗺 海図</button>
+    <!-- 上陸などの案内ボタン (2026/12/10 追加): 対象に近づいたときだけ出る。押すと確認が開く -->
+    <button class="btn" id="btn-sail-action" type="button" style="display:none;">⚓ 上陸する</button>
+    <div id="sailing-hint">スティックで操船 ・ Bキーでダッシュ ・ 岩にぶつかると船が傷む ・ 島に近づくと上陸ボタンが出る</div>
+    <!-- 大きな強敵船の気配に気づいたときの主人公のセリフ (2026/12/07 追加) -->
+    <div id="sailing-hero-line" style="display:none;" aria-live="polite">
+      <span class="sail-hero-name">あなた</span>
+      <span id="sailing-hero-line-text"></span>
+    </div>
+  </div>
+
+  <!-- 島3Dビュー -->
+  <div id="island-canvas-wrap">
+    <canvas id="island-canvas"></canvas>
+  </div>
+</div>
+
+<div id="pvp-room-overlay" class="pvp-overlay" hidden>
+  <section class="pvp-dialog" role="dialog" aria-modal="true" aria-labelledby="pvp-room-title">
+    <div id="pvp-battle-stage" class="pvp-battle-stage" aria-hidden="true"></div>
+    <header class="pvp-dialog-header">
+      <h2 id="pvp-room-title">部屋コード対戦</h2>
+      <button class="btn" id="pvp-close" type="button" aria-label="対戦画面をとじる">とじる</button>
+    </header>
+    <div id="pvp-room-setup">
+      <p class="pvp-room-lead">部屋を作ってコードを友だちに伝えるか、受け取ったコードを入力してください。</p>
+      <div class="pvp-room-controls pvp-room-grid">
+        <div class="pvp-room-card">
+          <h3 class="pvp-room-card-title">部屋を作る</h3>
+          <p class="pvp-room-card-text">コードができます。友だちに伝えて、入ってくるのを待とう。</p>
+          <button class="btn pvp-room-primary-btn" id="pvp-create-room" type="button">部屋を作る</button>
+          <button class="btn pvp-room-copy-btn" id="pvp-copy-code" type="button" disabled>コードをコピー</button>
+        </div>
+        <div class="pvp-room-card">
+          <h3 class="pvp-room-card-title">コードで入る</h3>
+          <p class="pvp-room-card-text">友だちから受け取った6文字のコードを入力してください。</p>
+          <label class="pvp-room-code-label" for="pvp-room-code">部屋コード</label>
+          <input id="pvp-room-code" type="text" inputmode="text" autocomplete="off" maxlength="6" placeholder="K7QX2M" aria-describedby="pvp-room-code-hint">
+          <span class="pvp-room-code-hint" id="pvp-room-code-hint">6文字の英数字です。Enterキーでも入れます。</span>
+          <button class="btn pvp-room-primary-btn" id="pvp-join-room" type="button">部屋に入る</button>
+        </div>
+      </div>
+    </div>
+    <p id="pvp-room-status" role="status" aria-live="polite">部屋を作るか、友だちのコードを入力してください。</p>
+    <div id="pvp-battle-panel" hidden>
+      <!-- 右上: ターン表示・のこり時間・背景えらび(既存の戦闘と同じ .battle-bonus-chip / .battle-menu-btn の見た目を流用) -->
+      <div class="pvp-battle-hud">
+        <div id="pvp-turn-chip" class="battle-bonus-chip"></div>
+        <div id="pvp-timer-chip" class="battle-bonus-chip" hidden></div>
+        <button id="pvp-bg-button" class="btn pvp-bg-button" type="button" aria-expanded="false" aria-controls="pvp-bg-panel">
+          <span>はいけい</span>
+        </button>
+      </div>
+      <div id="pvp-bg-panel" class="pvp-bg-panel" role="dialog" aria-label="背景をえらぶ" hidden>
+        <div class="pvp-bg-panel-title">背景をえらぶ <small>（あいての画面も同じ背景になります）</small></div>
+        <div id="pvp-bg-list" class="pvp-bg-list" role="radiogroup" aria-label="背景"></div>
+      </div>
+      <ol id="pvp-battle-log" class="pvp-battle-log" aria-label="対戦ログ"></ol>
+      <div id="pvp-result" class="pvp-result" role="alertdialog" aria-labelledby="pvp-result-title" hidden>
+        <div id="pvp-result-title" class="pvp-result-title display"></div>
+        <div id="pvp-result-message" class="pvp-result-message"></div>
+        <button class="btn" id="pvp-return" type="button">島にもどる</button>
+      </div>
+    </div>
+    <!-- 下部: 既存の戦闘コマンド欄(#battle-bottom-bar)を、対戦中だけここへ移して使う(見た目も操作も通常戦闘と同じ) -->
+    <div id="pvp-bottom-host" class="pvp-bottom-host"></div>
+  </section>
+</div>
+
+<!-- ========================================================
+     釣り: あわせタイミング(円形ゲージ)ポップアップ (2026/08/05 追加)
+     島の釣り場・迷路内の釣りゲート(ステージ6)から共通で使う。
+     画面全体を覆わない小さなパネルにして、3Dの世界を隠さないようにしている。
+======================================================== -->
+<div id="fishing-ring-modal">
+  <div id="fishing-ring-box" class="modal-box tag-panel">
+    <div id="fishing-ring-prompt">静かな水面を見つめる……</div>
+    <div id="fishing-ring-status" style="font-size:var(--fs-xs); font-weight:800; color:#3d6b7a; margin:5px 0;">食べられる魚： 0 えさ： 0こ</div>
+    <div id="fishing-rod-effect" style="font-size:var(--fs-xs); font-weight:700; color:#7a5a1e; margin:0 0 5px;"></div>
+    <div id="fishing-ring-wrap" style="display:none;">
+      <div id="fishing-ring-el"></div>
+    </div>
+    <div id="fishing-ring-action">Zで そっと あわせる</div>
+  </div>
+</div>
+
+<!-- ========================================================
+     釣り成果お披露目カットイン (2026/09 追加)
+     竿を掲げて釣った魚種・サイズ・食べられる魚+1を見せる小さな専用パネル。
+======================================================== -->
+<div id="fish-catch-modal" class="modal-overlay">
+  <div id="fish-catch-box" class="modal-box tag-panel">
+    <div class="modal-title display">つれた！</div>
+    <div id="fish-catch-rare">★ レア！</div>
+    <div id="fish-catch-art"></div>
+    <div id="fish-catch-name" class="display"></div>
+     <div id="fish-catch-nutrient"></div>
+    <div id="fish-catch-size"></div>
+    <div id="fish-catch-food-count"></div>
+    <button class="btn capture" id="btn-fish-catch-close">つづける</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     レベルアップ結果画面 (2026/08/03 追加)
+     戦闘終了後、レベルアップしたキャラがいる場合だけ表示する演出画面。
+     いなければ表示せずそのまま探索/島に戻る。
+======================================================== -->
+<!-- ========================================================
+     進化専用モーダル (2026/08/17 追加)
+======================================================== -->
+<div id="evolution-modal" class="modal-overlay">
+  <div id="evolution-box" class="modal-box tag-panel">
+    <div id="evolution-stage-prompt" class="modal-title display">おや……？ ようすが……！</div>
+    <div id="evolution-visual-wrap">
+      <div id="evolution-light-aura"></div>
+      <img id="evolution-monster-icon" src="" alt="monster">
+    </div>
+    <div id="evolution-message-box">
+      <div id="evolution-main-title" class="display"></div>
+      <div id="evolution-congrats-text"></div>
+      <div id="evolution-stats-boost"></div>
+      <div id="evolution-skill-unlock"></div>
+    </div>
+    <button class="btn capture" id="btn-evolution-close" style="display:none;">やったね！</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     ステータス詳細モーダル
+     戦闘勝利時のレベルアップおよびステータス確認用
+======================================================== -->
+<div id="denpa-status-modal" class="modal-overlay" style="display:none;">
+  <div class="denpa-status-box">
+    <div class="denpa-status-left">
+      <div class="denpa-status-header">
+        <div class="denpa-status-header-top">
+          <span class="denpa-lv-badge">Lv.<span class="denpa-lv-before" id="denpa-lv-before"></span><span id="denpa-val-lv">--</span></span>
+          <span class="denpa-char-name" id="denpa-val-name">--</span>
+        </div>
+        <div class="denpa-gen-badge" id="denpa-val-sub">--</div>
+      </div>
+      <div class="denpa-stats-list">
+        <div class="denpa-stat-row">
+          <span class="denpa-lbl">HP</span>
+          <span class="denpa-val"><span class="denpa-before" id="denpa-before-hp"></span><span id="denpa-val-hp">--</span><span class="denpa-gain" id="denpa-gain-hp"></span></span>
+        </div>
+        <div class="denpa-stat-row">
+          <span class="denpa-lbl">MP</span>
+          <span class="denpa-val"><span class="denpa-before" id="denpa-before-mp"></span><span id="denpa-val-mp">--</span><span class="denpa-gain" id="denpa-gain-mp"></span></span>
+        </div>
+        <div class="denpa-stat-row">
+          <span class="denpa-lbl">こうげき</span>
+          <span class="denpa-val"><span class="denpa-before" id="denpa-before-atk"></span><span id="denpa-val-atk">--</span><span class="denpa-gain" id="denpa-gain-atk"></span></span>
+        </div>
+        <div class="denpa-stat-row">
+          <span class="denpa-lbl">ぼうぎょ</span>
+          <span class="denpa-val"><span class="denpa-before" id="denpa-before-def"></span><span id="denpa-val-def">--</span><span class="denpa-gain" id="denpa-gain-def"></span></span>
+        </div>
+        <div class="denpa-stat-row">
+          <span class="denpa-lbl">すばやさ</span>
+          <span class="denpa-val"><span class="denpa-before" id="denpa-before-spd"></span><span id="denpa-val-spd">--</span><span class="denpa-gain" id="denpa-gain-spd"></span></span>
+        </div>
+      </div>
+      <div class="denpa-exp-block">
+        <div class="denpa-stat-line"><span class="denpa-lbl">これまでの けいけんち</span><span class="denpa-val" id="denpa-val-total-exp">--</span></div>
+        <div class="denpa-stat-line"><span class="denpa-lbl">つぎのレベルまで</span><span class="denpa-val" id="denpa-val-next-exp">--</span></div>
+        <div class="denpa-exp-bar-track"><div class="denpa-exp-bar-fill" id="denpa-exp-bar-fill"></div></div>
+        <div class="denpa-exp-bar-label" id="denpa-exp-bar-label"></div>
+      </div>
+      <!-- 2026/12/09 変更(レベルアップカード統一): 下半分は固定高さの中でスクロールさせ、
+           専用装備や通知の有無で上部の位置がずれないようにする -->
+      <div class="denpa-status-lower">
+      <div id="denpa-status-freshness-box" class="denpa-status-freshness-box" style="display:none;">
+        <div class="denpa-freshness-box-top">
+          <span class="denpa-freshness-box-title">鮮度</span>
+          <span class="denpa-freshness-box-pill" id="denpa-status-freshness-pill">--</span>
+          <span class="denpa-freshness-box-time" id="denpa-status-freshness-time">--</span>
+        </div>
+        <div class="denpa-freshness-box-meter-track">
+          <div class="denpa-freshness-box-meter-fill" id="denpa-status-freshness-meter-fill"></div>
+        </div>
+        <!-- 2026/12/03 追加(釣り大会): プレゼントをあげると期限が延びる。かびた仲間は期限を戻すと元に戻る -->
+        <!-- 2026/12/09 追加: プレゼント育成。あげるとステータスが伸びて期限ものびる(上限つき) -->
+        <div id="denpa-status-present-box" class="denpa-present-box" style="display:none;">
+          <div class="denpa-present-title">プレゼント <span class="denpa-present-hint">あげると育って、期限ものびるよ。かびた仲間は期限を戻すと元に戻るよ</span></div>
+          <div class="denpa-present-buttons">
+            <button type="button" class="btn denpa-present-btn" data-present="berry">🍓 野いちご <span id="denpa-present-count-berry">0</span></button>
+            <button type="button" class="btn denpa-present-btn" data-present="nuts">🌰 木の実 <span id="denpa-present-count-nuts">0</span></button>
+            <button type="button" class="btn denpa-present-btn" data-present="fish">🐟 新鮮な魚 <span id="denpa-present-count-fish">0</span></button>
+          </div>
+          <div id="denpa-present-growth-line" class="denpa-present-growth-line"></div>
+        </div>
+      </div>
+      <!-- 2026/12/09 変更(レベルアップカード統一): 通知2行ぶんの高さを常に確保し、
+           性格・とくぎ習得の有無で専用装備の位置がずれないようにする -->
+      <div class="denpa-status-notices">
+        <!-- 2026/12/09 追加: お絵かき味方の性格(AI評価で付き、セーブにも残る)。中身は showDenpaStatusModal が差し込む -->
+        <div id="denpa-status-personality" style="font-size:var(--fs-xs); font-weight:700; color:var(--c-blue-300); text-align:center; display:none;"></div>
+        <div id="denpa-skill-notice" style="font-size:var(--fs-xs); font-weight:800; color:#ffe666; text-align:center; display:none;"></div>
+      </div>
+      <!-- 2026/12/06 追加(宝箱見直し Phase 3): 雑魚専用装備の表示・付け替え。中身は showDenpaStatusModal が差し込む -->
+      <div id="denpa-signature-box" class="denpa-signature-box" style="display:none;"></div>
+      </div>
+    </div>
+    <div class="denpa-status-right">
+      <div class="denpa-light-aura">
+        <div class="denpa-aura-flare"></div>
+        <div class="denpa-aura-rays"></div>
+      </div>
+      <img class="denpa-char-art" id="denpa-char-art" src="" alt="character">
+      <div class="denpa-levelup-headline" id="denpa-status-headline">STATUS</div>
+    </div>
+    <div class="denpa-status-footer">
+      <span class="denpa-status-page-indicator" id="denpa-status-page-indicator"></span>
+      <button class="btn capture denpa-btn-next" id="btn-denpa-status-next">つぎへ ▶</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========================================================
+     統合バトル勝利リザルト画面 (2026/09 刷新)
+     以前はキャラ1人ごとに個別の3Dお披露目ポップアップを出していたが、
+     パーティ全員の成長を1画面にまとめて見せる形に変更した。
+======================================================== -->
+<div id="battle-victory-modal" class="modal-overlay">
+  <div id="battle-victory-box" class="modal-box tag-panel">
+    <div class="modal-title display">しょうり！</div>
+    <div id="battle-victory-rewards"></div>
+    <div id="battle-victory-scroll">
+      <div id="battle-victory-knowledge" style="display:none"></div>
+      <div id="battle-victory-drops" style="display:none"></div>
+      <div id="battle-victory-party-list"></div>
+    </div>
+    <button class="btn capture" id="btn-battle-victory-close">つぎへ</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     ログインボーナス (2026/12/02 追加, 2026/12/04 7日周期の繰り返し制に作り替え)
+     島に着いたときに1日1回だけ出す、7日周期の画面。島メニューからも開ける。
+======================================================== -->
+<div id="login-bonus-modal" class="modal-overlay" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="login-bonus-title">
+  <div id="login-bonus-box" class="modal-box tag-panel">
+    <div class="modal-title display" id="login-bonus-title">ログインボーナス</div>
+    <div id="login-bonus-portrait">
+      <img id="login-bonus-takeo-img" alt="タケオ" src="">
+      <div id="login-bonus-takeo-line">見ろよ、この筋肉！ 毎日来るたびに、俺も鍛えてるんだぜ！</div>
+    </div>
+    <div id="login-bonus-desc">きょうのぶんを うけとろう！<br>1日あいても つづきから すすめるよ。7日で 1周期、くりかえし もらえるよ。</div>
+    <div id="login-bonus-cycle"></div>
+    <div id="login-bonus-cards"></div>
+    <div id="login-bonus-result"></div>
+    <div class="login-bonus-buttons">
+      <button class="btn capture" id="btn-login-bonus-claim">うけとる</button>
+      <button class="btn" id="btn-login-bonus-close">あとで</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========================================================
+     もちものメニュー (2026/08/06 追加)
+======================================================== -->
+<div id="inventory-modal" class="modal-overlay">
+  <div id="inventory-box" class="modal-box tag-panel">
+    <div class="modal-title display">もちもの</div>
+    <div id="inventory-list"></div>
+    <button class="btn capture" id="btn-inventory-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     やること帳 (2026/09/19 追加)
+======================================================== -->
+<div id="todo-modal" class="modal-overlay">
+  <div id="todo-box" class="modal-box tag-panel">
+    <div class="modal-title display">やること帳</div>
+    <div id="todo-summary"></div>
+    <div id="todo-list"></div>
+    <button class="btn capture" id="btn-todo-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     あそびかたヘルプ (2026/09/19 追加)
+======================================================== -->
+<div id="help-modal" class="modal-overlay">
+  <div id="help-box" class="modal-box tag-panel">
+    <div class="modal-title display">あそびかた</div>
+    <div id="help-current-guide" class="help-current-guide" role="status" aria-live="polite">
+      <strong>いまのおすすめ</strong><p id="help-current-guide-text">パーティを確認して、島の外へ出よう。</p>
+    </div>
+    <div class="help-section help-summary"><strong>迷ったら</strong><p>島メニューの「やること帳」を開いて、上から1つずつ進めよう。新しい機能は、使えるようになった時に説明が出ます。</p></div>
+    <div class="help-section"><strong>あるく・話す</strong><p>WASD / 矢印キー（スマホは左のスティック）で歩きます。人や施設に近づいて、Z・Enter・Space（スマホは「はなす」ボタン）で話す／調べる／入ります。</p></div>
+    <div class="help-section"><strong>たたかう</strong><p>味方の行動を選ぶと、すばやさ順に行動します。全員の行動が終わると、てきの番です。「こうげき」はMPを使わない基本攻撃、「とくぎ」はMPを使う強力な技です（回復・補助・属性攻撃など、仲間ごとに効果が違います）。技を選ぶと、対象と効果を確認できます。「アイテム」はHP・MPの回復や復活、「ぼうぎょ」はそのターンの被ダメージを減らします。「弁当につめる」は弱ったてきを弁当箱に入れて仲間にするチャンスです。ボスは、はじめての戦いでは弁当につめられません。1回たおしたあと、もういちど戦うと弁当につめられるようになります。まずはたおすことに集中しましょう。「にげる」は戦闘を離脱しますが、失敗することがあります。ボス戦・トレーナー戦・イベント戦では「にげる」は選べません。「リタイア」は戦闘をあきらめて島に戻る選択肢で、にげるが選べない戦闘でも使えます。リタイアすると経験値・コインなどの報酬はもらえませんが、全滅したときのコイン没収もありません。トレーナー戦のリタイアは敗北扱いで、もう一度挑戦できます。みんなと対戦のリタイアは負けとして記録されます。協力ボス戦では、リタイアした人だけが離脱して、残りのメンバーは戦闘を続けられます（離脱した人に勝利報酬は渡りません）。協力ボス戦で狙ったしもべが先に倒れていたら、攻撃は残っているしもべへ向かいます（しもべがいなければボスへ向かいます）。探索を終えて帰る「島にもどる」は探索中のメニューからで、戦闘中のリタイアとは別です。</p></div>
+    <div class="help-section"><strong>属性と食べ物</strong><p>炎・水・自然は三すくみ、闇と光はおたがいに弱点です。食べ物を食べると胃袋に栄養がたまります。戦闘中は右の「胃袋の栄養」から使いたい栄養をタップで選んで、その下の「特殊必殺技」ボタンを押すと、選んだ栄養が1つ消費されて、その属性の連携攻撃になります（例： 脂質→闇）。てきの弱点の栄養（てきのHPバーの横に表示）を使うと「弱点ヒット！」で追加ダメージ+25%に、ザコは足止め・ボスはこうげきりょくダウンのおまけがつきます。栄養を使いたくないときや空のときは、「ふつうの総攻撃」ボタンを押してください。</p></div>
+    <div class="help-section"><strong>胃袋と探索</strong><p>胃袋は探索できる回数です。出発すると減り、仲間を食べると回復します。魚はみんなのHP回復と栄養の補給です（胃袋は回復しません）。満タンの時でも、みんなのHPが減っていれば、回復のために食べられます。胃袋が空でステージに入れないときは、れいぞうこの仲間を食べるか、スイートポテトの非常食（300コイン）でも回復できます。コインが足りないときはツケになって、次に稼いだコインから返していきます。</p></div>
+    <div class="help-section"><strong>栄養とバランス</strong><p>食べた仲間や魚の栄養は、胃袋に3つまでたまります。3枠すべて違う栄養になると、「特殊必殺技」ボタンから「バランス総攻撃！」が使えます。弁当につめた仲間を食べても栄養が入ります。同じ栄養が重なっても失敗ではないので、栄養カルテの「つぎはおすすめ」を見ながら、いろいろな食べ物を食べてみよう。栄養メモでは、実際の栄養について学べますが、ゲーム内の表示は病気の診断ではありません。</p></div>
+    <div class="help-section"><strong>鮮度と期限</strong><p>仲間と魚は、時間がたつと傷みます。期限は食べ物ごとに種類が違います。弁当や魚のように傷みやすいものは「消費期限」（安全に食べられる期限）で、過ぎると危険です。羊羹やチョコのように傷みにくいものは「賞味期限」（おいしく食べられる期限）で、過ぎても安全ですが、味が落ちて少し元気がなくなります。カードの「あと◯◯」が期限までの残り時間です。</p></div>
+    <div class="help-section"><strong>新鮮のごほうび・食べ頃</strong><p>新鮮なうちは、戦闘のこうげきが少し上がります（+5%）。食べたときの強さ（主人公が強くなる量・全員のHP回復）も、新鮮なら満額です。「もうすぐ期限」になるとボーナスは消えて、賞味期限が切れると味が落ちて弱くなります。メロンのように「追熟」する食べ物は、弁当につめた直後はまだ固く、しばらくすると「食べ頃」になります。食べ頃のときが最強（戦闘+15%・食べると力が1.5倍）ですが、待ちすぎると熟しすぎて傷みはじめます。パイナップルやいちごは追熟しないので、新鮮なうちが一番です。</p></div>
+    <div class="help-section"><strong>れいぞうこ（ボックス）</strong><p>ボックスに預けた仲間は、傷む速さが10分の1になり、「あと◯◯」がのびます。ただし止まるわけではなく、傷んだものも、プレゼントで期限を戻せば元に戻ることがあります。傷む前に預けるのがコツです。</p></div>
+    <div class="help-section"><strong>食中毒</strong><p>消費期限が切れたもの（傷んでいるもの）を食べると、食中毒になることがあります。当たるかどうかは運で、半分近い確率です。すぐには分からず、次のステージへ出発したときに発動して、体力がじわじわ減り、そのステージのコインと経験値が半分になります。傷んだ仲間をパーティに入れて連れていくと、戦闘でも症状（命中率が下がる、動けなくなる、すばやさが下がるなど）が出ます。賞味期限が切れただけなら、食べても食中毒にはなりません。</p></div>
+    <div class="help-section"><strong>釣り</strong><p>最初の釣りざおは、島のつり場でタケオがくれます。釣り場で決定キー、魚がかかったら表示に合わせて決定キーを押します。釣りざおは3段階あります。はじめての（アタリまで1.2〜3.0秒・あわせ猶予1.7秒・成功ゾーン70°）、じょうきゅうの（ステージ9クリア後600コイン：アタリまで0.9〜2.0秒・猶予2.1秒・ゾーン85°・レア魚ブリとマグロが1.5倍・サイズ+4cm）、でんせつの（ステージ14クリア後2500コイン：アタリまで0.6〜1.4秒・猶予2.5秒・ゾーン100°・レア魚2.5倍・サイズ+6cm・10%で2匹連釣）。上位の竿はどうぐやで買えます。雨の日と夜はレア魚がさらに出やすくなります。釣った魚も傷みます。「もちもの」の「魚の消費期限」を見て、早めに食べるか、「ぜんぶ入れる」でれいぞうこに入れましょう。</p></div>
+    <div class="help-section"><strong>宝箱</strong><p>宝箱にはレア度があります。ブロンズはコイン・どうぐ・装備、銀は回復薬と多めのコイン、金は家具や装備などの景品が入っています。ボスを倒したときの金の宝箱は、初回クリアで「証」、もう一度倒すと装備がもらえます。1つの宝箱から出るのは1品だけです。</p></div>
+    <div class="help-section"><strong>船で出かける</strong><p>ステージ1をクリアすると、港から船で出航できます。スティック（PCはWASD）で操船し、島に近づくと上陸できます。魚影のそばで船を止めると釣りができます。「港にもどる」でいつでも無料で帰れます。まだ見つけていない島は、船で近づいて見つけましょう。海図（メニューと航行中のボタン）で島とゲートの場所が分かります。光の柱のゲートをくぐると次の海へ進めます。とじたゲートは、ステージを進めると開きます。渦潮に入ると少しの間速くなります。岩のすき間を通る近道もあります。船は、選んでいるステージの港から出航します。海図で見つけた島を選ぶと、その港へ直接移動できます。海のてき船は近づくと追いかけてきますが、全速で離れれば振り切れます。触れると戦闘になります。あらなみ海としんかい・封印海域にはでかいてき船がいて、近づくと海が荒れて主人公が気配に気づきます。沈めるとコインが多めにもらえます。島はステージを順番にクリアすると解放されます。クリアすると次の島が解放されたお知らせが出るので、船で探しに行きましょう。まだ解放されていない島には上陸できません。海にはお宝がねむっています。お宝地図を手に入れると海図に印がつき、印のそばで船を止めると引き上げられます。地図は金の宝箱やボスの再戦宝箱、釣り、巨大生物との出会いなどで手に入ります。</p></div>
+    <div class="help-section"><strong>デコモード</strong><p id="help-deco-mode-text">島メニューの「島をデコる」を押すと上空から島を見下ろします。「家具をえらぶ」で家具を選び、置く場所をクリックして、緑の輪が出たら「ここに置く」で設置します。向きは↺↻またはA/D・左右キーで変えられます。置いた家具をクリックすると移動・回転・片付けができ、「元に戻す」も使えます。「おわる」で通常視点に戻ります。</p></div>
+    <div class="help-section"><strong>部屋コード対戦・協力ボス</strong><p>友だちと対戦・協力するときは、6文字の部屋コードを伝えて同じ部屋に入ります。古い4文字の部屋コードは使えなくなりました。新しい部屋コード（6文字）で遊んでください。協力ボスは1人につき参加キャラ1体だけです。1人で挑戦するときも、参加キャラを1体選んで戦います（ボットを味方に呼ぶこともできます）。</p></div>
+    <div class="help-section"><strong>クレジット</strong><p>BGM: MusMus（https://musmus.main.jp）／創作堂さくら紅葉（https://yukizakura.net/）（彼方サーバー・坂田白）／PeriTune（https://peritune.com/）。3Dキャラクター素材：Blocky Characters by Kenney (www.kenney.nl)、CC0 1.0 Universal。効果音・声素材：効果音ラボ（https://soundeffect-lab.info/）。効果音：Kenney（https://www.kenney.nl/）。Three.js は MIT ライセンスです。</p></div>
+    <button class="btn capture" id="btn-help-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     パーティ編成モーダル
+======================================================== -->
+<div id="party-modal" class="modal-overlay">
+  <div id="party-box" class="modal-box tag-panel">
+    <div class="modal-title display" style="display:flex; justify-content:space-between; align-items:center;">
+      <span id="party-modal-title">パーティ編成</span>
+      <div style="display:flex; gap:4px;">
+        <button class="btn" id="btn-auto-equip" style="font-size:var(--fs-xs); padding:4px 8px; background:var(--green); box-shadow:1.5px 1.5px 0 var(--ink);">自動そうび</button>
+        <button class="btn" id="btn-open-box" style="font-size:var(--fs-xs); padding:4px 8px; box-shadow:1.5px 1.5px 0 var(--ink);" onclick="togglePartyBoxScreen()">📦 ボックスへ</button>
+      </div>
+    </div>
+    <div id="party-screen-tabs" class="party-screen-tabs" role="tablist" aria-label="パーティ画面の切り替え">
+      <button class="party-screen-tab active" id="party-tab-party" type="button" role="tab" aria-selected="true" onclick="switchPartyScreenTab('party')">パーティ</button>
+      <button class="party-screen-tab" id="party-tab-equip" type="button" role="tab" aria-selected="false" onclick="switchPartyScreenTab('equip')">そうび</button>
+    </div>
+    <div id="nutrition-status-panel" class="nutrition-status-panel nutrition-state-low" aria-live="polite"></div>
+    <div id="party-roster"></div>
+    <button class="btn" id="btn-party-close">とじる</button>
+  </div>
+</div>
+
+<div id="nutrition-note-modal" class="modal-overlay" style="display:none;" role="dialog" aria-modal="true" aria-labelledby="nutrition-note-title">
+  <div class="nutrition-note-card">
+    <div class="modal-title display" id="nutrition-note-title">栄養メモ</div>
+    <p class="nutrition-note-warning">これはゲーム内の診断ではなく、食べ物と栄養を知るためのメモだよ。</p>
+    <div id="nutrition-note-list"></div>
+    <button class="btn" id="btn-nutrition-note-close" type="button">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     モンスターずかん (2026/08/04 追加。17シート参照)
+======================================================== -->
+<div id="dex-modal" class="modal-overlay">
+  <div id="dex-box" class="modal-box tag-panel">
+    <div class="modal-title display" style="display:flex; justify-content:space-between; align-items:center;">
+      <span>モンスターずかん</span>
+      <span id="dex-progress-count">0/0 はっけん</span>
+    </div>
+    <div id="dex-reward-banner"></div>
+    <div id="dex-filter-bar"></div>
+    <div id="dex-grid"></div>
+    <button class="btn" id="btn-dex-close">とじる</button>
+  </div>
+  <div id="dex-detail-box" class="modal-box tag-panel" style="display:none;">
+    <div id="dex-detail-content"></div>
+    <button class="btn" id="btn-dex-detail-back">← いちらんに もどる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     黄金の図鑑台 (2026/12/08 追加・全ずかん達成報酬)
+     島に飾った図鑑台を調べると開く。達成日とBGMジュークボックス。
+======================================================== -->
+<div id="dexstand-modal" class="modal-overlay">
+  <div id="dexstand-box" class="modal-box tag-panel">
+    <div class="modal-title display">📖 黄金の図鑑台</div>
+    <div id="dexstand-complete-info"></div>
+    <div class="dexstand-section-title">♪ BGMジュークボックス</div>
+    <div id="dexstand-track-list"></div>
+    <div class="dexstand-actions">
+      <button class="btn" id="btn-dexstand-stop" type="button">島の曲に戻す</button>
+      <button class="btn" id="btn-dexstand-close" type="button">とじる</button>
+    </div>
+  </div>
+</div>
+
+<!-- ずかん「新登録」演出画面 -->
+<div id="dex-new-registration">
+  <div id="dex-new-registration-box" class="modal-box tag-panel">
+    <div class="modal-title display">ずかんに とうろくされました！</div>
+    <img id="dex-new-registration-icon" src="" alt="">
+    <div id="dex-new-registration-name"></div>
+    <div id="dex-new-registration-element"></div>
+    <div id="dex-new-registration-scroll">
+      <div id="dex-new-registration-trivia"></div>
+      <div id="dex-new-registration-lore"></div>
+    </div>
+    <button class="btn" id="btn-dex-new-registration-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     3Dモデル鑑賞モード (Dex 3D Viewer) (2026/09/07 追加)
+======================================================== -->
+<div id="dex-viewer-modal" class="modal-overlay" style="display:none;">
+  <div id="dex-viewer-box" class="modal-box tag-panel">
+    <div class="modal-title display" style="display:flex; justify-content:space-between; align-items:center; margin-bottom:8px;">
+      <div style="display:flex; align-items:center; gap:8px;">
+        <span id="dex-viewer-title">3Dモデルかんしょう</span>
+        <span id="dex-viewer-element-badge"></span>
+      </div>
+      <button class="btn" id="btn-dex-viewer-close" style="font-size:var(--fs-xs); padding:4px 10px; background:var(--ink); color:#fff;">✕ もどる</button>
+    </div>
+    <div id="dex-viewer-canvas-wrap">
+      <div id="dex-viewer-canvas-container"></div>
+      <div id="dex-viewer-hint" class="dex-viewer-hint-text">ドラッグで360°回転 ／ スクロール・ピンチで拡大縮小</div>
+      <div id="dex-viewer-effect-layer"></div>
+    </div>
+    <div id="dex-viewer-controls">
+      <div class="dex-viewer-btn-group">
+        <button class="btn dex-viewer-action-btn" id="btn-viewer-idle">たいき</button>
+        <button class="btn dex-viewer-action-btn" id="btn-viewer-attack">こうげき</button>
+        <button class="btn dex-viewer-action-btn" id="btn-viewer-happy">よろこぶ</button>
+        <button class="btn dex-viewer-action-btn" id="btn-viewer-blink">まばたき</button>
+      </div>
+      <div class="dex-viewer-btn-group" style="margin-top:6px;">
+        <button class="btn dex-viewer-util-btn" id="btn-viewer-auto-rotate">自動回転：オン</button>
+        <button class="btn dex-viewer-util-btn" id="btn-viewer-reset">正面に戻す</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- ステージクリア演出 (2026/08/13 追加): 金の宝箱を開けた時に使う -->
+<div id="loot-reveal-modal" class="modal-overlay">
+  <div id="loot-reveal-box" class="modal-box tag-panel">
+    <div class="modal-title display">アイテムを げっと！</div>
+    <div id="loot-reveal-icon"></div>
+    <div id="loot-reveal-name"></div>
+    <button class="btn" id="btn-loot-reveal-next">つぎへ</button>
+  </div>
+</div>
+
+<!-- 金の宝箱の特別演出 (2026/12/03 追加): 中身のアイコンが画面中央に大きくポップする。
+     操作は止めない(pointer-events: none)。2026/12/07 変更(実機報告): 発表はバナー1つに
+     絞り、名前の帯は廃止。発表中は常時UIを薄くし、会話は発表後に始める -->
+<div id="golden-chest-fx" aria-hidden="true">
+  <div class="golden-chest-fx-inner">
+    <div class="golden-chest-fx-icon-wrap">
+      <div class="golden-chest-fx-ring"></div>
+      <span class="gcfx-sparkle" style="--dx:-78px;--dy:-44px">✦</span>
+      <span class="gcfx-sparkle" style="--dx:74px;--dy:-52px">✦</span>
+      <span class="gcfx-sparkle" style="--dx:-88px;--dy:10px">✧</span>
+      <span class="gcfx-sparkle" style="--dx:86px;--dy:16px">✧</span>
+      <span class="gcfx-sparkle" style="--dx:-44px;--dy:-78px">✧</span>
+      <span class="gcfx-sparkle" style="--dx:40px;--dy:-84px">✦</span>
+      <span class="gcfx-sparkle" style="--dx:-58px;--dy:52px">✦</span>
+      <span class="gcfx-sparkle" style="--dx:60px;--dy:56px">✦</span>
+      <div id="golden-chest-fx-icon"></div>
+    </div>
+  </div>
+  <div id="golden-chest-fx-banner"></div>
+</div>
+
+<!-- ステージクリアのお祝い一幕 (2026/12/06 追加): 島へ戻ると仲間全員が集まって
+     カメラを向き、そろって喜ぶ。操作は受け付けない(タップはスキップ扱い) -->
+<div id="stage-clear-celebration" aria-hidden="true">
+  <div class="scc-inner">
+    <div id="stage-clear-celebration-title">CLEAR!!</div>
+    <div id="stage-clear-celebration-stage"></div>
+    <div class="scc-skip-hint">タップで スキップ</div>
+  </div>
+</div>
+
+<div id="stage-clear-modal" class="modal-overlay">
+  <div id="stage-clear-box" class="modal-box tag-panel">
+    <div class="modal-title display">ステージクリア！</div>
+    <div id="stage-clear-stagename"></div>
+    <div id="stage-clear-loot-heading">この入場で手に入れたもの</div>
+    <div id="stage-clear-loot-list"></div>
+    <button class="btn" id="btn-stage-clear-close">しまへ もどる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     宝箱アイテム獲得ポップアップ演出 (Chest Loot Popup)
+======================================================== -->
+<div id="chest-loot-modal" class="modal-overlay" style="display:none;" role="dialog" aria-label="たからばこ">
+  <div id="chest-loot-box" class="modal-box tag-panel">
+    <div class="chest-loot-header">
+      <div class="modal-title display chest-loot-title" id="chest-loot-title">宝箱をあけた</div>
+    </div>
+    <div id="chest-loot-items-container"></div>
+    <button class="btn btn-chest-ok" id="btn-chest-loot-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     船パーツのカスタマイズ (2026/12/06 追加・船移動 Phase 4)
+     窓口は港の整備士ムキムキマン。中身は js/ship-parts.ts が描く。
+======================================================== -->
+<div id="ship-parts-modal" class="modal-overlay" style="display:none;" role="dialog" aria-label="船のカスタマイズ">
+  <div id="ship-parts-box" class="modal-box tag-panel">
+    <div class="modal-title display">⛵ 船のカスタマイズ</div>
+    <div id="ship-parts-coins"></div>
+    <!-- 2026/12/07 刷新: 船のプレビューを中心に、部位スロットを船の周りに置く
+         (スライムもりもり3の船カスタマイズ画面の形を参考。素材は自前)。
+         スロット・性能・ひとこと・パーツ一覧は js/ship-parts.ts が描く。 -->
+    <div id="ship-parts-main">
+      <div id="ship-parts-stage">
+        <canvas id="ship-parts-preview-canvas" aria-hidden="true"></canvas>
+        <div id="ship-parts-preview-fallback" hidden>⛵</div>
+        <div id="ship-parts-slots"></div>
+      </div>
+      <div id="ship-parts-side">
+        <div id="ship-parts-perf"></div>
+        <div id="ship-parts-comment"></div>
+      </div>
+    </div>
+    <div id="ship-parts-list"></div>
+    <button class="btn" id="btn-ship-parts-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     海図と海域解放のお知らせ (2026/12/07 追加)
+     海域が開いたことが分かりにくい、という実機フィードバックへの対応。
+     中身は js/sailing.ts が描く。
+======================================================== -->
+<div id="sea-chart-modal" class="modal-overlay" style="display:none;" role="dialog" aria-label="海図">
+  <div id="sea-chart-box" class="modal-box tag-panel">
+    <div class="modal-title display">🗺 海図</div>
+    <canvas id="sea-chart-canvas"></canvas>
+    <div id="sea-chart-footer">
+      <span id="sea-chart-target-label">島やゲートをタップすると、行き先の目印になるよ</span>
+      <button class="btn" id="btn-sea-chart-fasttravel" type="button" style="display:none;">⛵ この港へ移動</button>
+      <button class="btn" id="btn-sea-chart-clear" type="button" style="display:none;">行き先を消す</button>
+    </div>
+    <button class="btn" id="btn-sea-chart-close">とじる</button>
+  </div>
+</div>
+
+<div id="sea-area-notice-modal" class="modal-overlay" style="display:none;" role="dialog" aria-label="新しい海域のお知らせ">
+  <div id="sea-area-notice-box" class="modal-box tag-panel">
+    <div class="modal-title display" id="sea-area-notice-title">🌊 新しい海域が開いた！</div>
+    <div id="sea-area-notice-body"></div>
+    <div id="sea-area-notice-actions">
+      <button class="btn" id="btn-sea-area-notice-chart">🗺 海図を見る</button>
+      <button class="btn" id="btn-sea-area-notice-close">とじる</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========================================================
+     ステージ解放の演出 (2026/12/07 追加: 解放演出つき順次解放)
+     次の島の外観をゆっくり回して見せ、「○○が解放されました！」と発表する。
+========================================================= -->
+<div id="stage-unlock-reveal-modal" class="modal-overlay" style="display:none;" role="dialog" aria-label="ステージ解放のお知らせ">
+  <div id="stage-unlock-reveal-box" class="modal-box tag-panel">
+    <div class="modal-title display" id="stage-unlock-reveal-title">✨ 新しい島が解放された！</div>
+    <canvas id="stage-unlock-reveal-canvas"></canvas>
+    <div id="stage-unlock-reveal-body"></div>
+    <div id="stage-unlock-reveal-actions">
+      <button class="btn" id="btn-stage-unlock-reveal-close">とじる</button>
+    </div>
+  </div>
+</div>
+
+<!-- ========================================================
+     学びの回廊 神社クイズ (3Dアリーナ版・2026/08/10 採用)
+======================================================== -->
+<div id="shrine-quiz-modal" class="modal-overlay" style="display:none;" role="dialog">
+  <div id="shrine-quiz-box" class="modal-box tag-panel">
+    <div id="shrine-quiz-gate-no"><span class="shrine-gate-dot"></span><span class="shrine-gate-dot"></span><span class="shrine-gate-dot"></span></div>
+    <div id="shrine-quiz-title">まなびの鳥居</div>
+    <div id="shrine-quiz-question"></div>
+    <div id="shrine-quiz-options"></div>
+    <div id="shrine-quiz-result" style="display:none;"></div>
+    <button class="btn" id="btn-shrine-quiz-next" style="display:none;">つぎへ</button>
+  </div>
+</div>
+
+<div id="shrine-result-modal" class="modal-overlay" style="display:none;" role="dialog">
+  <div id="shrine-result-box" class="modal-box tag-panel">
+    <div id="shrine-result-icon"></div>
+    <div id="shrine-result-title" class="modal-title display"></div>
+    <div id="shrine-result-body"></div>
+    <button class="btn" id="btn-shrine-result-close">もどる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     アイテムショップモーダル (2026/07/25 追加)
+     もうひとつの家: ステージ2クリアで解放され、コインできずぐすりを買える
+======================================================== -->
+<div id="shop-screen" class="game-screen island-shop-screen">
+  <div id="shop-canvas-wrap" class="shop-canvas-wrap">
+    <canvas id="shop-canvas" class="shop-canvas"></canvas>
+  </div>
+  <!-- 2026/08/17 追加: 3Dシーンのカメラ調整だけでは環境によって顔が隠れる問題が
+       何度も再発していたため、確実に見える顔アイコンを固定表示する形に変更 -->
+  <div id="shop-npc-portrait" class="shop-npc-portrait"><img id="shop-npc-portrait-img" alt="スイートポテト"></div>
+  <div id="shop-title" class="tag-panel display shop-title">どうぐや</div>
+  <div id="shop-dialogue" class="tag-panel shop-dialogue"></div>
+  <div id="shop-list-panel" class="tag-panel shop-list-panel">
+    <div id="item-shop-list"></div>
+  </div>
+  <button class="btn shop-exit-button" id="btn-shop-exit">でる</button>
+</div>
+
+<!-- ========================================================
+     豆知識クイズ (2026/08/05 追加 / 2026/08/13 ダイヤショップ(イカ商人)へ移設)
+     元は「豆知識の門」というガチャの必須ゲートだったが、学びの回廊が同じ役割を
+     果たすようになったため撤去し、任意のミニゲームとして転用した。
+     どうぐや(スイートポテト)に置いていたが、クイズ出題役はキャラクター性に
+     合っていなかったため、物知り系の売り文句を持つイカ商人(ダイヤショップ)に変更。
+     正解するとコインかえさをランダムでもらえる。1日(ゲーム内時間)数回までの制限あり。
+     モーダル自体はどうぐや・ダイヤショップどちらの画面の上にも独立して重ねられる
+     グローバルなポップアップなので、id(shop-quiz-*)は変更せずそのまま流用している。
+======================================================== -->
+<div id="shop-quiz-modal" class="modal-overlay">
+  <div id="shop-quiz-box" class="modal-box tag-panel">
+    <div id="shop-quiz-title">豆知識クイズ</div>
+    <div id="shop-quiz-question"></div>
+    <div id="shop-quiz-options"></div>
+    <div id="shop-quiz-result" style="display:none;"></div>
+    <button class="btn" id="btn-shop-quiz-close" style="display:none;">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     ステージ選択画面 (2026/07/30 追加)
+     港から船に乗るとここに遷移する。ステージごとの絵札+説明を並べたグリッド。
+======================================================== -->
+<div id="stage-select-screen" class="game-screen">
+  <!-- 2026/10/29 全面刷新: 参考デザインに合わせた冒険手帳/巻物型2カラムUI -->
+  <div id="stage-select-topbar">
+    <div id="stage-select-header-title">
+      <span class="adventure-badge">冒険</span>
+    </div>
+    <div id="stage-select-status-hud">
+      <div class="hud-pill"><span class="icon">🍱</span> 胃袋 <strong id="stage-hud-stamina">2/3</strong></div>
+      <div class="hud-pill"><span class="icon-coin"></span> コイン <strong id="stage-hud-coins">0</strong></div>
+      <div class="hud-pill"><span class="icon-diamond"></span> ダイヤ <strong id="stage-hud-diamonds">0</strong></div>
+    </div>
+  </div>
+
+  <!-- メイン手帳／羊皮紙ボード -->
+  <div id="stage-select-book-board">
+    <!-- ボード上部タブ -->
+    <div id="stage-select-tabs">
+      <button class="stage-tab-btn active" id="tab-stage-main">メイン</button>
+      <button class="stage-tab-btn" id="tab-stage-ex">試練</button>
+      <button class="stage-tab-btn stage-tab-event" id="tab-stage-event">★ イベント<span id="tab-stage-event-new" class="stage-tab-new-badge" style="display:none;">NEW</span></button>
+    </div>
+
+    <!-- 2カラムコンテンツ領域 -->
+    <div id="stage-select-content">
+      <!-- 左ペイン：ステージ一覧縦リスト -->
+      <div id="stage-list-pane">
+        <!-- 2026/12/11 追加: つぎの目的 (次のステージ・次に開く島の条件・やること帳の近い目標) -->
+        <div id="stage-select-objective" class="stage-select-objective" style="display:none;"></div>
+        <div id="stage-select-grid" class="stage-select-list"></div>
+      </div>
+
+      <!-- 中央仕切り線 -->
+      <div id="stage-pane-divider"></div>
+
+      <!-- 右ペイン：ステージ詳細プレビュー（常時表示型） -->
+      <div id="stage-detail-pane">
+        <!-- 上部：ワイドなステージ風景・ジオラマプレビュー -->
+        <div id="stage-preview-hero">
+          <div id="stage-detail-scene-preview">
+            <span>この島の探索風景</span>
+          </div>
+          <!-- ボスではなく、島のテーマを伝える小さな風景イラスト -->
+          <div id="stage-preview-art" aria-hidden="true">
+            <span class="stage-art-sun">✦</span>
+            <span class="stage-art-land stage-art-land-back"></span>
+            <span class="stage-art-land stage-art-land-front"></span>
+            <span class="stage-art-prop stage-art-prop-left"></span>
+            <span class="stage-art-prop stage-art-prop-center"></span>
+            <span class="stage-art-prop stage-art-prop-right"></span>
+          </div>
+          <!-- 風景下部のステージ名プレート -->
+          <div id="stage-preview-title-plate">
+            <div id="stage-detail-name">ステージ1: ケーキのしま</div>
+          </div>
+        </div>
+
+        <!-- 中間：スペックバッジ列（胃袋、推奨Lv、出現モンスター） -->
+        <div id="stage-preview-badges">
+          <div class="badge-pill stamina-pill"><span class="label">胃袋</span> <strong id="stage-detail-stamina-cost">1</strong></div>
+          <div class="badge-pill lv-pill" id="stage-detail-lv-badge">推奨 Lv.1</div>
+        </div>
+
+        <!-- 風景だけでなく、出現するてきを名前で確認できるようにする -->
+        <div id="stage-preview-enemies" aria-live="polite">
+          <div class="stage-preview-enemies-heading">
+            <span>このステージに出現</span>
+            <small id="stage-preview-map-label">探索マップ</small>
+          </div>
+          <div id="stage-preview-enemy-list"></div>
+        </div>
+
+        <!-- 本文：説明(3行程度)と食材ヒント。余った縦の余白は上のプレビューが吸収する -->
+        <div id="stage-preview-body">
+          <div id="stage-detail-desc" class="stage-desc-text"></div>
+          <details id="stage-select-extra-details">
+            <summary>ステージ情報</summary>
+            <div id="stage-detail-monsterlv" class="stage-extra-level"></div>
+            <div id="stage-detail-discovery"></div>
+            <div id="stage-detail-caution"></div>
+          </details>
+        </div>
+
+        <!-- 下部アクションバー：左に出発前チェックとパーティ、右に出発操作。
+             2026/12/09 変更(実機指摘): 以前はチェックとパーティが折りたたみの中にあり、
+             右下が大きな空白になっていた。下部へ寄せて常時見えるようにした -->
+        <div id="stage-preview-footer">
+          <div id="stage-preview-depart-info">
+            <div id="stage-detail-readiness"></div>
+            <div id="stage-detail-party-wrap">
+              <div class="party-label">出発パーティ</div>
+              <div id="stage-detail-party"></div>
+            </div>
+          </div>
+          <div id="stage-preview-actions">
+            <!-- 2026/12/07 修正: 以前は画面下部に浮かせていたため、ステージ説明文に
+                 重なって文字を隠していた。アクションバー内へ移し、重ならない配置にした -->
+            <button class="btn" id="btn-open-ex-stage-select" style="display:none;">試練ステージに いどむ</button>
+            <button class="btn btn-depart-hero" id="btn-depart">出発する</button>
+            <div id="stage-depart-stomach-note" style="display:none;">胃袋が空っぽ。出発を押すと非常食の案内が出るよ</div>
+            <!-- 2026/12/06 追加 (船移動 Phase 1): ステージ1クリア後に解放。船で海へ出る -->
+            <button class="btn" id="btn-sail-depart" style="display:none;">⛵ 船で出航する</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- とじる／島にもどるボタン -->
+  <button class="btn" id="btn-stage-select-exit">✕ 島にもどる</button>
+  <!-- 旧モーダル互換用 (古いJSキャッシュ対策) -->
+  <div id="stage-detail-bar" style="display:none;">
+    <button id="btn-stage-detail-close" aria-label="とじる"></button>
+    <div id="stage-detail-banner"></div>
+    <div id="stage-detail-boss-wrap"></div>
+  </div>
+</div>
+
+<!-- ========================================================
+     EXステージ選択画面 (2026/08/14 追加)
+     証の祭壇(ステージ10)まで毎回歩いて行かなくても、ここから
+     直接EXステージの解放/挑戦ができるようにするための専用画面。
+======================================================== -->
+<div id="ex-stage-select-screen" class="game-screen">
+  <div id="ex-stage-select-title" class="tag-panel display">試練ステージを えらぼう</div>
+  <div id="ex-stage-select-proof" class="tag-panel"><span class="icon-proof" title="証"></span> <span id="ex-stage-select-proof-count">0</span>こ</div>
+  <div id="ex-stage-select-progress" class="tag-panel"></div>
+  <div id="ex-stage-select-grid"></div>
+
+  <div id="ex-stage-detail-bar" class="tag-panel">
+    <div id="ex-stage-detail-icon">?</div>
+    <div id="ex-stage-detail-info">
+      <div id="ex-stage-detail-name" class="display">試練ステージ</div>
+      <div id="ex-stage-detail-desc"></div>
+    </div>
+    <button class="btn" id="btn-ex-stage-action">えらんでね</button>
+  </div>
+
+  <button class="btn" id="btn-ex-stage-select-exit">もどる</button>
+</div>
+
+
+<!-- ========================================================
+     演出要素
+======================================================== -->
+<!-- 汎用の画面フラッシュ(2026/08/15追加・仕様会議⑩: ガチャの高レア演出などで使う) -->
+<div id="screen-flash-global" class="effect-overlay"></div>
+<div id="encounter-flash"></div>
+<div id="encounter-exclaim">！</div>
+<!-- マップ探索中、モンスターの頭上に表示するLvラベル (2026/08/15追加・仕様会議④) -->
+<div id="map-enemy-labels"></div>
+<!-- ステージ1の実戦チュートリアル用の目的地表示 -->
+<div id="stage-guide-hint" class="tag-panel" style="display:none;"></div>
+
+<!-- ボスの間へ進むか確認するダイアログ (2026/07/24 追加) -->
+<!-- ========================================================
+     会話ウィンドウ (2026/07/26 追加: ストーリー演出用)
+     タップ/クリックで次の行に進む。名前がないナレーション行にも対応。
+======================================================== -->
+<div id="dialogue-box" class="modal-box tag-panel">
+  <div id="dialogue-name-row">
+    <img id="dialogue-portrait" alt="">
+    <div id="dialogue-name"></div>
+  </div>
+  <div id="dialogue-text"></div>
+  <!-- 2026/12/07 変更: 会話選択肢は中央モーダルではなく会話ボックス内に出す(直前のセリフを見せたまま選べる) -->
+  <div id="dialogue-choice-area" style="display:none;">
+    <div id="dialogue-choice-title"></div>
+    <div id="dialogue-choice-prompt"></div>
+    <div id="dialogue-choice-options"></div>
+  </div>
+  <div id="dialogue-next-indicator">▼</div>
+</div>
+
+<!-- タケオの初回チュートリアル中だけ表示する操作ロック。会話ウィンドウ以外のクリックを受け止める。 -->
+<div id="takeo-tutorial-lock" aria-hidden="true">
+  <div id="takeo-tutorial-lock-label" class="display">タケオの せつめい中</div>
+</div>
+<!-- 2026/10/02 変更: 指アイコンを、本物の指の形+対象を囲む光る枠+大きなラベルに作り直した(押す場面は「タップ！」、見るだけの場面は指なしの「見てね」)。
+     描き分けと位置合わせはstory.tsのupdateTakeoTutorialCursor()。 -->
+<div id="takeo-tutorial-ring" aria-hidden="true"></div>
+<div id="takeo-tutorial-cursor" aria-hidden="true">
+  <span id="takeo-tutorial-cursor-hand"><svg viewBox="0 0 48 60" xmlns="http://www.w3.org/2000/svg" aria-hidden="true"><g stroke="#2a1f33" stroke-width="2.6" stroke-linejoin="round" stroke-linecap="round" fill="#fff8ea"><path d="M17 9.5 A5.5 5.5 0 0 1 28 9.5 L28 25 C28 25 29.5 23.8 32 23.8 C34.2 23.8 35.6 24.6 36.2 25.4 C37.2 24.6 38.8 24.4 40.2 25 C42 25.7 42.8 27.4 42.8 29.5 L42.8 44 C42.8 51.5 38 56 30.5 56 L22.5 56 C15.5 56 11.5 52.5 9.2 47.5 L5.5 40 C4.5 38 5.8 35.8 8 35.6 C9.6 35.5 10.8 36.4 11.8 37.8 L17 43.5 Z"/><path d="M32 25 V33.5 M37.5 26.5 V33.5" fill="none" stroke-width="2.2"/></g></svg></span>
+  <span id="takeo-tutorial-cursor-box">
+    <span id="takeo-tutorial-cursor-progress"></span>
+    <span id="takeo-tutorial-cursor-label">ここを見てね</span>
+  </span>
+</div>
+
+<!-- 釣りざおを投げるか確認するダイアログ (2026/08/11 追加) -->
+<div id="fishing-start-confirm-panel" class="modal-box tag-panel modal-centered confirm-panel" style="display:none;">
+  <div class="display" style="font-size:15px; margin-bottom:8px; color:var(--plum);">つりざおを なげますか？</div>
+  <div style="font-size:var(--fs-xs); opacity:0.8; margin-bottom:16px; font-weight:700;">えさを 1こ つかいます</div>
+  <div style="display:flex; justify-content:center; gap:8px; margin:-7px 0 13px; font-size:var(--fs-xs); font-weight:800; color:#3d6b7a;"><span id="fishing-rod-status">つりざお なし</span><span id="fishing-bait-status">えさ 0こ</span><span>魚 <span id="fish-food-count-confirm">0</span></span></div>
+  <div class="modal-actions">
+    <button class="btn btn-danger" id="btn-fishing-start-no">やめる</button>
+    <button class="btn btn-ok" id="btn-fishing-start-yes">なげる</button>
+  </div>
+</div>
+
+<!-- デコレーションアイテムの選択シート (2026/12/06 刷新)。
+     家具を先にえらび、次に島の上で置く場所をプレビューする流れに統一した。
+     一覧はJS(island-decoration.ts)側で、置ける家具を先に並べて動的に生成する。 -->
+<div id="decoration-picker-panel" class="decoration-picker-panel" style="display:none;">
+  <div class="decoration-picker-head">
+    <div class="decoration-picker-heading">
+      <div class="decoration-picker-title">家具をえらぶ</div>
+      <div id="decoration-picker-help">置きたい家具をタップしてね</div>
+    </div>
+    <button class="btn decoration-icon-btn" id="btn-decoration-cancel" aria-label="家具えらびをやめる">×</button>
+  </div>
+  <div id="decoration-picker-list" class="decoration-picker-list"></div>
+  <div class="decoration-picker-foot">
+    <button class="btn" id="btn-decoration-toggle-unowned">もっていない家具</button>
+    <button class="btn" id="btn-decoration-shop">どうぐやで買う</button>
+  </div>
+</div>
+
+<!-- 初回だけ出す、島デコの短い案内。操作バー側にも現在の手順を常に出す。 -->
+<div id="decoration-guide" class="decoration-guide" style="display:none;" role="note">
+  <div class="decoration-guide-title">島をデコる やり方</div>
+  <ol class="decoration-guide-steps">
+    <li><b>1</b> 家具をえらぶ</li>
+    <li><b>2</b> 置く場所をタップ</li>
+    <li><b>3</b> 緑の輪で「ここに置く」</li>
+  </ol>
+  <button class="btn btn-ok" id="btn-decoration-guide-ok">わかった</button>
+</div>
+
+<!-- 島を見下ろして編集するデコレーションモードの操作バー。
+     現在の手順・選択中の家具・保存状態と、次に押すボタンを常に見せる。 -->
+<div id="decoration-editor-toolbar" class="decoration-editor-toolbar" style="display:none;">
+  <div class="decoration-editor-main">
+    <div class="decoration-editor-heading">
+      <span class="decoration-editor-title">島をデコる</span>
+      <span id="decoration-editor-selection">家具をえらぶか、置いた家具をタップ</span>
+      <span id="decoration-editor-status">「家具をえらぶ」を押してね</span>
+    </div>
+    <div class="decoration-editor-meta">
+      <div class="decoration-steps" aria-label="デコレーションの手順">
+        <span class="decoration-step" data-decoration-step="1">1 家具</span>
+        <span class="decoration-step" data-decoration-step="2">2 場所</span>
+        <span class="decoration-step" data-decoration-step="3">3 置く</span>
+      </div>
+      <span id="decoration-save-state">変更は自動で保存されます</span>
+    </div>
+  </div>
+  <div class="decoration-editor-actions">
+    <button class="btn btn-ok" id="btn-decoration-editor-pick">家具をえらぶ</button>
+    <button class="btn" id="btn-decoration-editor-move" style="display:none;">動かす</button>
+    <button class="btn" id="btn-decoration-editor-rotate" style="display:none;">まわす</button>
+    <button class="btn" id="btn-decoration-editor-remove" style="display:none;">しまう</button>
+    <button class="btn" id="btn-decoration-editor-deselect" style="display:none;">やめる</button>
+    <button class="btn" id="btn-decoration-editor-undo" disabled>元に戻す</button>
+    <button class="btn" id="btn-decoration-editor-close">おわる</button>
+  </div>
+</div>
+
+<!-- 配置プレビュー操作バー (2026/12/06 刷新)。半透明の家具と足元の輪で
+     置ける場所を確認し、向きを変えてから確定する。 -->
+<div id="decoration-rotate-panel" class="decoration-placement-panel" style="display:none;">
+  <div class="decoration-placement-head">
+    <span id="decoration-placement-mode-label">置く場所をえらぶ</span>
+    <span id="decoration-rotate-item-name"></span>
+    <span id="decoration-placement-validity" class="decoration-placement-validity">場所をタップしてね</span>
+  </div>
+  <div class="decoration-placement-actions">
+    <button class="btn action-btn decoration-round-btn" id="btn-decoration-rotate-left" data-key="a" aria-label="左へ回す">↺</button>
+    <button class="btn action-btn decoration-round-btn" id="btn-decoration-rotate-right" data-key="d" aria-label="右へ回す">↻</button>
+    <button class="btn" id="btn-decoration-placement-back">家具をえらび直す</button>
+    <button class="btn btn-danger" id="btn-decoration-rotate-cancel">やめる</button>
+    <button class="btn btn-ok" id="btn-decoration-rotate-confirm">ここに置く</button>
+  </div>
+  <div id="decoration-placement-hint">島をタップ／ドラッグすると場所を変えられるよ</div>
+</div>
+
+<!-- 汎用「はい/いいえ」確認ダイアログ (2026/09/01 追加、js/confirm-dialog.ts が制御)。
+     ゲート/宝箱/回復スポット/港/釣り開始/デコ撤去など、同じ形の確認ダイアログが
+     ファイルごとに個別実装されていて、開閉フラグのwindow同期を書き忘れるバグの温床に
+     なっていた。リタイア確認もこの共通ダイアログへ移行した。 -->
+<!-- 確認ダイアログはタイトル画面や他のモーダルの手前に出る。 -->
+<!-- 2026/12/09 追加: 読み込み中オーバーレイ(ファイル読み込み・つづきから・引き継ぎ等)。
+     表示中は下の操作を受け付けず、重い処理の前に描画を待ってから処理を始める(main.ts)。 -->
+<div id="loading-overlay" role="status" aria-live="polite" aria-hidden="true">
+  <div class="loading-overlay-card">
+    <div class="loading-spinner" aria-hidden="true"></div>
+    <p id="loading-overlay-text">読み込み中……</p>
+  </div>
+</div>
+
+<div id="generic-confirm-panel" class="modal-box tag-panel modal-centered confirm-panel confirm-panel--generic" style="display:none;">
+  <div class="display" id="generic-confirm-message" style="font-size:15px; margin-bottom:16px; color:var(--plum); white-space:pre-line;"></div>
+  <div class="modal-actions">
+    <button class="btn btn-danger" id="btn-generic-confirm-no">いいえ</button>
+    <button class="btn btn-ok" id="btn-generic-confirm-yes">はい</button>
+  </div>
+</div>
+
+<!-- ボックスの子を食べるか確認するダイアログ (2026/08/01 追加。11_胃袋システム item8 / 12_食中毒システム item5) -->
+<div id="eat-confirm-panel" class="modal-box tag-panel modal-centered confirm-panel" style="display:none;">
+  <div id="eat-confirm-title" class="display" style="font-size:15px; margin-bottom:8px; color:var(--plum);">この子を 食べますか？</div>
+  <div id="eat-confirm-stats"></div>
+  <div id="eat-confirm-desc" style="font-size:var(--fs-xs); opacity:0.85; margin-bottom:10px; font-weight:700; line-height:1.5;">一度食べると、もとにはもどせません</div>
+  <label id="eat-confirm-skip-label" style="display:flex; align-items:center; justify-content:center; gap:6px; font-size:var(--fs-xs); font-weight:700; margin-bottom:14px; cursor:pointer;">
+    <input type="checkbox" id="eat-confirm-skip-today">
+    今日はもう表示しない
+  </label>
+  <div class="modal-actions">
+    <button class="btn btn-danger" id="btn-eat-no">やめる</button>
+    <button class="btn btn-ok" id="btn-eat-yes">食べる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     ダイヤショップ画面 (2026/08/03 追加)
+======================================================== -->
+<div id="diamond-shop-screen" class="game-screen island-shop-screen">
+  <div id="diamond-shop-canvas-wrap" class="shop-canvas-wrap">
+    <canvas id="diamond-shop-canvas" class="shop-canvas"></canvas>
+  </div>
+  <div id="diamond-shop-npc-portrait" class="shop-npc-portrait"><img id="diamond-shop-npc-portrait-img" alt="イカ商人"></div>
+  <div id="diamond-shop-title" class="tag-panel display shop-title">ダイヤのお店</div>
+  <div id="diamond-shop-dialogue" class="tag-panel shop-dialogue"></div>
+  <div id="diamond-shop-list-panel" class="tag-panel shop-list-panel">
+    <div id="diamond-shop-list"></div>
+  </div>
+  <button class="btn shop-exit-button" id="btn-diamond-shop-exit">でる</button>
+</div>
+
+<!-- ========================================================
+     食材合成屋画面 (2026/08/13 追加)
+     「ガチャの建物」に誰も入れなかった問題への対応として新設。
+     手持ちの仲間2体をかけあわせて、ランダムな新しい仲間1体を生み出すミニゲーム。
+======================================================== -->
+<div id="fusion-shop-screen" class="game-screen island-shop-screen">
+  <div id="fusion-shop-canvas-wrap" class="shop-canvas-wrap">
+    <canvas id="fusion-shop-canvas" class="shop-canvas"></canvas>
+  </div>
+  <div id="fusion-shop-npc-portrait" class="shop-npc-portrait"><img id="fusion-shop-npc-portrait-img" alt="シャッフルさん"></div>
+  <div id="fusion-shop-title" class="tag-panel display shop-title">食材合成屋</div>
+  <div id="fusion-shop-dialogue" class="tag-panel shop-dialogue"></div>
+  <div id="fusion-shop-list-panel" class="tag-panel shop-list-panel">
+    <div id="fusion-shop-list"></div>
+  </div>
+  <button class="btn shop-exit-button" id="btn-fusion-shop-exit">でる</button>
+</div>
+
+<!-- 2026/08/14 追加: 合成演出モーダル(混ぜ合わせ→バースト→結果発表) -->
+<div id="fusion-reveal-modal" class="modal-overlay">
+  <div id="fusion-reveal-mix-stage">
+    <img id="fusion-reveal-icon-a" class="fusion-reveal-mix-icon" src="" alt="">
+    <div id="fusion-reveal-pot"><div id="fusion-reveal-pot-shape"></div></div>
+    <img id="fusion-reveal-icon-b" class="fusion-reveal-mix-icon" src="" alt="">
+  </div>
+  <div id="fusion-reveal-suspense-text">まぜまぜ中……</div>
+  <div id="fusion-reveal-burst"></div>
+  <div id="fusion-reveal-result-box">
+    <img id="fusion-reveal-result-icon" src="" alt="">
+    <div id="fusion-reveal-result-name"></div>
+    <div id="fusion-reveal-result-stars"></div>
+    <div id="fusion-reveal-result-note"></div>
+    <button class="btn" id="btn-fusion-reveal-close">とじる</button>
+  </div>
+</div>
+
+<!-- ========================================================
+     「はじめての仲間」お絵かきイベント (2026/09/25 追加)
+     ストーリー序盤、港に着いた直後まだ仲間が一匹もいない時に、タケオが
+     「自分だけの仲間を描いてみよう」と誘う一度きりのイベント用モーダル。
+     ロジックは js/character-draw.ts。
+======================================================== -->
+<div id="ally-draw-modal" class="modal-overlay">
+  <div id="ally-draw-panel" class="tag-panel">
+    <div id="ally-draw-title">じぶんだけの<br>「はじめての仲間」を描こう！</div>
+    <div id="ally-draw-form">
+      <div id="ally-draw-guide"><span class="ally-draw-guide-icon">✦</span><span>色と筆をえらんで、キャンバスに相棒を描こう</span></div>
+      <canvas id="ally-draw-canvas"></canvas>
+      <div id="ally-draw-controls">
+        <div class="ally-draw-section-title">色をえらぶ</div>
+        <div id="ally-draw-palette" aria-label="描画色">
+        <button type="button" class="ally-draw-swatch" data-color="fire-light"   style="background:#ff6e52;" title="炎（うすい）" aria-label="炎（うすい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="water-light"  style="background:#4c98e8;" title="水（うすい）" aria-label="水（うすい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="nature-light" style="background:#5ca666;" title="自然（うすい）" aria-label="自然（うすい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="dark-light"   style="background:#925cd8;" title="闇（うすい）" aria-label="闇（うすい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="light-light"  style="background:#e8b038;" title="光（うすい）" aria-label="光（うすい）"></button>
+        <button type="button" class="ally-draw-swatch selected" data-color="fire-normal"   style="background:#c8361a;" title="炎（ふつう）" aria-label="炎（ふつう）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="water-normal"  style="background:#1460b0;" title="水（ふつう）" aria-label="水（ふつう）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="nature-normal" style="background:#246e2e;" title="自然（ふつう）" aria-label="自然（ふつう）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="dark-normal"   style="background:#5a24a0;" title="闇（ふつう）" aria-label="闇（ふつう）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="light-normal"  style="background:#b07800;" title="光（ふつう）" aria-label="光（ふつう）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="fire-dark"   style="background:#900000;" title="炎（こい）" aria-label="炎（こい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="water-dark"  style="background:#002878;" title="水（こい）" aria-label="水（こい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="nature-dark" style="background:#003600;" title="自然（こい）" aria-label="自然（こい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="dark-dark"   style="background:#220068;" title="闇（こい）" aria-label="闇（こい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="light-dark"  style="background:#784000;" title="光（こい）" aria-label="光（こい）"></button>
+        <button type="button" class="ally-draw-swatch" data-color="neutral-black" style="background:#2b2540;" title="くろ" aria-label="くろ"></button>
+        <button type="button" class="ally-draw-swatch" data-color="neutral-white" style="background:#ffffff;" title="しろ" aria-label="しろ"></button>
+        <button type="button" class="ally-draw-swatch" data-color="neutral-brown" style="background:#8a5a2b;" title="ちゃいろ" aria-label="ちゃいろ"></button>
+        <button type="button" class="ally-draw-swatch" data-color="neutral-pink"  style="background:#f28bb4;" title="ピンク" aria-label="ピンク"></button>
+        <button type="button" class="ally-draw-swatch" data-color="neutral-gray"  style="background:#8d8d99;" title="はいいろ" aria-label="はいいろ"></button>
+        </div>
+        <div id="ally-draw-section-title-brush" class="ally-draw-section-title">筆をえらぶ</div>
+        <div id="ally-draw-brushes" aria-label="筆の種類">
+        <button type="button" class="ally-draw-brush selected" data-brush="marker"><span>●</span><small>マーカー</small></button>
+        <button type="button" class="ally-draw-brush" data-brush="pencil"><span>✎</span><small>えんぴつ</small></button>
+        <button type="button" class="ally-draw-brush" data-brush="crayon"><span>▰</span><small>クレヨン</small></button>
+        <button type="button" class="ally-draw-brush" data-brush="spray"><span>⁙</span><small>スプレー</small></button>
+        <button type="button" class="ally-draw-brush" data-brush="stamp"><span>✦</span><small>スタンプ</small></button>
+        <button type="button" class="ally-draw-brush" data-brush="eraser"><span>⌫</span><small>けしゴム</small></button>
+        <button type="button" class="ally-draw-brush" data-brush="bucket"><span>▽</span><small>バケツ</small></button>
+        </div>
+        <div class="ally-draw-section-title">太さをえらぶ</div>
+        <div id="ally-draw-sizes" aria-label="筆の太さ">
+        <button type="button" class="ally-draw-size" data-size="thin"><span class="ally-draw-size-dot ally-draw-size-dot-thin"></span><small>ほそい</small></button>
+        <button type="button" class="ally-draw-size selected" data-size="normal"><span class="ally-draw-size-dot ally-draw-size-dot-normal"></span><small>ふつう</small></button>
+        <button type="button" class="ally-draw-size" data-size="thick"><span class="ally-draw-size-dot ally-draw-size-dot-thick"></span><small>ふとい</small></button>
+        </div>
+        <div id="ally-draw-element-label">色：炎（ふつう） 筆：マーカー 太さ：ふつう</div>
+        <div id="ally-draw-name-row">
+        <label for="ally-draw-name-input">なまえ（空欄でもOK）</label>
+        <input id="ally-draw-name-input" type="text" maxlength="10" placeholder="じぶんの相棒">
+        </div>
+        <div id="ally-draw-hint">色と筆をえらんで、キャンバスに描いてみよう</div>
+        <div id="ally-draw-buttons">
+        <button class="btn btn-subtle" id="btn-ally-draw-undo" type="button" disabled>1手もどす</button>
+        <button class="btn btn-subtle" id="btn-ally-draw-redo" type="button" disabled>1手すすむ</button>
+        <button class="btn btn-subtle" id="btn-ally-draw-close" type="button">とじる</button>
+        <button class="btn btn-danger" id="btn-ally-draw-clear">やりなおす</button>
+        <button class="btn btn-ok" id="btn-ally-draw-done">できた！</button>
+        </div>
+      </div>
+    </div>
+    <!-- 2026/09/27 追加: 「できた！」の直後、正式加入する前に一度だけ見せる誕生リビール。
+         合成(#fusion-reveal-modal)のバースト→結果ポップと同じ見せ方(skill-burst-flash
+         キーフレーム共有)に揃えてある。ロジックは character-draw.ts の
+         playAllyDrawBirthReveal()。 -->
+    <div id="ally-draw-reveal">
+      <div id="ally-draw-reveal-burst"></div>
+      <img id="ally-draw-reveal-icon" alt="">
+      <div id="ally-draw-reveal-caption">なかまになった！</div>
+      <div id="ally-draw-reveal-name"></div>
+      <div id="ally-draw-reveal-element"></div>
+      <div id="ally-draw-reveal-skill"></div>
+      <!-- 2026/12/09 追加: AI評価(評価の一言・特徴・伸びた能力・性格)。中身は playAllyDrawBirthReveal が差し込む -->
+      <div id="ally-draw-reveal-eval-card">
+        <div id="ally-draw-reveal-eval"></div>
+        <div id="ally-draw-reveal-features"></div>
+        <div id="ally-draw-reveal-growth"></div>
+        <div id="ally-draw-reveal-personality"></div>
+      </div>
+      <div id="ally-draw-reveal-hint">タップで進む</div>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<!-- 2026/08/02 追加: 漂着オープニング演出用の黒フェード (15シート No.4) -->
+<div id="opening-fade" class="effect-overlay hidden"></div>
+<!-- 2026/12/05 追加(FTUEフォローアップ): 出発カットシーンのスキップ案内。
+     2回目以降の出発でのみ、playDepartureCutscene が表示する。 -->
+<div id="departure-skip-hint" style="display:none;"></div>
+<!-- 2026/09/16 追加: 「画面フェード遷移がほしい」との要望を受けた汎用シーン切り替え用オーバーレイ。
+     opening-fadeと違い常設で使い回す(class切り替えではなくopacityを直接JSから操作する)。
+     まずは戦闘の開始/終了に使用。 -->
+<div id="scene-fade-overlay" class="effect-overlay"></div>
+<div id="opening-sea-overlay" class="effect-overlay"></div>
+
+<!-- ========================================================
+     スマホ向け移動操作 (2026/07/26 追加 / 2026/08/13 十字キー→アナログジョイスティックに変更)
+     タッチ端末(pointer:coarse)でのみ表示。フィールド探索中のみ有効。
+======================================================== -->
+<div id="mobile-controls">
+  <div id="joystick-base">
+    <div id="joystick-stick"></div>
+  </div>
+</div>
+<!-- スマホ向け「はなす/しらべる」ボタン (2026/07/27 追加。NPC会話・迷路の隠し要素の決定キー(z)に相当) -->
+<div id="mobile-action">
+  <button class="action-btn" data-key="z">はなす</button>
+</div>
+
+<!-- ========================================================
+     JavaScript (読み込み順に注意)
+     1. Three.js (外部ライブラリ)
+     2. config.ts         … 定数・ステージ定義
+     2.5 audio.ts         … 効果音/BGM (依存なしなのでどこでも良いが早めに)
+     2.6 story.ts         … 会話エンジン・ストーリーテキスト
+     3. models-*.js       … 3Dモデル生成(旧models.js。2026/08/11分割: common→trainer→
+                             scenery→stage1→stage2-3→stage4-5→stage6〜9→enemy-types)
+     4. maze-render.js    … 迷路: テクスチャ・松明・座標変換・ミニマップ         ┐
+     4. maze-generate.js  … 迷路: 生成アルゴリズム・壁・宝箱・回復地点・てきスポーン │ 旧 maze.js
+     4. maze-stage1.js〜5.js … ステージ1〜5個別レイアウト                        ┘ (2026/08/03 分割)
+     5. party.js          … パーティ管理・追従
+     5.5 character-draw.ts … 「はじめての仲間」お絵かきイベント (2026/09/25 追加)
+     6. island-scene.ts / island-fishing.ts / island-stage.ts / island-shop.ts /
+        island-fusion.ts / island-dex.ts / island-corridor.ts … 島の各機能
+     7. save.ts           … セーブ/ロード (localStorage)
+     8. battle-scene.ts   … バトル: 3Dシーン初期化・てき配置・基本エフェクト        ┐
+     8. battle-camera.ts  … バトル: カメラワーク                                  │
+     8. battle-effects.ts … バトル: 属性エフェクト・入場演出・攻撃モーション       │ 旧 battle.js
+     8. battle-ui.js      … バトル: UIヘルパー・開始/終了・てきの反撃              │ (2026/08/03 分割)
+     8. battle-commands.js… バトル: コマンド実行(こうげき/つかまえる/アイテム/にげる) ┘
+     9. main.ts           … メインシーン初期化・プレイヤー・ループ・タイトル画面
+======================================================== -->
+<!-- 2026/08/11 修正: CDN障害・発表会場のネットワーク制限対策のため、
+     Three.js本体+ポストプロセスアドオンをjs/vendor/にベンダリング(同梱)した。
+     バージョンはr128のままCDN版と同一(github.com/mrdoob/three.js/tree/r128) -->
+<!-- ポストプロセス(ブルーム)用アドオン -->
+<!-- legacy scripts are loaded sequentially by the Vite entry point -->
+<!--
+  この一覧は src/main.ts の legacyScripts と完全一致させること (test/test_script_lists_sync.js が見張っている)
+  2026/12/04 修正(バグ): この注意書き自体がコメント記号で囲われていたため、外側のコメントが
+  ここでとじてしまい、下の script タグ一覧が「コメントのつもりが実物」になっていた。
+  本番(dist)では .ts ファイルが無く全て404になり、開発サーバーでは全ファイルが二重に実行されていた。
+<script src="js/vendor/three.min.js"></script>
+<script src="js/vendor/EffectComposer.js"></script>
+<script src="js/vendor/RenderPass.js"></script>
+<script src="js/vendor/ShaderPass.js"></script>
+<script src="js/vendor/CopyShader.js"></script>
+<script src="js/vendor/LuminosityHighPassShader.js"></script>
+<script src="js/vendor/UnrealBloomPass.js"></script>
+<script src="js/vendor/GLTFLoader.js"></script>
+<script src="js/timing-ring.ts"></script>
+<script src="js/runtime-lifecycle.ts"></script>
+<script src="js/config.ts"></script>
+<script src="js/stage-run-loot.ts"></script>
+<script src="js/confirm-dialog.ts"></script>
+<script src="js/modal-manager.ts"></script>
+<script src="js/audio.ts"></script>
+<script src="js/voice.ts"></script>
+<script src="js/story.ts"></script>
+<script src="js/models-common.ts"></script>
+<script src="js/models-trainer.ts"></script>
+<script src="js/models-blocky-hero.ts"></script>
+<script src="js/models-villagers.ts"></script>
+<script src="js/models-scenery.ts"></script>
+<script src="js/story-entrance.ts"></script>
+<script src="js/knowledge.ts"></script>
+<script src="js/monster-lore.ts"></script>
+<script src="js/ending.ts"></script>
+<script src="js/mold-chase.ts"></script>
+<script src="js/parasite-appearances.ts"></script>
+<script src="js/village-town.ts"></script>
+<script src="js/party.ts"></script>
+<script src="js/freshness.ts"></script>
+<script src="js/stomach.ts"></script>
+<script src="js/character-draw.ts"></script>
+<script src="js/weather-time.ts"></script>
+<script src="js/island-scene.ts"></script>
+<script src="js/island-life.ts"></script>
+<script src="js/island-compost.ts"></script>
+<script src="js/island-decoration.ts"></script>
+<script src="js/island-fishing.ts"></script>
+<script src="js/island-stage.ts"></script>
+<script src="js/sailing.ts"></script>
+<script src="js/ship-parts.ts"></script>
+<script src="js/boss-rush.ts"></script>
+<script src="js/infinite-island.ts"></script>
+<script src="js/island-discovery.ts"></script>
+<script src="js/island-shop.ts"></script>
+<script src="js/island-fusion.ts"></script>
+<script src="js/island-dex.ts"></script>
+<script src="js/island-corridor.ts"></script>
+<script src="js/event-stage.ts"></script>
+<script src="js/island-todo.ts"></script>
+<script src="js/island-help.ts"></script>
+<script src="js/save.ts"></script>
+<script src="js/cloud-save.ts"></script>
+<script src="js/online-hub.ts"></script>
+<script src="js/coop-battle.ts"></script>
+<script src="js/login-bonus.ts"></script>
+<script src="js/main.ts"></script>
+<script src="js/models-stage1.ts"></script>
+<script src="js/models-stage2-3.ts"></script>
+<script src="js/models-stage4-5.ts"></script>
+<script src="js/models-stage6.ts"></script>
+<script src="js/models-stage7.ts"></script>
+<script src="js/models-stage8.ts"></script>
+<script src="js/models-stage9.ts"></script>
+<script src="js/models-stage11.ts"></script>
+<script src="js/models-stage12.ts"></script>
+<script src="js/models-stage14-16.ts"></script>
+<script src="js/models-event-wreck.ts"></script>
+<script src="js/models-stage4-5-sculpt.ts"></script>
+<script src="js/models-stage6-8-sculpt.ts"></script>
+<script src="js/models-stage9-16-sculpt.ts"></script>
+<script src="js/models-enemy-types.ts"></script>
+<script src="js/maze-render.ts"></script>
+<script src="js/maze-generate.ts"></script>
+<script src="js/hidden-rooms.ts"></script>
+<script src="js/maze-stage1.ts"></script>
+<script src="js/maze-stage2.ts"></script>
+<script src="js/maze-stage3.ts"></script>
+<script src="js/maze-stage4.ts"></script>
+<script src="js/maze-stage5.ts"></script>
+<script src="js/maze-stage6.ts"></script>
+<script src="js/maze-stage7.ts"></script>
+<script src="js/maze-stage8.ts"></script>
+<script src="js/maze-stage9.ts"></script>
+<script src="js/maze-stage10.ts"></script>
+<script src="js/maze-stage11.ts"></script>
+<script src="js/maze-stage12.ts"></script>
+<script src="js/maze-stage13.ts"></script>
+<script src="js/maze-stage14-16.ts"></script>
+<script src="js/battle-scene.ts"></script>
+<script src="js/battle-camera.ts"></script>
+<script src="js/battle-effects.ts"></script>
+<script src="js/battle-ui.ts"></script>
+<script src="js/battle-commands.ts"></script>
+<script src="js/battle-coop.ts"></script>
+<script src="js/battle-skill-log.ts"></script>
+<script src="js/pvp-battle.ts"></script>
+<script src="js/online-room.ts"></script>
+<script src="js/graphics-settings.ts"></script>
+<script src="js/appearance-chooser.ts"></script>
+-->
+
+<div id="cooking-modal" class="modal-overlay" role="dialog" aria-label="料理・おべんとう">
+  <div id="cooking-box" class="modal-box tag-panel">
+    <div class="modal-title display">料理・おべんとう</div>
+    <p id="cooking-status" class="cooking-status"></p>
+    <p class="cooking-help">魚や仲間の力をこめて、探索のおともを作ろう！</p>
+      <div id="cooking-tabs" class="cooking-tabs" role="tablist"><button type="button" class="cooking-tab active" role="tab" data-tab="make" aria-selected="true" onclick="setCookingTab('make')">つくる</button><button type="button" class="cooking-tab" role="tab" data-tab="bento" aria-selected="false" onclick="setCookingTab('bento')">おべんとう <span id="cooking-tab-bento-count">0</span></button></div>
+    <div id="cooking-flow" aria-label="料理のながれ">
+      <span data-flow="1">① えらぶ</span><i>›</i><span data-flow="2">② つくる</span><i>›</i><span data-flow="3">③ たべる</span>
+    </div>
+    <div id="cooking-list"></div>
+    <div id="cooking-animation" aria-live="polite">
+      <div id="cooking-camera">
+        <div class="cooking-scene-window" aria-hidden="true"><span></span></div>
+        <div class="cooking-scene-shelf" aria-hidden="true"></div>
+        <div id="cooking-speech">おいしく なーれ！</div>
+        <div id="cooking-ingredients"><span id="cooking-ingredient-a">魚</span><b>＋</b><span id="cooking-ingredient-b">根菜</span><b>＋</b><span id="cooking-ingredient-c">香草</span></div>
+        <div id="cooking-pot"><span class="cooking-pot-glow"></span><span id="cooking-pot-icon" aria-label="煮込み鍋"></span></div>
+        <div class="cooking-steam" aria-hidden="true"><i></i><i></i><i></i></div>
+        <div class="cooking-spark cooking-spark-a" aria-hidden="true"></div><div class="cooking-spark cooking-spark-b" aria-hidden="true"></div><div class="cooking-spark cooking-spark-c" aria-hidden="true"></div>
+        <div id="cooking-animation-text">まぜまぜ中……</div>
+        <div id="cooking-burst"></div>
+        <div id="cooking-result"></div>
+        <img id="cooking-result-img" alt="" style="display:none">
+      </div>
+    </div>
+    <button class="btn" id="btn-cooking-close">とじる</button>
+  </div>
+</div>
+<div id="meal-eat-animation" aria-live="polite">
+  <div id="meal-eat-stage" aria-hidden="true">
+    <div class="meal-eat-stage-glow"></div>
+    <div class="meal-eat-stage-ring meal-eat-stage-ring-back"></div>
+    <div class="meal-eat-stage-ring meal-eat-stage-ring-front"></div>
+  </div>
+  <div id="meal-eat-card">
+    <div class="meal-eat-kicker">食事の時間</div>
+    <div class="meal-eat-copy">
+      <div id="meal-eat-food"></div>
+      <div id="meal-eat-caption">手を合わせて、命に感謝する……</div>
+      <!-- 2026/12/03 追加(釣り大会): 出発時にみんなで食べるとき、仲間の名前を並べる -->
+      <div id="meal-eat-companions" style="display:none;"></div>
+      <div id="meal-eat-nutrient" aria-live="polite"></div>
+    </div>
+  </div>
+</div>
+
+</body>
+</html>

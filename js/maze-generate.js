@@ -1,0 +1,15139 @@
+/**
+* 迷路の壁際に、雰囲気づくり用の装飾(木・岩など、当たり判定なし)を散らして配置する。
+*/
+function scatterMazeDecorations(grid, cols, rows, buildFn, opts = {}) {
+	const density = opts.density ?? .32;
+	const [minS, maxS] = opts.scaleRange || [.85, 1.25];
+	const exclude = new Set((opts.excludeCells || []).map((p) => `${p.r},${p.c}`));
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	const edgeOffset = cellConst * .32;
+	// 2026/12/11 修正(配置重なり): 飾りの占有範囲(フットプリント)が壁面や
+	// 隣セルの配置物へはみ出さないよう、実寸を測って寄せ量を制限する。
+	// 従来は一律 CELL*0.32 寄せていたため、岩の集まり(半径約1.06)などが
+	// 壁へ最大0.4ほどめり込んでいた(実測: ステージ7・2階の岩)。
+	const wallFaceDist = cellConst / 2 - wallThick / 2;
+	const ledger = typeof currentPlacementLedger !== "undefined" ? currentPlacementLedger : null;
+	if (ledger && !Array.isArray(ledger.__decorFootprints)) ledger.__decorFootprints = [];
+	const footprints = ledger ? ledger.__decorFootprints : [];
+	const measureRadius = (obj) => {
+		try {
+			const b = new THREE.Box3().setFromObject(obj);
+			const rx = (b.max.x - b.min.x) / 2;
+			const rz = (b.max.z - b.min.z) / 2;
+			const rad = Math.max(rx, rz);
+			return Number.isFinite(rad) && rad > 0 ? rad : .6;
+		} catch (e) {
+			return .6;
+		}
+	};
+	// 隣セルの確保済み配置物(門・宝箱・敵の家など)との交差判定用の半径
+	const claimRadius = (owner) => {
+		if (owner === "goal") return 1.7;
+		if (owner === "chest" || owner === "chest-fixed" || owner === "chest-night") return .8;
+		if (owner === "enemy" || owner === "enemy-tutorial") return 1;
+		if (owner === "heal") return 1.3;
+		if (owner === "surprise") return 1.2;
+		return 1;
+	};
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (exclude.has(`${r},${c}`)) continue;
+			// 2026/12/09 追加(Phase 0): 配置台帳で確保済みのセルには飾りを置かない
+			if (ledger && ledger.isClaimed(r, c)) continue;
+			const cell = grid[r][c];
+			const closedDirs = [];
+			if (cell.walls.N) closedDirs.push({
+				dx: 0,
+				dz: -1
+			});
+			if (cell.walls.S) closedDirs.push({
+				dx: 0,
+				dz: 1
+			});
+			if (cell.walls.E) closedDirs.push({
+				dx: 1,
+				dz: 0
+			});
+			if (cell.walls.W) closedDirs.push({
+				dx: -1,
+				dz: 0
+			});
+			if (!closedDirs.length) continue;
+			if (Math.random() > density) continue;
+			const obj = buildFn();
+			obj.userData = obj.userData || {};
+			obj.userData.mazePropObstacleCandidate = true;
+			const s = minS + Math.random() * (maxS - minS);
+			obj.scale.set(s, s, s);
+			obj.rotation.y = Math.random() * Math.PI * 2;
+			const radius = measureRadius(obj);
+			// 壁面へめり込まない寄せ量。半径が壁面までの距離を超える飾りは置かない
+			const maxOffset = wallFaceDist - radius - .04;
+			if (maxOffset < 0) continue;
+			const offset = Math.min(edgeOffset, maxOffset);
+			const cx = cellToWorldX(c), cz = cellToWorldZ(r);
+			// 寄せる向きを順に試し、占有範囲が交差しない向きを選ぶ
+			const startIdx = Math.floor(Math.random() * closedDirs.length);
+			let placed = null;
+			for (let i = 0; i < closedDirs.length && !placed; i++) {
+				const dir = closedDirs[(startIdx + i) % closedDirs.length];
+				const px = cx + dir.dx * offset;
+				const pz = cz + dir.dz * offset;
+				let ok = true;
+				for (const fp of footprints) {
+					if (Math.hypot(fp.x - px, fp.z - pz) < fp.r + radius + .05) {
+						ok = false;
+						break;
+					}
+				}
+				if (ok && ledger) {
+					for (let dr = -1; dr <= 1 && ok; dr++) {
+						for (let dc = -1; dc <= 1 && ok; dc++) {
+							if (dr === 0 && dc === 0) continue;
+							const nr = r + dr, nc = c + dc;
+							if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+							const owner = ledger.ownerAt(nr, nc);
+							if (!owner || owner === "decor" || owner === "reserved") continue;
+							const nx = cellToWorldX(nc), nz = cellToWorldZ(nr);
+							if (Math.hypot(nx - px, nz - pz) < claimRadius(owner) + radius + .05) ok = false;
+						}
+					}
+				}
+				if (ok) placed = {
+					x: px,
+					z: pz
+				};
+			}
+			if (!placed) continue;
+			obj.position.set(placed.x, 0, placed.z);
+			if (window.scene) window.scene.add(obj);
+			stageDecorations.push(obj);
+			footprints.push({
+				x: placed.x,
+				z: placed.z,
+				r: radius
+			});
+			// 2026/12/09 追加(Phase 0): 飾りを置いたセルを台帳に記録し、岩・松明と重ならないようにする
+			if (ledger) ledger.claim(r, c, "decor");
+		}
+	}
+}
+/**
+* 飾りのずらし量を、占有範囲(半径 radius)が壁面とセル境界を越えない範囲へ
+* 制限する (2026/12/11 追加・配置重なり修正)。ステージ個別の飾りループ
+* (岩・松明・ヤシなど)が使う。乱数の消費順は従来の
+* (Math.random() - 0.5) * spread と同じ1回分。
+*/
+function decorJitterAxis(grid, r, c, axis, spread, radius) {
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	let off = (Math.random() - .5) * spread;
+	const cell = grid[r]?.[c];
+	const wallFace = cellConst / 2 - wallThick / 2 - radius - .04;
+	const cellFace = cellConst / 2 - radius - .04;
+	if (axis === "x") {
+		if (off > 0) off = Math.min(off, cell && cell.walls.E ? wallFace : cellFace);
+		else if (off < 0) off = Math.max(off, -(cell && cell.walls.W ? wallFace : cellFace));
+	} else {
+		if (off > 0) off = Math.min(off, cell && cell.walls.S ? wallFace : cellFace);
+		else if (off < 0) off = Math.max(off, -(cell && cell.walls.N ? wallFace : cellFace));
+	}
+	return off;
+}
+if (typeof window !== "undefined") window.decorJitterAxis = decorJitterAxis;
+let currentMazeRooms = [];
+if (typeof window !== "undefined") window.currentMazeRooms = currentMazeRooms;
+let isCurrentVillage = false;
+if (typeof window !== "undefined") window.isCurrentVillage = false;
+/* ---------------------------------------------------------
+迷路生成 (ルーム＆コリドー + 再帰バックトラッカー)
+--------------------------------------------------------- */
+/**
+* 迷路の壁を考慮した最短経路(BFS)。開始マスから目標マスまでの
+* マス列(開始マスを含まない)を返す。届かない場合は空配列。
+* 追跡イベント(2026/12/08 追加)の敵が迷路を抜けて追ってくるために使う。
+*/
+/**
+* 壁辺でも、その辺に壁コライダーが無ければ通れる扱いにする(2026/12/09 追加)。
+* 扉(スイッチ扉・栄養の扉・橋ゲート等)は開くとコライダーが外れるため、
+* 開いた扉を通る経路が引けるようになる。グリッドの壁フラグだけを見ると
+* 開いた扉の向こうへ入った敵が帰巣経路を引けず、壁へ押し続け続けてしまう。
+* コライダーが取得できない環境(テスト等)では従来どおり壁として扱う。
+*/
+function mazeDoorEdgePassable(r, c, d) {
+	if (typeof collidesWithWalls !== "function") return false;
+	if (typeof cellToWorldX !== "function" || typeof cellToWorldZ !== "function") return false;
+	const cellSize = typeof CELL === "number" ? CELL : 4;
+	const mx = cellToWorldX(c) + d.dc * cellSize / 2;
+	const mz = cellToWorldZ(r) + d.dr * cellSize / 2;
+	return !collidesWithWalls(mx, mz, .2);
+}
+function mazeFindPath(grid, sr, sc, tr, tc) {
+	if (!grid || !grid[sr] || !grid[sr][sc] || !grid[tr] || !grid[tr][tc]) return [];
+	if (sr === tr && sc === tc) return [];
+	const rows = grid.length;
+	const cols = grid[0] ? grid[0].length : 0;
+	const prev = new Map();
+	const seen = new Set([`${sr},${sc}`]);
+	const queue = [{
+		r: sr,
+		c: sc
+	}];
+	const dirs = [
+		{
+			name: "N",
+			dr: -1,
+			dc: 0,
+			opp: "S"
+		},
+		{
+			name: "S",
+			dr: 1,
+			dc: 0,
+			opp: "N"
+		},
+		{
+			name: "E",
+			dr: 0,
+			dc: 1,
+			opp: "W"
+		},
+		{
+			name: "W",
+			dr: 0,
+			dc: -1,
+			opp: "E"
+		}
+	];
+	while (queue.length) {
+		const cur = queue.shift();
+		if (cur.r === tr && cur.c === tc) break;
+		const cell = grid[cur.r][cur.c];
+		for (const d of dirs) {
+			if (cell.walls[d.name] && !(typeof mazeDoorEdgePassable === "function" && mazeDoorEdgePassable(cur.r, cur.c, d))) continue;
+			const nr = cur.r + d.dr;
+			const nc = cur.c + d.dc;
+			if (nr < 0 || nr >= rows || nc < 0 || nc >= cols) continue;
+			const key = `${nr},${nc}`;
+			if (seen.has(key)) continue;
+			seen.add(key);
+			prev.set(key, `${cur.r},${cur.c}`);
+			queue.push({
+				r: nr,
+				c: nc
+			});
+		}
+	}
+	if (!seen.has(`${tr},${tc}`)) return [];
+	const path = [];
+	let key = `${tr},${tc}`;
+	while (key !== `${sr},${sc}`) {
+		const [r, c] = key.split(",").map(Number);
+		path.unshift({
+			r,
+			c
+		});
+		key = prev.get(key);
+	}
+	return path;
+}
+window.mazeFindPath = mazeFindPath;
+function generateMaze(cols, rows, opts = {}) {
+	const grid = [];
+	for (let r = 0; r < rows; r++) {
+		const row = [];
+		for (let c = 0; c < cols; c++) {
+			row.push({
+				visited: false,
+				walls: {
+					N: true,
+					S: true,
+					E: true,
+					W: true
+				}
+			});
+		}
+		grid.push(row);
+	}
+	const dirs = [
+		{
+			name: "N",
+			dr: -1,
+			dc: 0,
+			opp: "S"
+		},
+		{
+			name: "S",
+			dr: 1,
+			dc: 0,
+			opp: "N"
+		},
+		{
+			name: "E",
+			dr: 0,
+			dc: 1,
+			opp: "W"
+		},
+		{
+			name: "W",
+			dr: 0,
+			dc: -1,
+			opp: "E"
+		}
+	];
+	function ensureMazeConnectivity() {
+		const reachable = Array.from({ length: rows }, () => Array(cols).fill(false));
+		const queue = [{
+			r: 0,
+			c: 0
+		}];
+		reachable[0][0] = true;
+		while (queue.length) {
+			const cur = queue.shift();
+			const cell = grid[cur.r][cur.c];
+			for (const d of dirs) {
+				if (!cell.walls[d.name]) {
+					const nr = cur.r + d.dr, nc = cur.c + d.dc;
+					if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && !reachable[nr][nc]) {
+						reachable[nr][nc] = true;
+						queue.push({
+							r: nr,
+							c: nc
+						});
+					}
+				}
+			}
+		}
+		for (let r = 0; r < rows; r++) {
+			for (let c = 0; c < cols; c++) {
+				if (!reachable[r][c]) {
+					for (const d of dirs) {
+						const nr = r + d.dr, nc = c + d.dc;
+						if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && reachable[nr][nc]) {
+							grid[r][c].walls[d.name] = false;
+							grid[nr][nc].walls[d.opp] = false;
+							queue.push({
+								r,
+								c
+							});
+							reachable[r][c] = true;
+							while (queue.length) {
+								const qcur = queue.shift();
+								const qcell = grid[qcur.r][qcur.c];
+								for (const qd of dirs) {
+									if (!qcell.walls[qd.name]) {
+										const qnr = qcur.r + qd.dr, qnc = qcur.c + qd.dc;
+										if (qnr >= 0 && qnr < rows && qnc >= 0 && qnc < cols && !reachable[qnr][qnc]) {
+											reachable[qnr][qnc] = true;
+											queue.push({
+												r: qnr,
+												c: qnc
+											});
+										}
+									}
+								}
+							}
+							break;
+						}
+					}
+				}
+			}
+		}
+	}
+	// 1. ルーム(大広間)の生成 (7x7以上のダンジョンで有効)
+	const rooms = [];
+	const targetRoomCount = typeof opts.roomCount === "number" ? opts.roomCount : cols >= 7 && rows >= 7 ? cols >= 11 ? 3 : 2 : 0;
+	const minRoomSize = opts.minRoomSize ?? 2;
+	const maxRoomSize = opts.maxRoomSize ?? (cols >= 9 ? 3 : 2);
+	const maxAttempts = 30;
+	let attempts = 0;
+	while (rooms.length < targetRoomCount && attempts < maxAttempts) {
+		attempts++;
+		const rw = Math.floor(Math.random() * (maxRoomSize - minRoomSize + 1)) + minRoomSize;
+		const rh = Math.floor(Math.random() * (maxRoomSize - minRoomSize + 1)) + minRoomSize;
+		// (0,0) 付近のスタート地点を避けて配置
+		const rx = Math.floor(Math.random() * (cols - rw - 1)) + 1;
+		const ry = Math.floor(Math.random() * (rows - rh - 1)) + 1;
+		// 既存の部屋と重ならないかチェック (1セル以上の間隔)
+		const overlaps = rooms.some((rm) => {
+			return !(rx + rw < rm.c - 1 || rx > rm.c + rm.w || ry + rh < rm.r - 1 || ry > rm.r + rm.h);
+		});
+		if (!overlaps) {
+			const newRoom = {
+				r: ry,
+				c: rx,
+				w: rw,
+				h: rh,
+				centerR: ry + Math.floor(rh / 2),
+				centerC: rx + Math.floor(rw / 2)
+			};
+			rooms.push(newRoom);
+			// 部屋の内部セルを初期化（訪問済みにし、内部の壁を撤去）
+			for (let r = ry; r < ry + rh; r++) {
+				for (let c = rx; c < rx + rw; c++) {
+					grid[r][c].visited = true;
+					if (r > ry) grid[r][c].walls.N = false;
+					if (r < ry + rh - 1) grid[r][c].walls.S = false;
+					if (c > rx) grid[r][c].walls.W = false;
+					if (c < rx + rw - 1) grid[r][c].walls.E = false;
+				}
+			}
+		}
+	}
+	currentMazeRooms = rooms;
+	if (typeof window !== "undefined") window.currentMazeRooms = rooms;
+	// 2. 各部屋の外周壁に1〜2箇所の出入口(ドア)を開ける
+	const doorCandidates = [];
+	rooms.forEach((rm) => {
+		const doors = [];
+		for (let r = rm.r; r < rm.r + rm.h; r++) {
+			for (let c = rm.c; c < rm.c + rm.w; c++) {
+				for (const d of dirs) {
+					const nr = r + d.dr, nc = c + d.dc;
+					if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && !grid[nr][nc].visited) {
+						doors.push({
+							fromR: r,
+							fromC: c,
+							toR: nr,
+							toC: nc,
+							dir: d.name,
+							opp: d.opp
+						});
+					}
+				}
+			}
+		}
+		if (doors.length > 0) {
+			const doorCount = Math.min(doors.length, Math.random() < .5 ? 2 : 1);
+			for (let i = 0; i < doorCount; i++) {
+				const idx = Math.floor(Math.random() * doors.length);
+				const chosen = doors.splice(idx, 1)[0];
+				grid[chosen.fromR][chosen.fromC].walls[chosen.dir] = false;
+				grid[chosen.toR][chosen.toC].walls[chosen.opp] = false;
+				doorCandidates.push(chosen);
+			}
+		}
+	});
+	// 3. 通路の迷路生成 (再帰バックトラッカー)
+	const stack = [{
+		r: 0,
+		c: 0
+	}];
+	grid[0][0].visited = true;
+	doorCandidates.forEach((d) => {
+		if (!grid[d.toR][d.toC].visited) {
+			grid[d.toR][d.toC].visited = true;
+			stack.push({
+				r: d.toR,
+				c: d.toC
+			});
+		}
+	});
+	while (stack.length) {
+		const cur = stack[stack.length - 1];
+		const neighbors = [];
+		for (const d of dirs) {
+			const nr = cur.r + d.dr, nc = cur.c + d.dc;
+			if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && !grid[nr][nc].visited) {
+				neighbors.push({
+					r: nr,
+					c: nc,
+					dir: d
+				});
+			}
+		}
+		if (neighbors.length) {
+			const next = neighbors[Math.floor(Math.random() * neighbors.length)];
+			grid[cur.r][cur.c].walls[next.dir.name] = false;
+			grid[next.r][next.c].walls[next.dir.opp] = false;
+			grid[next.r][next.c].visited = true;
+			stack.push({
+				r: next.r,
+				c: next.c
+			});
+		} else {
+			stack.pop();
+			if (stack.length === 0) {
+				for (let r = 0; r < rows; r++) {
+					let found = false;
+					for (let c = 0; c < cols; c++) {
+						if (!grid[r][c].visited) {
+							for (const d of dirs) {
+								const nr = r + d.dr, nc = c + d.dc;
+								if (nr >= 0 && nr < rows && nc >= 0 && nc < cols && grid[nr][nc].visited) {
+									grid[r][c].walls[d.name] = false;
+									grid[nr][nc].walls[d.opp] = false;
+									grid[r][c].visited = true;
+									stack.push({
+										r,
+										c
+									});
+									found = true;
+									break;
+								}
+							}
+						}
+						if (found) break;
+					}
+					if (found) break;
+				}
+			}
+		}
+	}
+	// 4. 完全連結性の保証
+	ensureMazeConnectivity();
+	return grid;
+}
+/** BFSでスタートから最も遠いセルを探す (ボス配置用) */
+function findFarthestCell(grid, cols, rows, startR = 0, startC = 0) {
+	const dist = grid.map((row) => row.map(() => -1));
+	const queue = [{
+		r: startR,
+		c: startC
+	}];
+	dist[startR][startC] = 0;
+	let farthest = {
+		r: startR,
+		c: startC,
+		d: 0
+	};
+	while (queue.length) {
+		const cur = queue.shift();
+		const d = dist[cur.r][cur.c];
+		if (d > farthest.d) farthest = {
+			r: cur.r,
+			c: cur.c,
+			d
+		};
+		const cell = grid[cur.r][cur.c];
+		const moves = [];
+		if (!cell.walls.N) moves.push({
+			r: cur.r - 1,
+			c: cur.c
+		});
+		if (!cell.walls.S) moves.push({
+			r: cur.r + 1,
+			c: cur.c
+		});
+		if (!cell.walls.E) moves.push({
+			r: cur.r,
+			c: cur.c + 1
+		});
+		if (!cell.walls.W) moves.push({
+			r: cur.r,
+			c: cur.c - 1
+		});
+		for (const m of moves) {
+			if (dist[m.r][m.c] === -1) {
+				dist[m.r][m.c] = d + 1;
+				queue.push(m);
+			}
+		}
+	}
+	return farthest;
+}
+/** グリッド全体のBFS距離を返す (2026/07/25 追加: 2番目に遠いセルの特定などに使う) */
+function bfsDistances(grid, cols, rows, startR = 0, startC = 0) {
+	const dist = grid.map((row) => row.map(() => -1));
+	const queue = [{
+		r: startR,
+		c: startC
+	}];
+	dist[startR][startC] = 0;
+	while (queue.length) {
+		const cur = queue.shift();
+		const d = dist[cur.r][cur.c];
+		const cell = grid[cur.r][cur.c];
+		const moves = [];
+		if (!cell.walls.N) moves.push({
+			r: cur.r - 1,
+			c: cur.c
+		});
+		if (!cell.walls.S) moves.push({
+			r: cur.r + 1,
+			c: cur.c
+		});
+		if (!cell.walls.E) moves.push({
+			r: cur.r,
+			c: cur.c + 1
+		});
+		if (!cell.walls.W) moves.push({
+			r: cur.r,
+			c: cur.c - 1
+		});
+		for (const m of moves) {
+			if (dist[m.r][m.c] === -1) {
+				dist[m.r][m.c] = d + 1;
+				queue.push(m);
+			}
+		}
+	}
+	return dist;
+}
+/**
+* スタートから2番目に遠いセルを探す (2026/07/25 追加)
+*/
+function findSecondFarthestCell(grid, cols, rows, excludeR, excludeC) {
+	const dist = bfsDistances(grid, cols, rows);
+	let best = {
+		r: 0,
+		c: 0,
+		d: -1
+	};
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (r === excludeR && c === excludeC) continue;
+			if (dist[r][c] > best.d) best = {
+				r,
+				c,
+				d: dist[r][c]
+			};
+		}
+	}
+	return best;
+}
+/**
+* 迷路を「ブレイド化」する (2026/08/13 追加)。
+*/
+function braidMaze(grid, cols, rows, loopChance = window.MAZE_BRAID_CHANCE || .2) {
+	const dirs = [
+		{
+			name: "N",
+			dr: -1,
+			dc: 0,
+			opp: "S"
+		},
+		{
+			name: "S",
+			dr: 1,
+			dc: 0,
+			opp: "N"
+		},
+		{
+			name: "E",
+			dr: 0,
+			dc: 1,
+			opp: "W"
+		},
+		{
+			name: "W",
+			dr: 0,
+			dc: -1,
+			opp: "E"
+		}
+	];
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			const cell = grid[r][c];
+			const openCount = dirs.reduce((n, d) => n + (cell.walls[d.name] ? 0 : 1), 0);
+			if (openCount !== 1) continue;
+			if (Math.random() > loopChance) continue;
+			const candidates = dirs.filter((d) => {
+				if (!cell.walls[d.name]) return false;
+				const nr = r + d.dr, nc = c + d.dc;
+				return nr >= 0 && nr < rows && nc >= 0 && nc < cols;
+			});
+			if (candidates.length === 0) continue;
+			const chosen = candidates[Math.floor(Math.random() * candidates.length)];
+			cell.walls[chosen.name] = false;
+			grid[r + chosen.dr][c + chosen.dc].walls[chosen.opp] = false;
+		}
+	}
+}
+function createPlacementLedger(grid, cols, rows, goalR, goalC, opts = {}) {
+	const startR = typeof opts.startR === "number" ? opts.startR : 0;
+	const startC = typeof opts.startC === "number" ? opts.startC : 0;
+	const rng = typeof opts.rng === "function" ? opts.rng : Math.random;
+	const blocked = new Set(opts.blockedKeys ? [...opts.blockedKeys] : []);
+	const keyOf = (r, c) => `${r},${c}`;
+	const inBounds = (r, c) => r >= 0 && r < rows && c >= 0 && c < cols;
+	const cellAt = (r, c) => {
+		if (!inBounds(r, c)) return null;
+		const row = grid[r];
+		return row && row[c] ? row[c] : null;
+	};
+	const hasOpening = (r, c) => {
+		const cell = cellAt(r, c);
+		if (!cell || !cell.walls) return false;
+		return !cell.walls.N || !cell.walls.S || !cell.walls.E || !cell.walls.W;
+	};
+	const openNeighbors = (r, c) => {
+		const cell = cellAt(r, c);
+		const out = [];
+		if (!cell || !cell.walls) return out;
+		if (!cell.walls.N && inBounds(r - 1, c)) out.push({
+			r: r - 1,
+			c
+		});
+		if (!cell.walls.S && inBounds(r + 1, c)) out.push({
+			r: r + 1,
+			c
+		});
+		if (!cell.walls.E && inBounds(r, c + 1)) out.push({
+			r,
+			c: c + 1
+		});
+		if (!cell.walls.W && inBounds(r, c - 1)) out.push({
+			r,
+			c: c - 1
+		});
+		return out;
+	};
+	// 入口からのBFS距離と親(本線の復元用)
+	const dist = Array.from({ length: rows }, () => new Array(cols).fill(-1));
+	const parent = new Map();
+	const queue = [];
+	if (inBounds(startR, startC)) {
+		dist[startR][startC] = 0;
+		queue.push({
+			r: startR,
+			c: startC
+		});
+	}
+	while (queue.length) {
+		const cur = queue.shift();
+		for (const nb of openNeighbors(cur.r, cur.c)) {
+			if (dist[nb.r][nb.c] === -1) {
+				dist[nb.r][nb.c] = dist[cur.r][cur.c] + 1;
+				parent.set(keyOf(nb.r, nb.c), keyOf(cur.r, cur.c));
+				queue.push(nb);
+			}
+		}
+	}
+	const goalDist = inBounds(goalR, goalC) && dist[goalR][goalC] >= 0 ? dist[goalR][goalC] : 0;
+	// 本線(入口→ゴールの最短路1本)
+	const mainPath = new Set();
+	if (goalDist > 0 || goalR === startR && goalC === startC) {
+		let curKey = keyOf(goalR, goalC);
+		while (curKey) {
+			mainPath.add(curKey);
+			if (curKey === keyOf(startR, startC)) break;
+			curKey = parent.get(curKey);
+		}
+	}
+	// 本線からの外れ具合(本線セルを起点にしたBFS距離)
+	const offPath = Array.from({ length: rows }, () => new Array(cols).fill(-1));
+	const offQueue = [];
+	for (const k of mainPath) {
+		const [r, c] = k.split(",").map(Number);
+		offPath[r][c] = 0;
+		offQueue.push({
+			r,
+			c
+		});
+	}
+	while (offQueue.length) {
+		const cur = offQueue.shift();
+		for (const nb of openNeighbors(cur.r, cur.c)) {
+			if (offPath[nb.r][nb.c] === -1) {
+				offPath[nb.r][nb.c] = offPath[cur.r][cur.c] + 1;
+				offQueue.push(nb);
+			}
+		}
+	}
+	const walkable = (r, c) => inBounds(r, c) && hasOpening(r, c) && dist[r][c] >= 0 && !blocked.has(keyOf(r, c));
+	const isDeadEnd = (r, c) => {
+		const cell = cellAt(r, c);
+		if (!cell || !cell.walls) return false;
+		return [
+			"N",
+			"S",
+			"E",
+			"W"
+		].filter((d) => cell.walls[d]).length >= 3;
+	};
+	const ratio = (r, c) => {
+		if (!inBounds(r, c) || goalDist <= 0) return 0;
+		const d = dist[r][c];
+		return d < 0 ? 0 : d / goalDist;
+	};
+	// 本線セルから直接見えるか(本線の上、または開いた壁で本線セルと隣り合う)。
+	// offPath が 0/1 のセルがこれに当たる。
+	const visibleFromMainPath = (r, c) => inBounds(r, c) && offPath[r][c] >= 0 && offPath[r][c] <= 1;
+	const PRIORITY = {
+		start: 100,
+		goal: 100,
+		gimmick: 90,
+		trainer: 80,
+		guard: 80,
+		"guard-event": 80,
+		chest: 70,
+		"chest-fixed": 70,
+		"chest-night": 70,
+		secret: 60,
+		"hidden-room": 60,
+		surprise: 55,
+		trap: 55,
+		dialogue: 50,
+		"dialogue-pair": 50,
+		corridor: 50,
+		elder: 50,
+		landmark: 50,
+		warp: 50,
+		enemy: 40,
+		"enemy-tutorial": 85,
+		reserved: 95,
+		decor: 10,
+		// 2026/12/09 追加(迷宮再設計 Phase 1): 川・橋・回復・深い隠し・空っぽ宝箱の確保用
+		river: 95,
+		bridge: 95,
+		heal: 60,
+		"hidden-deep": 60,
+		"empty-chest": 85
+	};
+	const priorityOf = (owner) => PRIORITY[owner] ?? 50;
+	const claims = new Map();
+	const conflicts = [];
+	const claim = (r, c, owner) => {
+		if (!walkable(r, c)) return false;
+		const key = keyOf(r, c);
+		const existing = claims.get(key);
+		if (existing) {
+			// 飾りなど低優先の確保は高優先で上書きできる(飾りは最後に置く運用だが保険)
+			if (priorityOf(owner) > existing.priority && existing.owner === "decor") {
+				claims.set(key, {
+					r,
+					c,
+					owner,
+					priority: priorityOf(owner)
+				});
+				return true;
+			}
+			return false;
+		}
+		claims.set(key, {
+			r,
+			c,
+			owner,
+			priority: priorityOf(owner)
+		});
+		return true;
+	};
+	// 固定配置(ゴール・固定宝箱・ギミックの部屋など)。競合したら記録して上書きする。
+	const claimFixed = (r, c, owner) => {
+		if (!inBounds(r, c)) return false;
+		const key = keyOf(r, c);
+		const existing = claims.get(key);
+		// 2026/12/11 修正(配置重なり): 'reserved' は門前などの柔らかい予約なので、
+		// 固定配置が上書きしても競合として扱わない。
+		if (existing && existing.owner !== owner && existing.owner !== "reserved") {
+			conflicts.push(`固定配置 ${owner} が ${existing.owner} と競合 （${key}）`);
+		}
+		if (!hasOpening(r, c) || dist[r][c] < 0) {
+			conflicts.push(`固定配置 ${owner} が歩けないセルにある （${key}）`);
+		}
+		claims.set(key, {
+			r,
+			c,
+			owner,
+			priority: priorityOf(owner)
+		});
+		return true;
+	};
+	const blockCell = (r, c, owner) => claimFixed(r, c, owner);
+	const separationOk = (r, c, minSeparation) => {
+		if (minSeparation <= 1) return true;
+		for (const cl of claims.values()) {
+			if (cl.priority < 40) continue;
+			// 川・橋は地形なので、岸のセルへの配置まで分離で弾かない(セル自体の重なりは claims で防ぐ)
+			if (cl.owner === "river" || cl.owner === "bridge") continue;
+			if (Math.max(Math.abs(cl.r - r), Math.abs(cl.c - c)) < minSeparation) return false;
+		}
+		return true;
+	};
+	const pick = (owner, criteria = {}) => {
+		const base = {
+			bandMin: criteria.bandMin ?? 0,
+			bandMax: criteria.bandMax ?? 1,
+			minOffPath: criteria.minOffPath ?? 0,
+			maxOffPath: criteria.maxOffPath ?? Number.MAX_SAFE_INTEGER,
+			minSeparation: criteria.minSeparation ?? 1,
+			deadEndOnly: criteria.deadEndOnly ?? false,
+			preferDeadEnd: criteria.preferDeadEnd ?? false,
+			hidden: criteria.hidden ?? false,
+			minDistFromStart: criteria.minDistFromStart ?? 1,
+			maxDistFromStart: criteria.maxDistFromStart ?? Number.MAX_SAFE_INTEGER
+		};
+		// 条件を段階的に緩める(詰まないための保険。緩めたことは validate で検出できる)
+		const tiers = [
+			base,
+			{
+				...base,
+				deadEndOnly: false
+			},
+			{
+				...base,
+				deadEndOnly: false,
+				minOffPath: 0
+			},
+			{
+				...base,
+				deadEndOnly: false,
+				minOffPath: 0,
+				bandMin: Math.max(0, base.bandMin - .2),
+				bandMax: Math.min(1, base.bandMax + .2),
+				minDistFromStart: Math.min(base.minDistFromStart, 1)
+			},
+			{
+				...base,
+				deadEndOnly: false,
+				minOffPath: 0,
+				bandMin: 0,
+				bandMax: 1,
+				minDistFromStart: 1,
+				minSeparation: 1,
+				hidden: false
+			},
+			{
+				...base,
+				deadEndOnly: false,
+				minOffPath: 0,
+				bandMin: 0,
+				bandMax: 1,
+				minDistFromStart: 0,
+				minSeparation: 1,
+				hidden: false
+			}
+		];
+		for (const crit of tiers) {
+			const candidates = [];
+			for (let r = 0; r < rows; r++) {
+				for (let c = 0; c < cols; c++) {
+					if (!walkable(r, c)) continue;
+					if (claims.has(keyOf(r, c))) continue;
+					const d = dist[r][c];
+					if (d < crit.minDistFromStart || d > crit.maxDistFromStart) continue;
+					const rt = ratio(r, c);
+					if (rt < crit.bandMin || rt > crit.bandMax) continue;
+					const off = offPath[r][c];
+					if (off < crit.minOffPath || off > crit.maxOffPath) continue;
+					if (crit.hidden && visibleFromMainPath(r, c)) continue;
+					if ((crit.deadEndOnly || crit.preferDeadEnd) && tiers.indexOf(crit) === 0 && !isDeadEnd(r, c)) continue;
+					if (!separationOk(r, c, crit.minSeparation)) continue;
+					candidates.push({
+						r,
+						c
+					});
+				}
+			}
+			if (candidates.length) {
+				const chosen = candidates[Math.floor(rng() * candidates.length)];
+				if (claim(chosen.r, chosen.c, owner)) return chosen;
+			}
+		}
+		return null;
+	};
+	const pickNear = (owner, centerR, centerC) => {
+		if (claim(centerR, centerC, owner)) return {
+			r: centerR,
+			c: centerC
+		};
+		for (let radius = 1; radius <= Math.max(rows, cols); radius++) {
+			const candidates = [];
+			for (let dr = -radius; dr <= radius; dr++) {
+				for (let dc = -radius; dc <= radius; dc++) {
+					if (Math.max(Math.abs(dr), Math.abs(dc)) !== radius) continue;
+					const r = centerR + dr, c = centerC + dc;
+					if (walkable(r, c) && !claims.has(keyOf(r, c))) candidates.push({
+						r,
+						c
+					});
+				}
+			}
+			if (candidates.length) {
+				const chosen = candidates[Math.floor(rng() * candidates.length)];
+				if (claim(chosen.r, chosen.c, owner)) return chosen;
+			}
+		}
+		return null;
+	};
+	const validate = () => {
+		const issues = [...conflicts];
+		for (const cl of claims.values()) {
+			if (dist[cl.r][cl.c] < 0) issues.push(`到達できない配置 ${cl.owner} （${cl.r},${cl.c}）`);
+			if (cl.owner === "trainer" || cl.owner === "guard") {
+				const rt = ratio(cl.r, cl.c);
+				if (rt < .4 || rt > .6) issues.push(`トレーナー/衛兵が距離帯40〜60%の外 ${cl.owner} （${cl.r},${cl.c}） ratio=${rt.toFixed(2)}`);
+			}
+			if (cl.owner === "secret" && visibleFromMainPath(cl.r, cl.c)) {
+				issues.push(`隠しが本線から見える （${cl.r},${cl.c}）`);
+			}
+		}
+		return issues;
+	};
+	return {
+		cols,
+		rows,
+		goalR,
+		goalC,
+		goalDist,
+		dist,
+		offPath,
+		mainPath,
+		claims,
+		conflicts,
+		walkable,
+		isDeadEnd,
+		ratio,
+		visibleFromMainPath,
+		isClaimed: (r, c) => claims.has(keyOf(r, c)),
+		ownerAt: (r, c) => claims.get(keyOf(r, c))?.owner ?? null,
+		claim,
+		claimFixed,
+		blockCell,
+		pick,
+		pickNear,
+		claimsList: () => [...claims.values()],
+		validate
+	};
+}
+if (typeof window !== "undefined") window.createPlacementLedger = createPlacementLedger;
+/** 今のフロアの配置台帳(フロア開始時に beginMazePlacement で作る) */
+let currentPlacementLedger = null;
+function getPlacementLedger() {
+	return currentPlacementLedger;
+}
+if (typeof window !== "undefined") window.getPlacementLedger = getPlacementLedger;
+/** ワールド座標からセルへ変換する(台帳への取り込み用) */
+function placementCellFromWorld(x, z, cols, rows) {
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	return {
+		c: Math.round(x / cellConst + (cols - 1) / 2),
+		r: Math.round(z / cellConst + (rows - 1) / 2)
+	};
+}
+/**
+* フロアの配置台帳を開始する。グリッド生成と resetExploration() の後に呼ぶこと
+* (驚き要素が壁を開ける場合があるため、その後のグリッドで距離を計算する)。
+* 既に置かれているランドマーク・謎の老人・驚き要素・夜の宝箱は台帳へ取り込む。
+*/
+function beginMazePlacement(grid, cols, rows, goalCell, blockedKeys) {
+	const ledger = createPlacementLedger(grid, cols, rows, goalCell.r, goalCell.c, { blockedKeys });
+	currentPlacementLedger = ledger;
+	ledger.claimFixed(0, 0, "start");
+	ledger.claimFixed(goalCell.r, goalCell.c, "goal");
+	// 2026/12/11 修正(配置重なり): 門(ゴール)の占有範囲として、開いている隣セル
+	// (門前)も柔らかく予約する。門前に岩・飾り・敵の家が置かれると門の扉に
+	// めり込んで見えるため。固定配置(深い宝箱など)は claimFixed で上書きできる。
+	{
+		const goalGridCell = grid[goalCell.r]?.[goalCell.c];
+		if (goalGridCell && goalGridCell.walls) {
+			const dirs = [
+				{
+					open: !goalGridCell.walls.N,
+					dr: -1,
+					dc: 0
+				},
+				{
+					open: !goalGridCell.walls.S,
+					dr: 1,
+					dc: 0
+				},
+				{
+					open: !goalGridCell.walls.E,
+					dr: 0,
+					dc: 1
+				},
+				{
+					open: !goalGridCell.walls.W,
+					dr: 0,
+					dc: -1
+				}
+			];
+			for (const d of dirs) {
+				if (d.open) ledger.claim(goalCell.r + d.dr, goalCell.c + d.dc, "reserved");
+			}
+		}
+	}
+	// 既に置かれている物の取り込み
+	if (typeof stageDecorations !== "undefined") {
+		for (const d of stageDecorations) {
+			if (d && d.userData && d.userData.isStageLandmark && d.position) {
+				const cell = placementCellFromWorld(d.position.x, d.position.z, cols, rows);
+				if (!ledger.claim(cell.r, cell.c, "landmark")) {
+					// 台帳開始前に置かれたランドマークが歩けない/確保済みセルにあれば、近くの空きセルへ移す
+					const picked = ledger.pickNear("landmark", cell.r, cell.c);
+					if (picked && typeof d.position.set === "function") d.position.set(cellToWorldX(picked.c), 0, cellToWorldZ(picked.r));
+				}
+			}
+		}
+	}
+	if (typeof mysteryElders !== "undefined") {
+		for (const e of mysteryElders) {
+			if (e && e.mesh && e.mesh.position) {
+				const cell = placementCellFromWorld(e.mesh.position.x, e.mesh.position.z, cols, rows);
+				if (!ledger.claim(cell.r, cell.c, "elder")) {
+					const picked = ledger.pickNear("elder", cell.r, cell.c);
+					if (picked && typeof e.mesh.position.set === "function") e.mesh.position.set(cellToWorldX(picked.c), 0, cellToWorldZ(picked.r));
+				}
+			}
+		}
+	}
+	if (typeof pitfalls !== "undefined") for (const p of pitfalls) ledger.claim(p.r, p.c, "surprise");
+	if (typeof swarmZones !== "undefined") for (const s of swarmZones) ledger.claim(s.r, s.c, "surprise");
+	if (typeof fakeExits !== "undefined") for (const f of fakeExits) {
+		// 2026/12/11 修正(配置重なり): 記録セルが無い/ずれている場合はワールド座標から取り込む
+		const cell = typeof f.r === "number" && typeof f.c === "number" && (f.r !== 0 || f.c !== 0) ? {
+			r: f.r,
+			c: f.c
+		} : placementCellFromWorld(f.x, f.z, cols, rows);
+		ledger.claim(cell.r, cell.c, "surprise");
+	}
+	if (typeof candyHouses !== "undefined") for (const h of candyHouses) ledger.claim(h.r, h.c, "surprise");
+	if (typeof chocoRivers !== "undefined") {
+		for (const river of chocoRivers) {
+			const a = placementCellFromWorld(river.minX, river.minZ, cols, rows);
+			const b = placementCellFromWorld(river.maxX, river.maxZ, cols, rows);
+			for (let r = Math.min(a.r, b.r); r <= Math.max(a.r, b.r); r++) {
+				for (let c = Math.min(a.c, b.c); c <= Math.max(a.c, b.c); c++) ledger.claim(r, c, "surprise");
+			}
+		}
+	}
+	if (typeof chests !== "undefined") {
+		for (const ch of chests) {
+			if (ch.mesh && ch.mesh.position) {
+				const cell = placementCellFromWorld(ch.mesh.position.x, ch.mesh.position.z, cols, rows);
+				ledger.claim(cell.r, cell.c, "chest-night");
+			}
+		}
+	}
+	// 2026/12/09 追加: わな4種は台帳が確定した後に置く(先行配置を全部避けるため)
+	if (typeof spawnTrapsWithLedger === "function") spawnTrapsWithLedger(ledger, grid, cols, rows, goalCell);
+	return ledger;
+}
+if (typeof window !== "undefined") window.beginMazePlacement = beginMazePlacement;
+function createMazeWallSegmentMesh(width, wallH, depth, worldOffset = 0) {
+	const createGeometry = window.createMazeWallGeometry;
+	const geometry = typeof createGeometry === "function" ? createGeometry(width, wallH, depth, worldOffset) : new THREE.BoxGeometry(width, wallH, depth);
+	const mesh = new THREE.Mesh(geometry, wallMat);
+	if (depth > width) mesh.rotation.y = Math.PI / 2;
+	return mesh;
+}
+/**
+* 壁セグメントの模様(胸壁の凹凸など)を世界座標に固定するための開始位置。
+* 2026/12/11 追加(実機報告): 従来はセグメント内の相対位置で凹凸が決まっていたため、
+* 長さの違う壁がつながる場所で凹凸の位相がずれて「つながっていない」ように見えた。
+* 横壁は世界X、縦壁(回転して置く)は世界Zの符号反転を模様座標にする。
+*/
+function mazeWallPatternOffset(cx, cz, width, depth) {
+	const horizontal = Math.max(width, depth);
+	return depth > width ? -cz - horizontal / 2 : cx - horizontal / 2;
+}
+if (typeof window !== "undefined") window.mazeWallPatternOffset = mazeWallPatternOffset;
+function addWallSegment(cx, cz, width, depth, heightOverride) {
+	if (mazeThemeNeedsColorRefresh) {
+		applyMazeVisualTheme(typeof currentStageNo === "number" ? currentStageNo : 1);
+		mazeThemeNeedsColorRefresh = false;
+	}
+	// 2026/12/05 追加(描画削減): グリッドの内壁は隣り合う2セルから同じ辺が
+	// 2回登録されるため、完全に同じ矩形の壁が2重に描かれていた
+	// (実測: ステージ102で壁193個中75個が重複)。当たり判定の矩形が
+	// 完全一致する壁が既にある場合は追加しない。当たり判定は矩形の
+	// 集合で決まるので挙動は変わらず、見た目も同一図形の重なりが
+	// 消えるだけ(隠し部屋の removeWallSegmentAt が1つ外せば済むようにもなる)。
+	const rect = {
+		minX: cx - width / 2,
+		maxX: cx + width / 2,
+		minZ: cz - depth / 2,
+		maxZ: cz + depth / 2
+	};
+	const isDuplicate = mazeWallColliders.some((c) => Math.abs(c.minX - rect.minX) < .01 && Math.abs(c.maxX - rect.maxX) < .01 && Math.abs(c.minZ - rect.minZ) < .01 && Math.abs(c.maxZ - rect.maxZ) < .01);
+	if (isDuplicate) return;
+	const wallH = typeof heightOverride === "number" && heightOverride > 0 ? heightOverride : typeof window.WALL_HEIGHT === "number" ? window.WALL_HEIGHT : 2.5;
+	const mesh = createMazeWallSegmentMesh(width, wallH, depth, mazeWallPatternOffset(cx, cz, width, depth));
+	mesh.position.set(cx, 0, cz);
+	mesh.castShadow = true;
+	mesh.receiveShadow = true;
+	if (window.scene) window.scene.add(mesh);
+	mazeWallMeshes.push(mesh);
+	mazeWallColliders.push(rect);
+}
+/**
+* 取り外し可能な壁セグメント (2026/08/04 追加: ステージ4・6・7の「釣りゲート」用)。
+*/
+function addRemovableWallSegment(cx, cz, width, depth) {
+	if (mazeThemeNeedsColorRefresh) {
+		applyMazeVisualTheme(typeof currentStageNo === "number" ? currentStageNo : 1);
+		mazeThemeNeedsColorRefresh = false;
+	}
+	const wallH = typeof window.WALL_HEIGHT === "number" ? window.WALL_HEIGHT : 2.5;
+	const mesh = createMazeWallSegmentMesh(width, wallH, depth, mazeWallPatternOffset(cx, cz, width, depth));
+	mesh.position.set(cx, 0, cz);
+	mesh.castShadow = true;
+	mesh.receiveShadow = true;
+	if (window.scene) window.scene.add(mesh);
+	mazeWallMeshes.push(mesh);
+	const collider = {
+		minX: cx - width / 2,
+		maxX: cx + width / 2,
+		minZ: cz - depth / 2,
+		maxZ: cz + depth / 2
+	};
+	mazeWallColliders.push(collider);
+	return {
+		mesh,
+		collider
+	};
+}
+function removeRemovableWallSegment(handle) {
+	if (!handle) return;
+	if (window.scene) window.scene.remove(handle.mesh);
+	mazeWallMeshes = mazeWallMeshes.filter((m) => m !== handle.mesh);
+	mazeWallColliders = mazeWallColliders.filter((c) => c !== handle.collider);
+}
+/**
+* 迷路グリッドの壁の辺を列挙する (2026/12/09 追加: 迷宮再設計 Phase 0)。
+* 辺キー: H:{r}:{c} = セル(r,c)の北辺(r=rows は南外周), V:{r}:{c} = セル(r,c)の西辺(c=cols は東外周)。
+* 隣り合う2セルの共有壁は1つの辺として1回だけ現れる。
+* 外部ヘルパーに依存しない自己完結関数(test/test_maze_placement.js が検証する)。
+*/
+function collectMazeWallEdges(grid, cols, rows) {
+	const edges = [];
+	const seen = new Set();
+	const add = (key) => {
+		if (!seen.has(key)) {
+			seen.add(key);
+			edges.push(key);
+		}
+	};
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			const cell = grid[r]?.[c] ?? null;
+			if (!cell || !cell.walls) continue;
+			if (cell.walls.N) add(`H:${r}:${c}`);
+			if (cell.walls.E) add(`V:${r}:${c + 1}`);
+			if (r === rows - 1 && cell.walls.S) add(`H:${rows}:${c}`);
+			if (c === 0 && cell.walls.W) add(`V:${r}:0`);
+		}
+	}
+	return edges;
+}
+if (typeof window !== "undefined") window.collectMazeWallEdges = collectMazeWallEdges;
+/**
+* 辺ベースで迷路の壁を生成する (2026/12/09 追加: 迷宮再設計 Phase 0)。
+* 従来の「全セル×4方向」ループは共有壁を2回生成していたため、辺ごとに1回だけ作る。
+* removableEdgeKeys に指定した辺は取り外し可能な壁として作り、ハンドルを返す
+* (ステージ2の西のゲート・ステージ3/5の北のゲート用)。
+*/
+function buildMazeWallsFromGrid(grid, cols, rows, removableEdgeKeys) {
+	const handles = new Map();
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	for (const key of collectMazeWallEdges(grid, cols, rows)) {
+		const parts = key.split(":");
+		const kind = parts[0];
+		const r = Number(parts[1]);
+		const c = Number(parts[2]);
+		let cx, cz, w, d;
+		if (kind === "H") {
+			cx = cellToWorldX(c);
+			cz = r < rows ? cellToWorldZ(r) - cellConst / 2 : cellToWorldZ(rows - 1) + cellConst / 2;
+			w = cellConst;
+			d = wallThick;
+		} else {
+			cx = c < cols ? cellToWorldX(c) - cellConst / 2 : cellToWorldX(cols - 1) + cellConst / 2;
+			cz = cellToWorldZ(r);
+			w = wallThick;
+			d = cellConst;
+		}
+		if (removableEdgeKeys && removableEdgeKeys.has(key)) {
+			handles.set(key, addRemovableWallSegment(cx, cz, w, d));
+		} else {
+			addWallSegment(cx, cz, w, d);
+		}
+	}
+	return handles;
+}
+if (typeof window !== "undefined") window.buildMazeWallsFromGrid = buildMazeWallsFromGrid;
+/* =========================================================
+動くチョコ壁 (2026/12/03 追加 dh: 第13弾)
+脅かし要素。迷宮の通路の狭所に、床からせり上がるチョコレートの壁を置く。
+壁は決まったサイクルで上下する(開いている→警告(震える+ゴゴゴ音)→せり上がる→
+閉じている→下がる)。閉じている間は通路が塞がるが、必ずまた開くので詰まらない。
+壁が上がるときにプレイヤーが重なっていたら、ダメージ無しで通路方向へ押し出す
+(理不尽な死にしないため)。敵は当たり判定で止まるだけ。
+見た目は迷宮の壁と同じ作り(createMazeWallSegmentMesh: テーマの形＋wallMat)に、
+チョコの天板と床の溝(壁が出てくる場所の目印)を足したもの。
+2026/12/04 追加: 両面に板チョコのパネルと垂れチョコの装飾も足し、
+テーマの壁色のままでも「チョコの壁」と分かる見た目にした。
+配置は resetExploration() から spawnMovingChocolateWallsForStage() が呼ぶ。
+壁の決定は決定的(ステージ番号とフロア回数からの計算)で、シード付き乱数を
+消費しない。乱数の流れを変えて既存の宝箱・敵の配置をずらさないため。
+--------------------------------------------------------- */
+/** 動くチョコ壁を置くステージ。ステージ1はチュートリアルなので置かない。
+*  4・9・10・12は resetExploration() を通らない別形式のマップなので対象外。 */
+const MOVING_CHOCO_WALL_STAGES = [
+	2,
+	3,
+	5,
+	6,
+	7,
+	8,
+	11,
+	13,
+	14,
+	15,
+	16
+];
+/** 1フロアに置く壁の数(脅かしのスパイス。障害物コースにしないため1つだけ) */
+const MOVING_CHOCO_WALL_COUNT_PER_FLOOR = 1;
+/** サイクルの各フェーズの長さ(ms)。開いている時間は、プレイヤーが通るのに十分な長さにする
+*  (1マス=5を速度4.8で通るのに約1.1秒。開き2600ms＋警告900msで約3.5秒の猶予)。 */
+const MOVING_CHOCO_WALL_DOWN_MS = 2600;
+const MOVING_CHOCO_WALL_WARN_MS = 900;
+const MOVING_CHOCO_WALL_MOVE_MS = 600;
+const MOVING_CHOCO_WALL_UP_MS = 2400;
+const MOVING_CHOCO_WALL_WARN_BEFORE_LOWER_MS = 500;
+const MOVING_CHOCO_WALL_CYCLE_MS = MOVING_CHOCO_WALL_DOWN_MS + MOVING_CHOCO_WALL_WARN_MS + MOVING_CHOCO_WALL_MOVE_MS + MOVING_CHOCO_WALL_UP_MS + MOVING_CHOCO_WALL_MOVE_MS;
+/** 当たり判定が出る上がり具合。せり上がり途中の低いうちはすり抜けられる */
+const MOVING_CHOCO_WALL_COLLIDER_FRACTION = .35;
+/** 警告フェーズで床から顔を出す高さの割合(壁の高さの8%≒0.26。チョコの先端が見える) */
+const MOVING_CHOCO_WALL_WARN_PEEK = .08;
+/** チョコの天板と床の溝の色(ダークチョコ／ミルクチョコ) */
+const MOVING_CHOCO_WALL_CAP_COLOR = 8079905;
+const MOVING_CHOCO_WALL_GROOVE_COLOR = 3808268;
+let movingChocolateWalls = [];
+/** フロア回数(決定的な壁の選択に使う。ステージが変わったら0に戻る) */
+let movingChocoWallFloorCounter = 0;
+let movingChocoWallLastStageNo = null;
+/** サイクル内の時刻 tMs でのフェーズと上がり具合を返す(純粋関数。テスト用)。 */
+function movingChocoWallPhaseAt(tMs) {
+	const cycle = MOVING_CHOCO_WALL_CYCLE_MS;
+	const t = (tMs % cycle + cycle) % cycle;
+	const downEnd = MOVING_CHOCO_WALL_DOWN_MS;
+	const warnEnd = downEnd + MOVING_CHOCO_WALL_WARN_MS;
+	const riseEnd = warnEnd + MOVING_CHOCO_WALL_MOVE_MS;
+	const upEnd = riseEnd + MOVING_CHOCO_WALL_UP_MS;
+	if (t < downEnd) return {
+		phase: "down",
+		fraction: 0,
+		shaking: false
+	};
+	if (t < warnEnd) return {
+		phase: "warn",
+		fraction: MOVING_CHOCO_WALL_WARN_PEEK,
+		shaking: true
+	};
+	if (t < riseEnd) return {
+		phase: "rising",
+		fraction: (t - warnEnd) / MOVING_CHOCO_WALL_MOVE_MS,
+		shaking: false
+	};
+	if (t < upEnd) return {
+		phase: "up",
+		fraction: 1,
+		shaking: t >= upEnd - MOVING_CHOCO_WALL_WARN_BEFORE_LOWER_MS
+	};
+	return {
+		phase: "lowering",
+		fraction: 1 - (t - upEnd) / MOVING_CHOCO_WALL_MOVE_MS,
+		shaking: false
+	};
+}
+/** 上がり具合 fraction のときに当たり判定があるか */
+function movingChocoWallColliderActive(fraction) {
+	return fraction >= MOVING_CHOCO_WALL_COLLIDER_FRACTION;
+}
+/** 動くチョコ壁を1つ置く。(cx, cz) は壁の中心。axis は通路の方向。
+*  壁は下がった状態(床下)から始める。コライダーは最初は出さない。 */
+function spawnMovingChocolateWall(cx, cz, axis, startTms) {
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	if (!scene) return null;
+	const cell = typeof window.CELL === "number" ? window.CELL : 4;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	const wallH = typeof window.WALL_HEIGHT === "number" ? window.WALL_HEIGHT : 2.5;
+	const group = new THREE.Group();
+	group.position.set(cx, -wallH, cz);
+	// 本体は迷宮の壁と同じ作り(テーマの形＋wallMat)。通路が東西なら壁は南北に伸びる。
+	const mesh = axis === "x" ? createMazeWallSegmentMesh(wallThick, wallH, cell) : createMazeWallSegmentMesh(cell, wallH, wallThick);
+	// テーマのジオメトリは y=0〜wallH、フォールバックの Box は -wallH/2〜wallH/2。
+	// どちらも床(0)から立ち上がる形にそろえる(警告の「顔出し」の高さを同じにするため)。
+	if (mesh.geometry && mesh.geometry.type === "BoxGeometry") mesh.position.y = wallH / 2;
+	mesh.castShadow = true;
+	mesh.receiveShadow = true;
+	group.add(mesh);
+	// チョコの天板(壁の上端にのせるミルクチョコ色の帯。動く壁だと分かる目印)
+	// 2026/12/11 修正(配置重なり): 壁の上端はテーマ形状で波打つ(炎テーマは
+	// 最低で高さの76%)ため、従来の高さ0.42の天板は谷の上で最大0.35浮いて
+	// 「浮いた板」に見えていた。天板を下へ伸ばして壁の上端へ食い込ませ、
+	// どのテーマでも隙間なく接する形にする(上面の高さは wallH のまま)。
+	const capMat = new THREE.MeshStandardMaterial({
+		color: MOVING_CHOCO_WALL_CAP_COLOR,
+		flatShading: true,
+		roughness: .7
+	});
+	const capLen = cell + .12;
+	const cap = new THREE.Mesh(axis === "x" ? new THREE.BoxGeometry(wallThick + .18, .95, capLen) : new THREE.BoxGeometry(capLen, .95, wallThick + .18), capMat);
+	cap.position.y = wallH - .475;
+	cap.castShadow = true;
+	group.add(cap);
+	// 2026/12/04 追加: チョコらしい装飾(板チョコのパネルと垂れチョコ)。
+	// 本体がテーマの壁色のままで「チョコ壁」に見えなかったため、両面に足す。
+	addMovingChocoWallDecorations(group, axis, cell, wallThick, wallH);
+	// 床の溝(壁が出てくる場所の目印。壁が下がっている間だけ見える)
+	const grooveMat = new THREE.MeshStandardMaterial({
+		color: MOVING_CHOCO_WALL_GROOVE_COLOR,
+		flatShading: true,
+		roughness: 1
+	});
+	const groove = new THREE.Mesh(axis === "x" ? new THREE.BoxGeometry(wallThick + .5, .06, cell + .1) : new THREE.BoxGeometry(cell + .1, .06, wallThick + .5), grooveMat);
+	groove.position.set(cx, .04, cz);
+	groove.receiveShadow = true;
+	const halfT = wallThick / 2;
+	const halfC = cell / 2;
+	const collider = axis === "x" ? {
+		minX: cx - halfT,
+		maxX: cx + halfT,
+		minZ: cz - halfC,
+		maxZ: cz + halfC
+	} : {
+		minX: cx - halfC,
+		maxX: cx + halfC,
+		minZ: cz - halfT,
+		maxZ: cz + halfT
+	};
+	const wall = {
+		group,
+		mesh,
+		groove,
+		collider,
+		colliderActive: false,
+		x: cx,
+		z: cz,
+		axis,
+		wallH,
+		t: startTms,
+		phase: "down",
+		fraction: 0,
+		introToastShown: false,
+		shoveToastShown: false
+	};
+	scene.add(group);
+	scene.add(groove);
+	stageDecorations.push(group);
+	stageDecorations.push(groove);
+	movingChocolateWalls.push(wall);
+	return wall;
+}
+/** 動くチョコ壁の装飾 (2026/12/04 追加)。
+*  両面に板チョコのパネル(4列×2段、色は2色の交互)と、天板から垂れる
+*  チョコ(3か所×両面)を足す。本体(テーマの壁)の面が平面である前提は、
+*  壁ミミックのひび割れ・目と同じ置き方。装飾はすべてグループの子なので
+*  壁の上下にそのまま付いて動き、当たり判定には関与しない。
+*  色・長さのばらつきは添字からの決定的な計算で、乱数は使わない。 */
+function addMovingChocoWallDecorations(group, axis, cell, wallThick, wallH) {
+	const panelMats = [5910550, 6765082].map((color) => new THREE.MeshStandardMaterial({
+		color,
+		flatShading: true,
+		roughness: .45
+	}));
+	const dripMat = new THREE.MeshStandardMaterial({
+		color: MOVING_CHOCO_WALL_CAP_COLOR,
+		flatShading: true,
+		roughness: .35
+	});
+	const faceOff = wallThick / 2 + .03;
+	const cols = 4, rows = 2;
+	const panelAlong = cell / cols * .74;
+	const panelH = wallH * .34;
+	for (const side of [-1, 1]) {
+		// 板チョコのパネル
+		for (let row = 0; row < rows; row++) {
+			const y = wallH * (row === 0 ? .27 : .66);
+			for (let col = 0; col < cols; col++) {
+				const along = -cell / 2 + (col + .5) * (cell / cols);
+				const panel = new THREE.Mesh(axis === "x" ? new THREE.BoxGeometry(.1, panelH, panelAlong) : new THREE.BoxGeometry(panelAlong, panelH, .1), panelMats[(col + row) % 2]);
+				if (axis === "x") panel.position.set(side * faceOff, y, along);
+				else panel.position.set(along, y, side * faceOff);
+				panel.castShadow = true;
+				panel.receiveShadow = true;
+				group.add(panel);
+			}
+		}
+		// 天板から垂れるチョコ(細長い帯＋先端のふくらみ)
+		const dripLens = [
+			.55,
+			.9,
+			.42
+		];
+		for (let i = 0; i < dripLens.length; i++) {
+			const along = -cell / 4 + i * (cell / 4);
+			const len = dripLens[i];
+			const topY = wallH - .4;
+			const drip = new THREE.Mesh(axis === "x" ? new THREE.BoxGeometry(.09, len, .17) : new THREE.BoxGeometry(.17, len, .09), dripMat);
+			if (axis === "x") drip.position.set(side * (wallThick / 2 + .02), topY - len / 2, along);
+			else drip.position.set(along, topY - len / 2, side * (wallThick / 2 + .02));
+			drip.castShadow = true;
+			group.add(drip);
+			const tip = new THREE.Mesh(axis === "x" ? new THREE.BoxGeometry(.11, .13, .23) : new THREE.BoxGeometry(.23, .13, .11), dripMat);
+			if (axis === "x") tip.position.set(side * (wallThick / 2 + .02), topY - len, along);
+			else tip.position.set(along, topY - len, side * (wallThick / 2 + .02));
+			tip.castShadow = true;
+			group.add(tip);
+		}
+	}
+}
+/** 壁の当たり判定に重なったプレイヤーを、通路方向へ押し出す(ダメージ無し)。
+*  壁がせり上がる瞬間にプレイヤーが上に立っていたときの、挟み込み防止。
+*  2026/12/09 修正(実機報告「壁に近づくと操作反転する」の同系統チェック):
+*  押し出しの発動半径(0.5)が移動判定の半径(0.4)より大きく、押し出し先
+*  (面から0.55)から壁へ押し続けると「進む→押し戻される」を繰り返して
+*  振動していた。発動半径を移動判定と同じ0.4にそろえ、押し出し先を
+*  0.45にして、押し続けてもその場で止まる形にする。押し出す側は、
+*  プレイヤーの中心が壁の範囲内にあるときは来た側(lastPlayerSide)を
+*  使い、入力と逆向きに押し出されないようにする。 */
+function shovePlayerOutOfMovingWall(wall) {
+	const player = typeof window !== "undefined" ? window.player : null;
+	if (!player || !wall.colliderActive) return;
+	const r = .4;
+	const out = .45;
+	const c = wall.collider;
+	const px = player.position.x, pz = player.position.z;
+	const closestX = Math.max(c.minX, Math.min(px, c.maxX));
+	const closestZ = Math.max(c.minZ, Math.min(pz, c.maxZ));
+	const dx = px - closestX, dz = pz - closestZ;
+	if (dx * dx + dz * dz >= r * r) return;
+	if (wall.axis === "x") {
+		// 通路は東西。中心が壁の範囲内なら来た側へ押し戻す
+		const side = px < c.minX ? -1 : px > c.maxX ? 1 : wall.lastPlayerSideX ?? (px <= wall.x ? -1 : 1);
+		player.position.x = side < 0 ? c.minX - out : c.maxX + out;
+	} else {
+		const side = pz < c.minZ ? -1 : pz > c.maxZ ? 1 : wall.lastPlayerSideZ ?? (pz <= wall.z ? -1 : 1);
+		player.position.z = side < 0 ? c.minZ - out : c.maxZ + out;
+	}
+	if (!wall.shoveToastShown) {
+		wall.shoveToastShown = true;
+		if (typeof window.showToast === "function") window.showToast("チョコの壁に おし出された！");
+	}
+	if (typeof SFX !== "undefined" && typeof SFX.chocoThud === "function") SFX.chocoThud();
+}
+/** 動くチョコ壁に重なった敵を押し出す (2026/12/03 追加・小バグM5)。
+* プレイヤーと同じく通路の向きに押し出す。壁が下がれば敵はまた動ける。
+* さまよい先(wanderTarget)も一緒に移し、押し出された直後に壁のセルへ戻らないようにする。 */
+function shoveEnemiesOutOfMovingWall(wall) {
+	if (!wall.colliderActive || typeof enemies === "undefined") return;
+	const c = wall.collider;
+	const r = .5;
+	for (const enemy of enemies) {
+		if (!enemy || !enemy.alive || !enemy.mesh) continue;
+		const px = enemy.mesh.position.x, pz = enemy.mesh.position.z;
+		const closestX = Math.max(c.minX, Math.min(px, c.maxX));
+		const closestZ = Math.max(c.minZ, Math.min(pz, c.maxZ));
+		const dx = px - closestX, dz = pz - closestZ;
+		if (dx * dx + dz * dz >= r * r) continue;
+		if (wall.axis === "x") {
+			enemy.mesh.position.x = px <= wall.x ? c.minX - r - .05 : c.maxX + r + .05;
+		} else {
+			enemy.mesh.position.z = pz <= wall.z ? c.minZ - r - .05 : c.maxZ + r + .05;
+		}
+		if (enemy.wanderTarget) {
+			enemy.wanderTarget.x = enemy.mesh.position.x;
+			enemy.wanderTarget.z = enemy.mesh.position.z;
+		}
+	}
+}
+/** 動くチョコ壁を置ける通路の狭所(セルとセルの間の辺)を探す。
+*  条件: 辺が開いていて、両側のセルが「まっすぐな廊下」(開いている壁が南北だけ・または東西だけ)。
+*  部屋の中や曲がり角は対象外(壁があっても回り込めて脅かしにならないため)。
+*  スタートと最奥(ボス付近)の近くは避ける。 */
+function findMovingChocoWallCandidates(grid, cols, rows, startR = 0, startC = 0, hotspots = []) {
+	const candidates = [];
+	if (!grid) return candidates;
+	const cellAt = (r, c) => grid[r] && grid[r][c] ? grid[r][c] : null;
+	const isStraightCorridor = (r, c) => {
+		const cell = cellAt(r, c);
+		if (!cell || !cell.walls) return false;
+		const w = cell.walls;
+		const ns = w.N === false && w.S === false && w.E === true && w.W === true;
+		const ew = w.E === false && w.W === false && w.N === true && w.S === true;
+		return ns || ew;
+	};
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (c + 1 < cols) {
+				const a = cellAt(r, c), b = cellAt(r, c + 1);
+				if (a && b && a.walls && b.walls && a.walls.E === false && b.walls.W === false && isStraightCorridor(r, c) && isStraightCorridor(r, c + 1)) {
+					candidates.push({
+						r,
+						c,
+						dir: "E"
+					});
+				}
+			}
+			if (r + 1 < rows) {
+				const a = cellAt(r, c), b = cellAt(r + 1, c);
+				if (a && b && a.walls && b.walls && a.walls.S === false && b.walls.N === false && isStraightCorridor(r, c) && isStraightCorridor(r + 1, c)) {
+					candidates.push({
+						r,
+						c,
+						dir: "S"
+					});
+				}
+			}
+		}
+	}
+	const far = typeof findFarthestCell === "function" ? findFarthestCell(grid, cols, rows, startR, startC) : null;
+	// 2026/12/11 修正(配置重なり): 実ゴール/固定宝箱セルに触れる辺には動くチョコ壁を置かない
+	// (門前を塞いで門と重なって見えるのを防ぐ)。辺の両側のセルで判定する。
+	const hotspotList = Array.isArray(hotspots) ? hotspots : [];
+	const nearHotspot = (r, c) => hotspotList.some((h) => Math.max(Math.abs(r - h.r), Math.abs(c - h.c)) < 2);
+	return candidates.filter((cd) => {
+		const dStart = Math.max(Math.abs(cd.r - startR), Math.abs(cd.c - startC));
+		if (dStart < 2) return false;
+		if (far) {
+			const dFar = Math.max(Math.abs(cd.r - far.r), Math.abs(cd.c - far.c));
+			if (dFar < 2) return false;
+		}
+		if (nearHotspot(cd.r, cd.c)) return false;
+		if (cd.dir === "E" ? nearHotspot(cd.r, cd.c + 1) : nearHotspot(cd.r + 1, cd.c)) return false;
+		return true;
+	});
+}
+/** 辺の位置をワールド座標に直す。'E'=セル(r,c)と(r,c+1)の間、'S'=セル(r,c)と(r+1,c)の間。
+*  axis は通路の方向('x'=東西の通路、'z'=南北の通路)。 */
+function movingChocoWallEdgePosition(r, c, dir) {
+	const cell = typeof window.CELL === "number" ? window.CELL : 4;
+	if (dir === "E") return {
+		x: cellToWorldX(c) + cell / 2,
+		z: cellToWorldZ(r),
+		axis: "x"
+	};
+	return {
+		x: cellToWorldX(c),
+		z: cellToWorldZ(r) + cell / 2,
+		axis: "z"
+	};
+}
+/** 今のフロアに動くチョコ壁を置く。resetExploration() から呼ぶ。
+*  対象外のステージ・候補が無いフロアでは何もしない。 */
+function spawnMovingChocolateWallsForStage(grid, startR = 0, startC = 0, hotspots = []) {
+	clearMovingChocolateWalls();
+	const stageNo = typeof currentStageNo === "number" ? currentStageNo : 1;
+	if (MOVING_CHOCO_WALL_STAGES.indexOf(stageNo) < 0) return;
+	if (!grid) return;
+	if (typeof isCurrentVillage !== "undefined" && isCurrentVillage) return;
+	if (stageNo !== movingChocoWallLastStageNo) {
+		movingChocoWallFloorCounter = 0;
+		movingChocoWallLastStageNo = stageNo;
+	}
+	const floorIdx = movingChocoWallFloorCounter++;
+	const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 15;
+	const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 15;
+	const candidates = findMovingChocoWallCandidates(grid, cols, rows, startR, startC, hotspots);
+	if (candidates.length === 0) return;
+	// 決定的な選択(シード付き乱数を使わない。乱数の流れを変えないため)
+	const pickIdx = (stageNo * 31 + floorIdx * 17) % candidates.length;
+	const pick = candidates[pickIdx];
+	const pos = movingChocoWallEdgePosition(pick.r, pick.c, pick.dir);
+	// 開いた状態から始める(入った直後に壁が閉じていて驚かないように)
+	const startT = (stageNo * 521 + floorIdx * 377) % 2400;
+	for (let i = 0; i < MOVING_CHOCO_WALL_COUNT_PER_FLOOR; i++) {
+		spawnMovingChocolateWall(pos.x, pos.z, pos.axis, startT);
+	}
+}
+/** 動くチョコ壁を全部片付ける(ステージ切り替え時。clearStageObjects() から呼ぶ)。
+*  メッシュは stageDecorations 経由でも消えるが、ここで配列と当たり判定も片付ける。 */
+function clearMovingChocolateWalls() {
+	if (movingChocolateWalls.length === 0) return;
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	for (const wall of movingChocolateWalls) {
+		if (wall.colliderActive && typeof mazeWallColliders !== "undefined") {
+			mazeWallColliders = mazeWallColliders.filter((c) => c !== wall.collider);
+		}
+		wall.colliderActive = false;
+		if (scene) {
+			scene.remove(wall.group);
+			if (wall.groove) scene.remove(wall.groove);
+		}
+		if (typeof disposeStageGeometry === "function") {
+			disposeStageGeometry(wall.group);
+			if (wall.groove) disposeStageGeometry(wall.groove);
+		}
+		if (typeof stageDecorations !== "undefined") {
+			stageDecorations = stageDecorations.filter((d) => d !== wall.group && d !== wall.groove);
+		}
+	}
+	movingChocolateWalls = [];
+}
+/** 動くチョコ壁の毎フレーム更新。main.ts のフィールド探索分岐から呼ぶ
+*  (会話・メニュー表示中はその分岐に入らないので、壁は自然に止まる)。 */
+function updateMovingChocolateWalls(dt) {
+	if (movingChocolateWalls.length === 0) return;
+	if (typeof currentMapMode !== "undefined" && currentMapMode !== "stage") return;
+	if (typeof isCurrentVillage !== "undefined" && isCurrentVillage) return;
+	const dtMs = Math.max(0, Math.min(dt, .1)) * 1e3;
+	const player = typeof window !== "undefined" ? window.player : null;
+	for (const wall of movingChocolateWalls) {
+		wall.t += dtMs;
+		const state = movingChocoWallPhaseAt(wall.t);
+		const prevPhase = wall.phase;
+		wall.phase = state.phase;
+		wall.fraction = state.fraction;
+		// 上がり具合をメッシュに反映(グループを上下させる)。警告中は横に震える
+		const baseY = -wall.wallH * (1 - state.fraction);
+		let jx = 0, jz = 0;
+		if (state.shaking) {
+			const sh = Math.sin(wall.t * .045) * .06;
+			if (wall.axis === "x") jz = sh;
+			else jx = sh;
+		}
+		wall.group.position.set(wall.x + jx, baseY, wall.z + jz);
+		// 当たり判定の出し入れ(迷宮の壁と同じ mazeWallColliders に入れる)
+		const wantActive = movingChocoWallColliderActive(state.fraction);
+		if (wantActive && !wall.colliderActive) {
+			wall.colliderActive = true;
+			if (typeof mazeWallColliders !== "undefined" && mazeWallColliders.indexOf(wall.collider) < 0) {
+				mazeWallColliders.push(wall.collider);
+			}
+		} else if (!wantActive && wall.colliderActive) {
+			wall.colliderActive = false;
+			if (typeof mazeWallColliders !== "undefined") {
+				mazeWallColliders = mazeWallColliders.filter((c) => c !== wall.collider);
+			}
+		}
+		if (!player) continue;
+		const dist = Math.hypot(player.position.x - wall.x, player.position.z - wall.z);
+		// 警告フェーズに入った瞬間のゴゴゴ音(プレイヤーが近いときだけ鳴らす)
+		if (state.phase === "warn" && prevPhase !== "warn" && dist < 9) {
+			if (typeof SFX !== "undefined" && typeof SFX.chocoRumble === "function") SFX.chocoRumble();
+		}
+		// せり上がりきった瞬間のドンッ(プレイヤーが近いときだけ鳴らす)
+		if (prevPhase === "rising" && state.phase === "up" && dist < 12) {
+			if (typeof SFX !== "undefined" && typeof SFX.chocoThud === "function") SFX.chocoThud();
+		}
+		// 初めて近づいたときの説明トースト(1フロア1回)
+		if (dist < 6 && !wall.introToastShown) {
+			wall.introToastShown = true;
+			if (typeof window.showToast === "function") {
+				window.showToast("チョコの壁が うごいている！ 通るタイミングを 見はからおう");
+			}
+		}
+		// プレイヤーが来た側を記録する(中心が壁の範囲内にあるときの押し出し先判定用)
+		{
+			const c = wall.collider;
+			if (wall.axis === "x") {
+				if (player.position.x < c.minX) wall.lastPlayerSideX = -1;
+				else if (player.position.x > c.maxX) wall.lastPlayerSideX = 1;
+			} else {
+				if (player.position.z < c.minZ) wall.lastPlayerSideZ = -1;
+				else if (player.position.z > c.maxZ) wall.lastPlayerSideZ = 1;
+			}
+		}
+		// 壁に重なったプレイヤー・敵を押し出す
+		// (2026/12/03 修正・小バグM5: 敵も押し出す。以前は敵が壁のセルに閉じ込められた)
+		if (wall.colliderActive) {
+			shovePlayerOutOfMovingWall(wall);
+			shoveEnemiesOutOfMovingWall(wall);
+		}
+	}
+}
+if (typeof window !== "undefined") {
+	window.spawnMovingChocolateWallsForStage = spawnMovingChocolateWallsForStage;
+	window.updateMovingChocolateWalls = updateMovingChocolateWalls;
+	window.movingChocoWallPhaseAt = movingChocoWallPhaseAt;
+}
+/* =========================================================
+驚き要素5つ (2026/12/03 追加 dj)
+チョコ壁(dh)と同じ感じの、迷宮の脅かし・驚きを増やす仕掛け5つ。
+1 壁から飛び出す敵(擬態): 壁に化けた板チョコ。近づくと飛び出して戦闘に。
+倒すと抜け道が開く(壁だった場所のグリッドの壁を外してあるため)。
+見分けのヒントは、たまにパッと開く目と、壁のひび割れ。
+2 落とし穴: ひび割れた床(1階だけに置く)。踏むと落ちて、ふりだし
+(スタート地点)に戻される。1階の下には階が無いため、2かいへ上がる
+ことはない(2026/12/07 修正: 以前は2かいのセットアップを呼んでいて、
+穴に落ちると2かいへ上がってしまっていた)。
+2かいがあるステージでは、落ちた先(スタート地点の近く)に宝箱が1つ置いてある。
+3 動く床(チョコの川): 流れるチョコの床。立っていると勝手に運ばれる。
+4 敵の大群: 行き止まりに入ると、弱い敵が4〜5体いっきに湧いて囲んでくる。
+囲まれても逃げられる(敵は通常の速さで、戦闘からも逃げられる)。
+5 偽の出口: 本物のゲートそっくりの偽物。入るとスタート地点に戻される。
+見分けのヒントは、扉・看板の色のわずかな違いと、梁・手すりの傾き。
+6 食べ物の雨(2026/12/10 追加): 30秒間、栄養の拾い物が最大20個降る。
+キャッチすると栄養が胃袋に入る(胃袋の上限3で自然に頭打ちになる)。
+7 お菓子の家(2026/12/10 追加): 壁を食べると栄養が入る。3回食べると
+魔女(そのステージ帯の敵)が現れて逃走不可のイベント戦になる。
+6と7は1回の入場でどちらか1つまで(決定的に選ぶ。残りは無し)。
+配置は resetExploration() から spawnSurpriseElementsForStage() が呼ぶ。
+決定的(ステージ番号とフロア回数からの計算)で、シード付き乱数を消費しない。
+(チョコ壁と同じ理由。配置の選択に Math.random は使わない。
+ただし戦闘が始まった後の敵の種類選びなど、スポーン後の実行時は Math.random を使う)
+階数は resetExploration() のラベル('ステージ2 (1かい)' / '(2かい)')で判定する
+(カウンターだと再訪時にずれるため。ラベルなら再訪しても安定する)。
+--------------------------------------------------------- */
+/** 驚き要素を置くステージ。チョコ壁と同じグリッド迷路のメインステージ。
+*  ステージ1はチュートリアルなので置かない。4・9・10・12は別形式のマップ、
+*  イベントステージは今回対象外(チョコ壁と同じ)。 */
+const SURPRISE_STAGES = [
+	2,
+	3,
+	5,
+	6,
+	7,
+	8,
+	11,
+	13,
+	14,
+	15,
+	16
+];
+/** 壁ミミック: 近づいたら飛び出す距離 */
+const WALL_MIMIC_TRIGGER_DIST = 2.6;
+/** 壁ミミックの目: 4000ms周期で550msだけパッと開く */
+const WALL_MIMIC_EYE_PERIOD_MS = 4e3;
+const WALL_MIMIC_EYE_OPEN_MS = 550;
+/** 落とし穴: 踏むと落ちる距離(タイルの中心から)・落下アニメの時間 */
+const PITFALL_TRIGGER_DIST = 1.2;
+const PITFALL_FALL_MS = 600;
+/** チョコの川: 流れる速さ・幅
+*  2026/12/09 変更: 川の中では移動ベクトルの上流成分を打ち消すため、流速が
+*  歩き(4.8)・ダッシュ(約7.0)より遅くても上流へは進めない。横方向と
+*  下流方向の移動はできる。下流への運搬はこの速さで従来どおり行う。
+*  2026/12/04 変更: 幅を2.2→3.0に広げ、長さも種の2マスから最大4マスまで
+*  廊下の続く限り広げるようにした(配置の決め方は spawnSurpriseElementsForStage)。
+*  2026/12/07 変更: 幅を3.0→3.5に広げた。幅3.0では廊下(幅4)の壁際に床の細い帯が
+*  残り、そこを歩くと川を避けて通る抜け道に見えたため、川の縁を壁際まで届かせる。 */
+const CHOCO_RIVER_SPEED = 2.2;
+const CHOCO_RIVER_WIDTH = 3.5;
+/** チョコの川の最大の長さ(セル数)。種になる2マスのペアから前後に広げる上限 */
+const CHOCO_RIVER_MAX_CELLS = 4;
+/** 敵の大群: 入ったら湧くまでの距離・湧く数(ステージ11以降は5体) */
+const SWARM_TRIGGER_DIST = 1.6;
+const SWARM_COUNT_EARLY = 4;
+const SWARM_COUNT_LATE = 5;
+/** 偽の出口: 近づいたら確認ダイアログが出る距離・離れたら再度聞ける距離 */
+const FAKE_EXIT_TRIGGER_DIST = 2;
+const FAKE_EXIT_RESET_DIST = 3.2;
+/** 偽の出口の見分けのヒントの色(本物: 扉0xd49b38・看板0xffe45e・矢印0x6fd0ff) */
+const FAKE_EXIT_DOOR_COLOR = 0xa86bc0;
+const FAKE_EXIT_SIGN_COLOR = 0xc080ff;
+/** 食べ物の雨: 降る秒数・落とす間隔・最大数・落とし始めの高さ・落下速度。
+*  栄養は胃袋の上限(NUTRIENT_BUFFER_MAX=3)で頭打ちになるため、最大20個
+*  降っても残るのは最後の3個分までで、入手ペースは崩れない。 */
+const FOOD_RAIN_DURATION = 30;
+const FOOD_RAIN_INTERVAL = 1.5;
+const FOOD_RAIN_MAX = 20;
+const FOOD_RAIN_START_Y = 6;
+const FOOD_RAIN_FALL_SPEED = 4;
+/** 食べ物の雨: キャッチできる水平距離と高さ(この高さ以下で近づくと取れる) */
+const FOOD_RAIN_COLLECT_DIST = 1.5;
+const FOOD_RAIN_COLLECT_MAX_Y = 2.2;
+/** 食べ物の雨: 落とすセルの範囲(プレイヤーのセルからチェビシェフ距離でこの以内) */
+const FOOD_RAIN_CELL_RADIUS = 2;
+/** 食べ物の雨・お菓子の家の栄養5種と色(栄養の順に対応) */
+const SURPRISE_NUTRIENTS = [
+	"protein",
+	"carb",
+	"fat",
+	"vitamin",
+	"mineral"
+];
+const FOOD_RAIN_COLORS = [
+	0xff5b5b,
+	0xffd24a,
+	0xff9d4d,
+	8248411,
+	0x9d7bff
+];
+/** お菓子の家: 近づいたら聞く距離・離れたら再度聞ける距離・魔女が出るまでの回数 */
+const CANDY_HOUSE_TRIGGER_DIST = 2;
+const CANDY_HOUSE_RESET_DIST = 3.2;
+const CANDY_HOUSE_MAX_BITES = 3;
+let wallMimics = [];
+let pitfalls = [];
+let chocoRivers = [];
+/**
+* チョコの川とベルト(運ぶ床)の向きの競合を避けるための表。
+* ステージ6のセットアップが resetExploration() の前に設定する。
+* キーは `${r},${c}`、値はベルトが運ぶ向き。null は「ベルトの向きが
+* 周期で反転するなど、川を重ねてはいけないセル」を表す。
+* 表が無いフロア(ベルトが無い)では競合判定をしない。
+*/
+let chocoRiverBeltDirs = null;
+function setChocoRiverBeltDirs(map) {
+	chocoRiverBeltDirs = map;
+}
+if (typeof window !== "undefined") window.setChocoRiverBeltDirs = setChocoRiverBeltDirs;
+/**
+* 川の流れがベルトの向きと競合するか (純粋関数)。
+* 川のセルがベルトのセルと重なり、ベルトの向きが川の流れと違う
+* (または重ね禁止の null) 場合は競合。向きが同じ重なりは競合しない
+* (ステージ6・1階の行2のように、川とベルトが同じ向きに運ぶ区間)。
+*/
+function chocoRiverConflictsBelt(cells, axis, dirSign, beltDirs) {
+	if (!beltDirs) return false;
+	const flowX = axis === "x" ? dirSign : 0;
+	const flowZ = axis === "z" ? dirSign : 0;
+	for (const cell of cells) {
+		const key = `${cell.r},${cell.c}`;
+		if (!beltDirs.has(key)) continue;
+		const beltDir = beltDirs.get(key);
+		if (!beltDir) return true;
+		if (beltDir.dx !== flowX || beltDir.dz !== flowZ) return true;
+	}
+	return false;
+}
+if (typeof window !== "undefined") window.chocoRiverConflictsBelt = chocoRiverConflictsBelt;
+let swarmZones = [];
+let fakeExits = [];
+let foodRain = null;
+let candyHouses = [];
+/** 落下中の状態(落とし穴)。落下中は他の驚き要素を判定しない */
+let pitfallFallState = null;
+/** 今のフロアのスタート地点(偽の出口・落とし穴の戻り先) */
+let surpriseStartR = 0;
+let surpriseStartC = 0;
+/** ステージラベルから階数を返す。'2かい' が入っていれば2階(1)、それ以外は1階(0)。
+*  (カウンターだと再訪時にずれるため、ラベルで判定する) */
+function surpriseFloorIdxFromLabel(stageLabel) {
+	return stageLabel && stageLabel.indexOf("2かい") >= 0 ? 1 : 0;
+}
+/** 決定的な選択(シード付き乱数を使わない。チョコ壁と同じ理由) */
+function surprisePick(list, stageNo, floorIdx, salt) {
+	if (!list || list.length === 0) return null;
+	return list[(stageNo * 31 + floorIdx * 17 + salt) % list.length] ?? null;
+}
+/** スタート・最奥の近くかどうか(チェビシェフ距離で2未満なら近い) */
+function surpriseIsNearHotspot(r, c, startR, startC, farR, farC) {
+	const dStart = Math.max(Math.abs(r - startR), Math.abs(c - startC));
+	if (dStart < 2) return true;
+	const dFar = Math.max(Math.abs(r - farR), Math.abs(c - farC));
+	if (dFar < 2) return true;
+	return false;
+}
+/** 壁ミミックの候補: 内部の辺のうち、両側に壁があるもの(抜け道にできる辺)。
+*  スタート・最奥の近くは避ける。 */
+function findSurpriseWalledEdges(grid, cols, rows, startR, startC, farR, farC) {
+	const edges = [];
+	if (!grid) return edges;
+	// 抜け道は届く場所同士をつなぐ辺だけにする。手組みレイアウトの岩の中の
+	// 辺を選ぶとミミックに永遠に会えず、片側だけ届く辺では倒した先が岩の
+	// 中の行き止まりになるため、両側とも到達できる辺に絞る(2026-12-10)。
+	const reachable = surpriseReachableCells(grid, cols, rows, startR, startC);
+	const cellAt = (r, c) => grid[r] && grid[r][c] ? grid[r][c] : null;
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (c + 1 < cols) {
+				const a = cellAt(r, c), b = cellAt(r, c + 1);
+				if (a && b && a.walls && b.walls && a.walls.E === true && b.walls.W === true && reachable.has(`${r},${c}`) && reachable.has(`${r},${c + 1}`) && !surpriseIsNearHotspot(r, c, startR, startC, farR, farC) && !surpriseIsNearHotspot(r, c + 1, startR, startC, farR, farC)) {
+					edges.push({
+						r,
+						c,
+						dir: "E"
+					});
+				}
+			}
+			if (r + 1 < rows) {
+				const a = cellAt(r, c), b = cellAt(r + 1, c);
+				if (a && b && a.walls && b.walls && a.walls.S === true && b.walls.N === true && reachable.has(`${r},${c}`) && reachable.has(`${r + 1},${c}`) && !surpriseIsNearHotspot(r, c, startR, startC, farR, farC) && !surpriseIsNearHotspot(r + 1, c, startR, startC, farR, farC)) {
+					edges.push({
+						r,
+						c,
+						dir: "S"
+					});
+				}
+			}
+		}
+	}
+	return edges;
+}
+/** スタートから格子の壁を辿って到達できるセル集合。
+*  手組みレイアウト(ステージ6の2階など)には開いていないセル(壁4方向)が
+*  残るため、配置候補は到達できるセルだけに絞る。届かない場所に宝箱や
+*  驚き要素を置かないための共通ガード(2026-12-10、夜の宝箱が岩の中に
+*  出た実例への対処)。 */
+function surpriseReachableCells(grid, cols, rows, startR, startC) {
+	const seen = new Set();
+	if (!grid || !grid[startR] || !grid[startR][startC]) return seen;
+	const dirs = [
+		[
+			-1,
+			0,
+			"N",
+			"S"
+		],
+		[
+			1,
+			0,
+			"S",
+			"N"
+		],
+		[
+			0,
+			-1,
+			"W",
+			"E"
+		],
+		[
+			0,
+			1,
+			"E",
+			"W"
+		]
+	];
+	const q = [[startR, startC]];
+	seen.add(`${startR},${startC}`);
+	while (q.length) {
+		const [r, c] = q.pop();
+		const cell = grid[r][c];
+		if (!cell || !cell.walls) continue;
+		for (const [dr, dc, w, ow] of dirs) {
+			const nr = r + dr, nc = c + dc;
+			if (nr < 0 || nc < 0 || nr >= rows || nc >= cols || seen.has(`${nr},${nc}`)) continue;
+			const next = grid[nr][nc];
+			if (!next || !next.walls) continue;
+			if (cell.walls[w] || next.walls[ow]) continue;
+			seen.add(`${nr},${nc}`);
+			q.push([nr, nc]);
+		}
+	}
+	return seen;
+}
+/** 行き止まりのセル(3方向が壁)。スタート・最奥の近くは避ける。
+*  (大群のゾーンと偽の出口の置き場所。トレーナー・仲良し2人組と同じ選び方)
+*  スタートから到達できるセルだけを候補にする。 */
+function findSurpriseDeadEnds(grid, cols, rows, startR, startC, farR, farC) {
+	const deadEnds = [];
+	if (!grid) return deadEnds;
+	const reachable = surpriseReachableCells(grid, cols, rows, startR, startC);
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (surpriseIsNearHotspot(r, c, startR, startC, farR, farC)) continue;
+			if (!reachable.has(`${r},${c}`)) continue;
+			const cell = grid[r][c];
+			if (!cell || !cell.walls) continue;
+			const wallCount = [
+				"N",
+				"S",
+				"E",
+				"W"
+			].filter((d) => cell.walls[d]).length;
+			if (wallCount >= 3) deadEnds.push({
+				r,
+				c
+			});
+		}
+	}
+	return deadEnds;
+}
+/** まっすぐな廊下のセル。orient は開いている方向('ns'=南北に開いている / 'ew'=東西に開いている)。
+*  (落とし穴の置き場所。チョコ壁の findMovingChocoWallCandidates と同じ考え方) */
+function findSurpriseCorridorCells(grid, cols, rows, startR, startC, farR, farC) {
+	const cells = [];
+	if (!grid) return cells;
+	const reachable = surpriseReachableCells(grid, cols, rows, startR, startC);
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (surpriseIsNearHotspot(r, c, startR, startC, farR, farC)) continue;
+			if (!reachable.has(`${r},${c}`)) continue;
+			const cell = grid[r][c];
+			if (!cell || !cell.walls) continue;
+			const w = cell.walls;
+			const ns = w.N === false && w.S === false && w.E === true && w.W === true;
+			const ew = w.E === false && w.W === false && w.N === true && w.S === true;
+			if (ns) cells.push({
+				r,
+				c,
+				orient: "ns"
+			});
+			else if (ew) cells.push({
+				r,
+				c,
+				orient: "ew"
+			});
+		}
+	}
+	return cells;
+}
+/** チョコの川の候補: 隣り合う2つの直線廊下セル(同じ向き)。川は2マス分流れる。
+*  r2/c2 は2つ目のセル。axis は川の流れる方向('x'=東西に流れる / 'z'=南北に流れる)。 */
+function findSurpriseRiverCorridors(grid, cols, rows, startR, startC, farR, farC) {
+	const pairs = [];
+	const cells = findSurpriseCorridorCells(grid, cols, rows, startR, startC, farR, farC);
+	const keyOf = (r, c) => `${r},${c}`;
+	const byKey = new Map();
+	for (const cd of cells) byKey.set(keyOf(cd.r, cd.c), cd.orient);
+	for (const cd of cells) {
+		if (cd.orient === "ew" && byKey.get(keyOf(cd.r, cd.c + 1)) === "ew") {
+			pairs.push({
+				r: cd.r,
+				c: cd.c,
+				r2: cd.r,
+				c2: cd.c + 1,
+				axis: "x"
+			});
+		}
+		if (cd.orient === "ns" && byKey.get(keyOf(cd.r + 1, cd.c)) === "ns") {
+			pairs.push({
+				r: cd.r,
+				c: cd.c,
+				r2: cd.r + 1,
+				c2: cd.c,
+				axis: "z"
+			});
+		}
+	}
+	return pairs;
+}
+/** チョコの川の予備候補: 軸方向に連続して開いている2〜4セルの区間。
+*  まっすぐな廊下セルだけでは戻りループのある候補が無いフロア向けに、
+*  横方向の開口があるセル(T字路・十字路)も含める。横の開口は川への
+*  出入り口になるだけで、流れに逆らえない性質は変わらない。
+*  区間の両端は軸方向の外側へも開いていること(入口と出口があること)。
+*  置けるかどうかは validateChocoRiverPlacement で別途確かめる。 */
+function findSurpriseRiverSegments(grid, cols, rows, startR, startC, farR, farC, usedCells) {
+	const segments = [];
+	if (!grid) return segments;
+	const cellAt = (r, c) => r >= 0 && r < rows && c >= 0 && c < cols && grid[r] && grid[r][c] ? grid[r][c] : null;
+	const isOpen = (r1, c1, r2, c2) => {
+		const a = cellAt(r1, c1), b = cellAt(r2, c2);
+		if (!a || !b || !a.walls || !b.walls) return false;
+		if (r2 === r1 - 1 && c2 === c1) return a.walls.N === false && b.walls.S === false;
+		if (r2 === r1 + 1 && c2 === c1) return a.walls.S === false && b.walls.N === false;
+		if (r2 === r1 && c2 === c1 - 1) return a.walls.W === false && b.walls.E === false;
+		if (r2 === r1 && c2 === c1 + 1) return a.walls.E === false && b.walls.W === false;
+		return false;
+	};
+	for (const axis of ["x", "z"]) {
+		const stepR = axis === "z" ? 1 : 0;
+		const stepC = axis === "x" ? 1 : 0;
+		for (let r = 0; r < rows; r++) {
+			for (let c = 0; c < cols; c++) {
+				for (let len = 2; len <= CHOCO_RIVER_MAX_CELLS; len++) {
+					const cells = [];
+					let ok = true;
+					for (let i = 0; i < len; i++) {
+						const rr = r + stepR * i, cc = c + stepC * i;
+						if (!cellAt(rr, cc)) {
+							ok = false;
+							break;
+						}
+						if (surpriseIsNearHotspot(rr, cc, startR, startC, farR, farC)) {
+							ok = false;
+							break;
+						}
+						if (usedCells && usedCells.has(`${rr},${cc}`)) {
+							ok = false;
+							break;
+						}
+						cells.push({
+							r: rr,
+							c: cc
+						});
+					}
+					if (!ok) continue;
+					for (let i = 0; i + 1 < len; i++) {
+						if (!isOpen(cells[i].r, cells[i].c, cells[i + 1].r, cells[i + 1].c)) {
+							ok = false;
+							break;
+						}
+					}
+					if (!ok) continue;
+					const head = cells[0], tail = cells[len - 1];
+					if (!isOpen(head.r, head.c, head.r - stepR, head.c - stepC)) continue;
+					if (!isOpen(tail.r, tail.c, tail.r + stepR, tail.c + stepC)) continue;
+					segments.push({
+						axis,
+						cells
+					});
+				}
+			}
+		}
+	}
+	return segments;
+}
+/** ステージに2かいがあるか(setupStageNFloor2 が定義されているか) */
+function surpriseHasFloor2(stageNo) {
+	return typeof window["setupStage" + stageNo + "Floor2"] === "function";
+}
+/** 大群で湧く敵の数。ステージ11以降は5体、それ以外は4体 */
+function surpriseSwarmCount(stageNo) {
+	return stageNo >= 11 ? SWARM_COUNT_LATE : SWARM_COUNT_EARLY;
+}
+/** 大群・壁ミミックの敵プール。そのステージの雑魚プールを使う(無ければ既定値) */
+function surpriseSwarmPool(stageNo) {
+	const pools = typeof window !== "undefined" ? window.STAGE_MOB_TYPE_IDX : null;
+	const pool = pools ? pools[stageNo] : null;
+	return pool && pool.length ? pool.slice() : [
+		0,
+		1,
+		2,
+		3,
+		4
+	];
+}
+/** 食べ物の雨 / お菓子の家のどちらが出るか(決定的)。
+*  1回の入場でどちらか1つまで。3分の1のフロアはどちらも出ない。
+*  既存の驚き要素5つとは別枠で、セルは usedCells で競合を避ける。 */
+function surpriseEventKindForFloor(stageNo, floorIdx) {
+	const v = (stageNo * 31 + floorIdx * 17 + 97) % 3;
+	if (v === 0) return "rain";
+	if (v === 1) return "candyHouse";
+	return null;
+}
+/** 到達できる開いたセル(スタート・最奥の近くを除く)。
+*  食べ物の雨の落とし先と、お菓子の家の予備の置き場所に使う。 */
+function findSurpriseOpenCells(grid, cols, rows, startR, startC, farR, farC) {
+	const cells = [];
+	if (!grid) return cells;
+	const reachable = surpriseReachableCells(grid, cols, rows, startR, startC);
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (!reachable.has(`${r},${c}`)) continue;
+			if (surpriseIsNearHotspot(r, c, startR, startC, farR, farC)) continue;
+			cells.push({
+				r,
+				c
+			});
+		}
+	}
+	return cells;
+}
+/** お菓子の家の魔女の敵タイプ番号。そのステージ帯の雑魚プールから
+*  一番HPが高いものを選ぶ(決定的。同点はプールの先頭側)。新規の数値は作らない。 */
+function pickCandyWitchTypeIdx(stageNo, types) {
+	if (!types || types.length === 0) return -1;
+	const pool = surpriseSwarmPool(stageNo).filter((idx) => types[idx]);
+	if (pool.length === 0) return -1;
+	let best = pool[0];
+	let bestHp = -1;
+	for (const idx of pool) {
+		const hp = types[idx] && typeof types[idx].baseHp === "number" ? types[idx].baseHp : 0;
+		if (hp > bestHp) {
+			bestHp = hp;
+			best = idx;
+		}
+	}
+	return best;
+}
+/** 食べ物の雨を落とすセル。プレイヤーのセルの近く(チェビシェフ距離
+*  FOOD_RAIN_CELL_RADIUS 以内)にある到達セルから選ぶ。近くに無ければ
+*  一番近い到達セル。cells は到達できるセルだけを渡すこと(純粋関数)。 */
+function foodRainDropCell(cells, playerR, playerC, rand) {
+	if (!cells || cells.length === 0) return null;
+	const near = cells.filter((cell) => Math.max(Math.abs(cell.r - playerR), Math.abs(cell.c - playerC)) <= FOOD_RAIN_CELL_RADIUS);
+	if (near.length > 0) return near[Math.floor(rand() * near.length)] ?? near[0];
+	let best = cells[0];
+	let bestDist = Infinity;
+	for (const cell of cells) {
+		const d = Math.max(Math.abs(cell.r - playerR), Math.abs(cell.c - playerC));
+		if (d < bestDist) {
+			bestDist = d;
+			best = cell;
+		}
+	}
+	return best;
+}
+/** 食べ物の雨をキャッチできるか(純粋関数)。水平距離が近く、
+*  高さがキャッチできる範囲まで下りていること。 */
+function foodRainCanCollect(dropX, dropY, dropZ, playerX, playerZ) {
+	if (dropY > FOOD_RAIN_COLLECT_MAX_Y || dropY < 0) return false;
+	const dx = dropX - playerX;
+	const dz = dropZ - playerZ;
+	return Math.sqrt(dx * dx + dz * dz) < FOOD_RAIN_COLLECT_DIST;
+}
+/** ワールド座標からセルを求める(placementCellFromWorld と同じ式の局所版) */
+function surpriseCellFromWorld(x, z, cols, rows) {
+	const cellConst = typeof window !== "undefined" && typeof window.CELL === "number" ? window.CELL : 4;
+	return {
+		c: Math.max(0, Math.min(cols - 1, Math.round(x / cellConst + (cols - 1) / 2))),
+		r: Math.max(0, Math.min(rows - 1, Math.round(z / cellConst + (rows - 1) / 2)))
+	};
+}
+/** チョコの川の上にいるかの判定。川の上にいれば流れる方向の単位ベクトルを返す(純粋関数)。 */
+function chocoRiverDriftAt(river, px, pz) {
+	if (px < river.minX || px > river.maxX || pz < river.minZ || pz > river.maxZ) return null;
+	return {
+		dx: river.dirX,
+		dz: river.dirZ
+	};
+}
+/** 今のフロアのチョコの川のうち、座標を含む川の流れ方向を返す(無ければ null)。 */
+function getChocoRiverDriftAt(px, pz) {
+	for (const river of chocoRivers) {
+		const drift = chocoRiverDriftAt(river, px, pz);
+		if (drift) return drift;
+	}
+	return null;
+}
+/** 移動ベクトルから上流成分を取り除く(純粋関数)。
+*  drift は流れ方向の単位ベクトル。流れに逆らう成分だけを消し、
+*  横方向と下流方向の成分はそのまま残す。ダッシュでも上流へ進めない。 */
+function chocoRiverRemoveUpstreamComponent(moveX, moveZ, drift) {
+	if (!drift) return {
+		x: moveX,
+		z: moveZ
+	};
+	const along = moveX * drift.dx + moveZ * drift.dz;
+	if (along >= 0) return {
+		x: moveX,
+		z: moveZ
+	};
+	return {
+		x: moveX - along * drift.dx,
+		z: moveZ - along * drift.dz
+	};
+}
+/** チョコの川を置いてよいか検証する(純粋関数)。
+*  cells は川のセルを軸の+方向順に並べたもの。流れの向きは入口からの
+*  BFS距離が増える向きにそろえる。川の区間を一方通行として扱った
+*  有向グラフで「入口→ゴール」「入口→川の上流端」「川の下流端→入口」
+*  がすべて成立するときだけ ok にする(詰み・取り逃し防止)。
+*  blockedEdgeKeys は壁ミミックの辺など「開いているが通れない」辺
+*  (形式 `${r},${c},E|S`)で、検証では通れないものとして扱う。 */
+function validateChocoRiverPlacement(grid, cols, rows, startR, startC, goalR, goalC, cells, axis, blockedEdgeKeys) {
+	const first = cells[0] ?? {
+		r: startR,
+		c: startC
+	};
+	const last = cells[cells.length - 1] ?? first;
+	const fail = (reason, partial) => ({
+		ok: false,
+		dirSign: 1,
+		upstream: first,
+		downstream: last,
+		startToGoal: false,
+		startToUpstream: false,
+		downstreamToStart: false,
+		downstreamToGoal: false,
+		reason,
+		...partial ?? {}
+	});
+	if (!grid || cells.length < 2) return fail("cells-too-short");
+	const inBounds = (r, c) => r >= 0 && r < rows && c >= 0 && c < cols;
+	const cellAt = (r, c) => inBounds(r, c) && grid[r] && grid[r][c] ? grid[r][c] : null;
+	const edgeKey = (r1, c1, r2, c2) => {
+		if (r2 === r1 && c2 === c1 + 1) return `${r1},${c1},E`;
+		if (r2 === r1 && c2 === c1 - 1) return `${r2},${c2},E`;
+		if (c2 === c1 && r2 === r1 + 1) return `${r1},${c1},S`;
+		if (c2 === c1 && r2 === r1 - 1) return `${r2},${c2},S`;
+		return "";
+	};
+	const isOpenEdge = (r1, c1, r2, c2) => {
+		const a = cellAt(r1, c1), b = cellAt(r2, c2);
+		if (!a || !b || !a.walls || !b.walls) return false;
+		if (blockedEdgeKeys && blockedEdgeKeys.has(edgeKey(r1, c1, r2, c2))) return false;
+		if (r2 === r1 - 1 && c2 === c1) return a.walls.N === false && b.walls.S === false;
+		if (r2 === r1 + 1 && c2 === c1) return a.walls.S === false && b.walls.N === false;
+		if (r2 === r1 && c2 === c1 - 1) return a.walls.W === false && b.walls.E === false;
+		if (r2 === r1 && c2 === c1 + 1) return a.walls.E === false && b.walls.W === false;
+		return false;
+	};
+	const dirs = [
+		{
+			dr: -1,
+			dc: 0
+		},
+		{
+			dr: 1,
+			dc: 0
+		},
+		{
+			dr: 0,
+			dc: -1
+		},
+		{
+			dr: 0,
+			dc: 1
+		}
+	];
+	// 川のセル列の形(直線・隣接・開口)を確かめる
+	for (let i = 0; i < cells.length; i++) {
+		const cell = cells[i];
+		if (!cellAt(cell.r, cell.c)) return fail("cell-out-of-bounds");
+		if (i > 0) {
+			const prev = cells[i - 1];
+			const stepOk = axis === "x" ? cell.r === prev.r && cell.c === prev.c + 1 : cell.c === prev.c && cell.r === prev.r + 1;
+			if (!stepOk) return fail("cells-not-straight");
+			if (!isOpenEdge(prev.r, prev.c, cell.r, cell.c)) return fail("cells-not-connected");
+		}
+	}
+	// 入口からのBFS距離(無向)で流れの向きを決める
+	const dist = [];
+	for (let r = 0; r < rows; r++) dist.push(new Array(cols).fill(-1));
+	if (!cellAt(startR, startC) || !cellAt(goalR, goalC)) return fail("start-or-goal-missing");
+	dist[startR][startC] = 0;
+	const queue = [{
+		r: startR,
+		c: startC
+	}];
+	while (queue.length) {
+		const cur = queue.shift();
+		for (const d of dirs) {
+			const nr = cur.r + d.dr, nc = cur.c + d.dc;
+			if (!inBounds(nr, nc) || dist[nr][nc] !== -1) continue;
+			if (!isOpenEdge(cur.r, cur.c, nr, nc)) continue;
+			dist[nr][nc] = dist[cur.r][cur.c] + 1;
+			queue.push({
+				r: nr,
+				c: nc
+			});
+		}
+	}
+	if (dist[goalR][goalC] === -1) return fail("goal-unreachable-undirected");
+	const dists = cells.map((cell) => dist[cell.r][cell.c]);
+	if (dists.some((d) => d === -1)) return fail("river-cell-unreachable");
+	let increasing = true, decreasing = true;
+	for (let i = 1; i < dists.length; i++) {
+		if (!(dists[i] > dists[i - 1])) increasing = false;
+		if (!(dists[i] < dists[i - 1])) decreasing = false;
+	}
+	if (!increasing && !decreasing) return fail("flow-not-toward-goal");
+	const dirSign = increasing ? 1 : -1;
+	const upstream = dirSign === 1 ? first : last;
+	const downstream = dirSign === 1 ? last : first;
+	// 川を一方通行として扱った有向グラフの到達判定
+	const riverSet = new Set(cells.map((cell) => `${cell.r},${cell.c}`));
+	const directedStep = (r, c, dr, dc) => {
+		const nr = r + dr, nc = c + dc;
+		if (!inBounds(nr, nc)) return false;
+		if (!isOpenEdge(r, c, nr, nc)) return false;
+		const touchesRiver = riverSet.has(`${r},${c}`) || riverSet.has(`${nr},${nc}`);
+		if (touchesRiver) {
+			const alongAxis = axis === "x" ? dr === 0 && dc !== 0 : dc === 0 && dr !== 0;
+			if (alongAxis) {
+				const stepSign = axis === "x" ? dc : dr;
+				if (stepSign !== dirSign) return false;
+			}
+		}
+		return true;
+	};
+	const directedReachable = (fromR, fromC, toR, toC) => {
+		if (fromR === toR && fromC === toC) return true;
+		const seen = new Set([`${fromR},${fromC}`]);
+		const q = [{
+			r: fromR,
+			c: fromC
+		}];
+		while (q.length) {
+			const cur = q.shift();
+			for (const d of dirs) {
+				if (!directedStep(cur.r, cur.c, d.dr, d.dc)) continue;
+				const nr = cur.r + d.dr, nc = cur.c + d.dc;
+				const key = `${nr},${nc}`;
+				if (seen.has(key)) continue;
+				if (nr === toR && nc === toC) return true;
+				seen.add(key);
+				q.push({
+					r: nr,
+					c: nc
+				});
+			}
+		}
+		return false;
+	};
+	const startToGoal = directedReachable(startR, startC, goalR, goalC);
+	const startToUpstream = directedReachable(startR, startC, upstream.r, upstream.c);
+	const downstreamToStart = directedReachable(downstream.r, downstream.c, startR, startC);
+	const downstreamToGoal = directedReachable(downstream.r, downstream.c, goalR, goalC);
+	// 2026/12/12 追加(詰み防止): 下流端だけでなく、入口から到達できる全セルが
+	// 入口へ戻れることを確かめる。下流の先にある行き止まりセル(下流端の先の
+	// 1セルだけの部屋など)は、流れで入れてしまうのに上流へ戻れず詰むため、
+	// そのような川は置かない(ステージ11・13で実測)。
+	const directedSet = (fromR, fromC, reverse) => {
+		const seen = new Set([`${fromR},${fromC}`]);
+		const q = [{
+			r: fromR,
+			c: fromC
+		}];
+		while (q.length) {
+			const cur = q.shift();
+			for (const d of dirs) {
+				if (reverse) {
+					const pr = cur.r - d.dr, pc = cur.c - d.dc;
+					if (!inBounds(pr, pc)) continue;
+					const key = `${pr},${pc}`;
+					if (seen.has(key)) continue;
+					if (!directedStep(pr, pc, d.dr, d.dc)) continue;
+					seen.add(key);
+					q.push({
+						r: pr,
+						c: pc
+					});
+				} else {
+					if (!directedStep(cur.r, cur.c, d.dr, d.dc)) continue;
+					const nr = cur.r + d.dr, nc = cur.c + d.dc;
+					const key = `${nr},${nc}`;
+					if (seen.has(key)) continue;
+					seen.add(key);
+					q.push({
+						r: nr,
+						c: nc
+					});
+				}
+			}
+		}
+		return seen;
+	};
+	const fwdSet = directedSet(startR, startC, false);
+	const returnSet = directedSet(startR, startC, true);
+	let allReturn = true;
+	for (const key of fwdSet) {
+		if (!returnSet.has(key)) {
+			allReturn = false;
+			break;
+		}
+	}
+	const ok = startToGoal && startToUpstream && downstreamToStart && downstreamToGoal && allReturn;
+	return {
+		ok,
+		dirSign,
+		upstream,
+		downstream,
+		startToGoal,
+		startToUpstream,
+		downstreamToStart,
+		downstreamToGoal,
+		reason: ok ? "ok" : !startToGoal ? "no-start-to-goal" : !startToUpstream ? "no-start-to-upstream" : !downstreamToStart ? "no-return-loop" : !allReturn ? "no-return-loop-cell" : "no-downstream-to-goal"
+	};
+}
+/** チョコの川の流れでプレイヤーを運ぶ。
+*  2026/12/07 修正: 以前は半径0.5で行き先を一括判定していたため、壁に張り付いた
+*  細い帯(壁までの距離0.4〜0.5)では流れが止まり、川沿いの抜け道になっていた。
+*  通常移動と同じ半径0.4・軸別判定にして、壁際でも流れが効くようにする。 */
+function applyChocoRiverDrift(player, drift, dt) {
+	let nx = player.position.x;
+	let nz = player.position.z;
+	const tryX = nx + drift.dx * CHOCO_RIVER_SPEED * dt;
+	if (!(typeof collidesWithWalls === "function" && collidesWithWalls(tryX, nz, .4, nx, nz)) && !(typeof checkCollision === "function" && checkCollision(tryX, nz, .5, nx, nz)) && !(typeof isFieldPositionAllowed === "function" && !isFieldPositionAllowed(tryX, nz))) {
+		nx = tryX;
+	}
+	const tryZ = nz + drift.dz * CHOCO_RIVER_SPEED * dt;
+	if (!(typeof collidesWithWalls === "function" && collidesWithWalls(nx, tryZ, .4, nx, nz)) && !(typeof checkCollision === "function" && checkCollision(nx, tryZ, .5, nx, nz)) && !(typeof isFieldPositionAllowed === "function" && !isFieldPositionAllowed(nx, tryZ))) {
+		nz = tryZ;
+	}
+	player.position.x = nx;
+	player.position.z = nz;
+}
+/** 壁ミミックの目が開いているか。nowMs は performance.now()。eyePhase はミミックごとの位相。
+*  (4000ms周期で550msだけ開く。純粋関数) */
+function wallMimicEyesOpen(nowMs, eyePhase) {
+	const t = ((nowMs + eyePhase) % WALL_MIMIC_EYE_PERIOD_MS + WALL_MIMIC_EYE_PERIOD_MS) % WALL_MIMIC_EYE_PERIOD_MS;
+	return t < WALL_MIMIC_EYE_OPEN_MS;
+}
+/** 壁ミミックの見た目(擬態)を作る。迷宮の壁と同じ作りに、ひび割れと目を足す。
+*  グリッドの壁は呼び出し側で外してある(壁のメッシュは建たない)ので、この見た目が壁の代わりになる。
+*  当たり判定は抜け道の辺を塞ぐ(倒されるまで通れない)。 */
+function spawnWallMimicDisguise(x, z, axis, edge, stageNo, floorIdx) {
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	if (!scene) return null;
+	const cell = typeof window.CELL === "number" ? window.CELL : 4;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	const wallH = typeof window.WALL_HEIGHT === "number" ? window.WALL_HEIGHT : 2.5;
+	const group = new THREE.Group();
+	group.position.set(x, 0, z);
+	// 本体は迷宮の壁と同じ作り(テーマの形＋wallMat)。チョコ壁と同じ作り方。
+	const mesh = axis === "x" ? createMazeWallSegmentMesh(wallThick, wallH, cell) : createMazeWallSegmentMesh(cell, wallH, wallThick);
+	if (mesh.geometry && mesh.geometry.type === "BoxGeometry") mesh.position.y = wallH / 2;
+	mesh.castShadow = true;
+	mesh.receiveShadow = true;
+	group.add(mesh);
+	// ひび割れ(両面にV字の細い線。壁のヒントのひとつ)
+	const crackMat = new THREE.MeshStandardMaterial({
+		color: 2757640,
+		flatShading: true,
+		roughness: 1
+	});
+	for (const side of [-1, 1]) {
+		for (const tilt of [-.5, .5]) {
+			const crack = new THREE.Mesh(new THREE.BoxGeometry(.05, .8, .09), crackMat);
+			if (axis === "x") {
+				crack.position.set(side * (wallThick / 2 + .03), 1.5, tilt * .3);
+				crack.rotation.x = tilt;
+			} else {
+				crack.position.set(tilt * .3, 1.5, side * (wallThick / 2 + .03));
+				crack.rotation.z = tilt;
+			}
+			group.add(crack);
+		}
+	}
+	// 目(両面に2つずつ。ふだんは見えない。たまにパッと開くのがヒント)
+	const eyeWhiteMat = new THREE.MeshStandardMaterial({
+		color: 0xffffff,
+		flatShading: true,
+		roughness: .4
+	});
+	const pupilMat = new THREE.MeshStandardMaterial({
+		color: 1710618,
+		flatShading: true,
+		roughness: .4
+	});
+	const eyes = [];
+	for (const side of [-1, 1]) {
+		for (const eo of [-.35, .35]) {
+			const eye = new THREE.Mesh(new THREE.SphereGeometry(.13, 10, 10), eyeWhiteMat);
+			const pupil = new THREE.Mesh(new THREE.SphereGeometry(.06, 8, 8), pupilMat);
+			if (axis === "x") {
+				eye.position.set(side * (wallThick / 2 + .08), 1.7, eo);
+				pupil.position.set(side * (wallThick / 2 + .15), 1.7, eo);
+			} else {
+				eye.position.set(eo, 1.7, side * (wallThick / 2 + .08));
+				pupil.position.set(eo, 1.7, side * (wallThick / 2 + .15));
+			}
+			eye.visible = false;
+			pupil.visible = false;
+			group.add(eye);
+			group.add(pupil);
+			eyes.push(eye, pupil);
+		}
+	}
+	// 当たり判定(抜け道の辺を塞ぐ。倒されるまで通れない)
+	const halfT = wallThick / 2;
+	const halfC = cell / 2;
+	const collider = axis === "x" ? {
+		minX: x - halfT,
+		maxX: x + halfT,
+		minZ: z - halfC,
+		maxZ: z + halfC
+	} : {
+		minX: x - halfC,
+		maxX: x + halfC,
+		minZ: z - halfT,
+		maxZ: z + halfT
+	};
+	if (typeof mazeWallColliders !== "undefined") mazeWallColliders.push(collider);
+	scene.add(group);
+	stageDecorations.push(group);
+	const rec = {
+		group,
+		eyes,
+		collider,
+		x,
+		z,
+		axis,
+		edge,
+		enemy: null,
+		popped: false,
+		defeated: false,
+		eyePhase: (stageNo * 131 + floorIdx * 57) % WALL_MIMIC_EYE_PERIOD_MS,
+		introToastShown: false
+	};
+	wallMimics.push(rec);
+	return rec;
+}
+/** 壁ミミックが飛び出す(壁が剥がれて板チョコが現れ、すぐ戦闘に)。 */
+function popWallMimic(m) {
+	m.popped = true;
+	// 壁の見た目は剥がす(メッシュを隠す。片付けは clearSurpriseElements が行う)
+	if (m.group) m.group.visible = false;
+	if (typeof SFX !== "undefined" && typeof SFX.surprisePop === "function") SFX.surprisePop();
+	if (typeof window.showToast === "function") window.showToast("かべが はがれた！ かべに化けた 板チョコだ！");
+	const before = typeof enemies !== "undefined" ? enemies.length : 0;
+	if (typeof spawnChocoBar === "function") spawnChocoBar(m.x, m.z);
+	const e = typeof enemies !== "undefined" && enemies.length > before ? enemies[enemies.length - 1] : null;
+	if (e) {
+		m.enemy = e;
+		if (typeof window.triggerEncounter === "function") window.triggerEncounter(e);
+	}
+}
+/** 落とし穴のタイルを作る。ひび割れた床(見た目のヒント)。踏むと穴が開いた見た目になる。 */
+function spawnPitfallTile(x, z, r, c) {
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	if (!scene) return null;
+	const group = new THREE.Group();
+	group.position.set(x, 0, z);
+	// ひび割れたタイル(床より少しだけ上に出す)
+	const tile = new THREE.Mesh(new THREE.BoxGeometry(2.6, .06, 2.6), new THREE.MeshStandardMaterial({
+		color: 4860948,
+		flatShading: true,
+		roughness: 1
+	}));
+	tile.position.y = .04;
+	tile.receiveShadow = true;
+	group.add(tile);
+	// ひび(ジグザグの細い線を2本)
+	const crackMat = new THREE.MeshStandardMaterial({
+		color: 1838596,
+		flatShading: true,
+		roughness: 1
+	});
+	for (const tilt of [-.6, .6]) {
+		const crack = new THREE.Mesh(new THREE.BoxGeometry(.07, .03, 1.8), crackMat);
+		crack.position.set(tilt * .4, .08, 0);
+		crack.rotation.y = tilt;
+		group.add(crack);
+	}
+	// 穴(踏んだあとに見える真っ暗な穴。ふだんは隠れている)
+	const hole = new THREE.Mesh(new THREE.BoxGeometry(2.2, .05, 2.2), new THREE.MeshStandardMaterial({
+		color: 328195,
+		flatShading: true,
+		roughness: 1
+	}));
+	hole.position.y = .06;
+	hole.visible = false;
+	group.add(hole);
+	scene.add(group);
+	stageDecorations.push(group);
+	const rec = {
+		group,
+		hole,
+		x,
+		z,
+		r,
+		c,
+		used: false,
+		hintShown: false
+	};
+	pitfalls.push(rec);
+	return rec;
+}
+/** 落とし穴を踏んだときの処理。落下アニメのあと、ふりだし(スタート地点)に戻る。
+*  落とし穴は1階だけに置かれ、1階の下には階が無いので、2かいへ上がることはない。 */
+function triggerPitfall(p) {
+	p.used = true;
+	if (p.hole) p.hole.visible = true;
+	if (typeof SFX !== "undefined" && typeof SFX.pitfallFall === "function") SFX.pitfallFall();
+	if (typeof window.showToast === "function") window.showToast("ズズズ……ゆかが 抜けた！");
+	pitfallFallState = {
+		pitfall: p,
+		t: 0,
+		phase: "dropping"
+	};
+	window.surprisePitfallFalling = true;
+}
+/** 落下のあとの遷移(ローディングを出してから実行する)。 */
+function runPitfallTransition() {
+	pitfallFallState = null;
+	window.surprisePitfallFalling = false;
+	const player = typeof window !== "undefined" ? window.player : null;
+	// 落下中に戦闘が始まっていたら、落下を中止して元の高さに戻す(戦闘を壊さないため)
+	if (typeof battleState !== "undefined" && battleState) {
+		if (player) player.position.y = 0;
+		if (typeof window.hideTransitionLoading === "function") window.hideTransitionLoading();
+		return;
+	}
+	// 落とし穴は1階だけに置かれ、1階の下には階が無い。落ちたらふりだし
+	// (スタート地点)に戻される(HPダメージは無し。進み具合が戻るだけ)。
+	// 2026/12/07 修正: 以前は2かいがあるステージで setupStageNFloor2 を呼んでいて、
+	// 穴に落ちると階段と同じく2かいへ上がってしまっていた(実機報告)。
+	if (player) {
+		player.position.set(cellToWorldX(surpriseStartC), 0, cellToWorldZ(surpriseStartR));
+		const followers = typeof window !== "undefined" ? window.fieldPartyModels || [] : [];
+		followers.forEach((m, i) => {
+			if (m) m.position.set(cellToWorldX(surpriseStartC), 0, cellToWorldZ(surpriseStartR) + 1.3 * (i + 1));
+		});
+	}
+	// 落ちたごほうびの宝箱は、従来どおり2かいがあるステージだけに出す
+	// (着地点が2かいからスタート地点へ変わるだけで、出現範囲は変えない)。
+	const stageNo = typeof currentStageNo === "number" ? currentStageNo : 1;
+	if (surpriseHasFloor2(stageNo)) spawnPitfallTreasure();
+	if (typeof window.showToast === "function") window.showToast("ふりだしに もどされた！");
+	if (typeof window.hideTransitionLoading === "function") window.hideTransitionLoading();
+}
+/** 落とし穴でふりだしに戻されたあと、着地点の近くに宝箱を1つ置く(落ちたごほうび)。
+*  壁に重ならず、既存の宝箱とも重ならない場所を探す。開封済みなら出さない。 */
+function spawnPitfallTreasure() {
+	const player = typeof window !== "undefined" ? window.player : null;
+	if (!player) return;
+	const stageNo = typeof currentStageNo === "number" ? currentStageNo : 1;
+	const id = `stage${stageNo}-pitfall-treasure`;
+	// 2026/12/03 修正(小バグM6): 置ける場所が無いと無音で出なかった。最後に着地点そのもの
+	// (プレイヤーが立っている場所=必ず歩ける)を試し、それでもダメなら警告を出す。
+	const offsets = [
+		[2.5, 0],
+		[0, 2.5],
+		[-2.5, 0],
+		[0, -2.5],
+		[3.5, 0],
+		[0, 3.5],
+		[0, 0]
+	];
+	for (const [ox, oz] of offsets) {
+		const x = player.position.x + ox;
+		const z = player.position.z + oz;
+		if (typeof collidesWithWalls === "function" && collidesWithWalls(x, z, .6)) continue;
+		if (typeof isFieldPositionAllowed === "function" && !isFieldPositionAllowed(x, z)) continue;
+		let nearChest = false;
+		if (typeof chests !== "undefined") {
+			for (const ch of chests) {
+				if (Math.hypot(ch.mesh.position.x - x, ch.mesh.position.z - z) < 1.5) {
+					nearChest = true;
+					break;
+				}
+			}
+		}
+		if (nearChest) continue;
+		if (typeof spawnChest === "function") spawnChest(x, z, false, id);
+		return;
+	}
+	console.warn(`[pitfall] 宝箱を置ける場所が無かった（ステージ${stageNo}）。`);
+}
+/** チョコの川を作る。流れるチョコの床。(cx, cz) は川全体の中心。
+*  dirSign は流れる向き(1/-1)。cellCount は川の長さ(セル数、2〜4)。
+*  2026/12/04 変更: 長さを可変にし、見た目も作り込んだ(川底・岸・筋の増量・
+*  絞りチョコの渦・泡・カカオのかけら)。装飾の配置はすべて添字からの
+*  決定的な計算で、乱数は使わない(配置のシードをずらさないため)。
+*  流される範囲(矩形)は川面の広がりそのままで、歩行判定には関与しない。 */
+function spawnChocoRiver(cx, cz, axis, dirSign, cellCount = 2, cells = []) {
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	if (!scene) return null;
+	const cell = typeof window.CELL === "number" ? window.CELL : 4;
+	const len = cell * cellCount;
+	const group = new THREE.Group();
+	group.position.set(cx, 0, cz);
+	const alongX = axis === "x";
+	// 寸法ヘルパー: along=流れ方向の長さ、cross=川幅方向の長さ
+	const box = (along, h, cross) => new THREE.BoxGeometry(alongX ? along : cross, h, alongX ? cross : along);
+	const place = (mesh, alongPos, y, crossPos) => {
+		if (alongX) mesh.position.set(alongPos, y, crossPos);
+		else mesh.position.set(crossPos, y, alongPos);
+	};
+	// 川底(川面より一回り大きい濃いチョコ。岸の下地にもなる)
+	const bed = new THREE.Mesh(box(len + .4, .04, CHOCO_RIVER_WIDTH + .5), new THREE.MeshStandardMaterial({
+		color: 4203535,
+		flatShading: true,
+		roughness: .6
+	}));
+	place(bed, 0, .025, 0);
+	bed.receiveShadow = true;
+	group.add(bed);
+	// 川面(つやつやのミルクチョコ)
+	const strip = new THREE.Mesh(box(len, .06, CHOCO_RIVER_WIDTH), new THREE.MeshStandardMaterial({
+		color: 7029286,
+		flatShading: true,
+		roughness: .25
+	}));
+	place(strip, 0, .05, 0);
+	strip.receiveShadow = true;
+	group.add(strip);
+	// 岸(両側の少し盛り上がった縁。川らしさを出す土手)
+	const bankMat = new THREE.MeshStandardMaterial({
+		color: 5518106,
+		flatShading: true,
+		roughness: .55
+	});
+	for (const side of [-1, 1]) {
+		const bank = new THREE.Mesh(box(len + .2, .13, .34), bankMat);
+		place(bank, 0, .075, side * (CHOCO_RIVER_WIDTH / 2 - .08));
+		bank.castShadow = true;
+		bank.receiveShadow = true;
+		group.add(bank);
+	}
+	// 流れる筋(明るいチョコの帯。長さに応じて本数を増やす)
+	const stripeMat = new THREE.MeshStandardMaterial({
+		color: 0x9a6a3f,
+		flatShading: true,
+		roughness: .4
+	});
+	const stripes = [];
+	const stripeBase = [];
+	const stripeCount = Math.max(3, cellCount * 2 - 1);
+	for (let i = 0; i < stripeCount; i++) {
+		const stripe = new THREE.Mesh(box(.42 + i % 3 * .12, .03, CHOCO_RIVER_WIDTH * .62), stripeMat);
+		const base = -len / 2 + (i + .5) * (len / stripeCount);
+		stripeBase.push(base);
+		place(stripe, base, .095, 0);
+		group.add(stripe);
+		stripes.push(stripe);
+	}
+	// 絞りチョコの渦(流れの途中にぽこっと盛り上がった飾り)
+	const swirlMat = new THREE.MeshStandardMaterial({
+		color: 8014372,
+		flatShading: true,
+		roughness: .35
+	});
+	const swirlCount = Math.max(1, Math.floor(cellCount / 2));
+	for (let i = 0; i < swirlCount; i++) {
+		const swirl = new THREE.Mesh(new THREE.ConeGeometry(.3, .34, 10), swirlMat);
+		place(swirl, -len / 2 + (i + .5) * (len / swirlCount), .25, i % 2 === 0 ? -.55 : .55);
+		swirl.castShadow = true;
+		group.add(swirl);
+	}
+	// 泡(小さなキャラメル色の丸み。更新側で流れに合わせて上下する)
+	const bubbleMat = new THREE.MeshStandardMaterial({
+		color: 0xd9a860,
+		flatShading: true,
+		roughness: .3
+	});
+	const bubbles = [];
+	const bubbleCount = cellCount * 2;
+	for (let i = 0; i < bubbleCount; i++) {
+		const bubble = new THREE.Mesh(new THREE.SphereGeometry(.07 + i % 3 * .025, 8, 8), bubbleMat);
+		const alongPos = -len / 2 + i * .618 % 1 * len + len / bubbleCount * .5;
+		const crossPos = (i * 37 % 10 / 10 - .5) * (CHOCO_RIVER_WIDTH - 1.1);
+		place(bubble, alongPos, .1, crossPos);
+		group.add(bubble);
+		bubbles.push({
+			mesh: bubble,
+			baseY: .1,
+			phase: i * 1.37
+		});
+	}
+	// カカオのかけら(川面に浮かぶ濃い欠片)
+	const chunkMat = new THREE.MeshStandardMaterial({
+		color: 3808781,
+		flatShading: true,
+		roughness: .5
+	});
+	for (let i = 0; i < cellCount - 1; i++) {
+		const chunk = new THREE.Mesh(new THREE.BoxGeometry(.34, .09, .26), chunkMat);
+		place(chunk, -len / 2 + (i + 1) * (len / cellCount), .11, i % 2 === 0 ? .8 : -.8);
+		chunk.rotation.y = i * .7 + .3;
+		chunk.castShadow = true;
+		group.add(chunk);
+	}
+	scene.add(group);
+	stageDecorations.push(group);
+	const halfLen = len / 2;
+	const halfW = CHOCO_RIVER_WIDTH / 2 + .25;
+	const rec = {
+		group,
+		stripes,
+		stripeBase,
+		bubbles,
+		len,
+		flowT: 0,
+		x: cx,
+		z: cz,
+		axis,
+		dirX: axis === "x" ? dirSign : 0,
+		dirZ: axis === "z" ? dirSign : 0,
+		minX: axis === "x" ? cx - halfLen : cx - halfW,
+		maxX: axis === "x" ? cx + halfLen : cx + halfW,
+		minZ: axis === "z" ? cz - halfLen : cz - halfW,
+		maxZ: axis === "z" ? cz + halfLen : cz + halfW,
+		cells: cells.slice(),
+		hintShown: false
+	};
+	chocoRivers.push(rec);
+	return rec;
+}
+/** 敵の大群を湧かせる。プレイヤーのまわりに弱い敵を出し、一番近い敵とすぐ戦闘に入る。
+*  残った敵は通常の速さで追ってくる(逃げられる)。 */
+function triggerSwarmZone(zone) {
+	zone.used = true;
+	const stageNo = typeof currentStageNo === "number" ? currentStageNo : 1;
+	const count = surpriseSwarmCount(stageNo);
+	const pool = surpriseSwarmPool(stageNo);
+	const player = typeof window !== "undefined" ? window.player : null;
+	if (!player) return;
+	if (typeof SFX !== "undefined" && typeof SFX.encounterJingle === "function") SFX.encounterJingle();
+	if (typeof window.showToast === "function") window.showToast("まわりから いっきに あらわれた！ かこまれた！");
+	const before = typeof enemies !== "undefined" ? enemies.length : 0;
+	let placed = 0;
+	let guard = 0;
+	while (placed < count && guard < 40) {
+		guard++;
+		const ang = Math.random() * Math.PI * 2;
+		const rad = 2.6 + Math.random() * 1.4;
+		const x = player.position.x + Math.cos(ang) * rad;
+		const z = player.position.z + Math.sin(ang) * rad;
+		if (typeof collidesWithWalls === "function" && collidesWithWalls(x, z, .65)) continue;
+		if (typeof isFieldPositionAllowed === "function" && !isFieldPositionAllowed(x, z)) continue;
+		if (typeof spawnEnemy === "function") spawnEnemy(x, z, pool);
+		placed++;
+	}
+	// 一番近い敵とすぐ戦闘に入る
+	let nearest = null;
+	let nearestD = Infinity;
+	if (typeof enemies !== "undefined") {
+		for (let i = before; i < enemies.length; i++) {
+			const e = enemies[i];
+			const d = Math.hypot(e.mesh.position.x - player.position.x, e.mesh.position.z - player.position.z);
+			if (d < nearestD) {
+				nearestD = d;
+				nearest = e;
+			}
+		}
+	}
+	if (nearest && typeof window.triggerEncounter === "function") window.triggerEncounter(nearest);
+}
+/** 偽の出口の見た目に、わずかな違いを付ける(本物と見分けるヒント)。
+*  ボスの門: 扉が紫がかった金色・看板の玉が紫・上の梁が少し傾いている。
+*  階段: 矢印が紫・片方の手すりが少しずれている。門全体も少しだけ傾けて置く。 */
+function applyFakeExitTell(gate, kind) {
+	if (!gate || typeof gate.traverse !== "function") return;
+	let railTilted = false;
+	gate.traverse((child) => {
+		if (!child || !child.geometry || !child.material || !child.material.color) return;
+		const params = child.geometry.parameters || {};
+		const hex = typeof child.material.color.getHex === "function" ? child.material.color.getHex() : -1;
+		if (kind === "boss") {
+			if (hex === 0xd49b38) child.material.color.setHex(FAKE_EXIT_DOOR_COLOR);
+			if (hex === 0xffe45e) child.material.color.setHex(FAKE_EXIT_SIGN_COLOR);
+			if (params.width === 3.2 && params.height === .65) child.rotation.z = .05;
+		} else {
+			if (hex === 7327999) child.material.color.setHex(FAKE_EXIT_SIGN_COLOR);
+			if (!railTilted && params.width === .12 && params.height === .1) {
+				child.rotation.x = (child.rotation.x || 0) + .08;
+				railTilted = true;
+			}
+		}
+	});
+}
+/** 偽の出口を作る。本物のゲートと同じ形で、わずかな違いだけ付ける。 */
+function spawnFakeExit(x, z, kind, r = 0, c = 0) {
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	if (!scene) return null;
+	const mesh = kind === "stairs" ? buildStairsGate() : buildBossGate("boss");
+	applyFakeExitTell(mesh, kind);
+	mesh.position.set(x, 0, z);
+	// 門全体も少しだけ傾けて置く(本物と見分けるヒントのひとつ)
+	mesh.rotation.y = .06;
+	scene.add(mesh);
+	stageDecorations.push(mesh);
+	// 2026/12/11 修正(配置重なり): 置いたセルを記録する。従来は r/c が 0,0 のままで、
+	// beginMazePlacement の台帳取り込みが偽の出口のセルを確保できず、他の配置物が
+	// 同じセルへ重なって置かれる余地があった。
+	const rec = {
+		group: mesh,
+		mesh,
+		x,
+		z,
+		r,
+		c,
+		kind,
+		used: false,
+		promptOpen: false,
+		promptAnswered: false
+	};
+	fakeExits.push(rec);
+	return rec;
+}
+/** 偽の出口に入ったときの処理。スタート地点に戻される。偽の出口は消える(一度きり)。 */
+function triggerFakeExit(f) {
+	f.used = true;
+	if (typeof SFX !== "undefined" && typeof SFX.surprisePop === "function") SFX.surprisePop();
+	const player = typeof window !== "undefined" ? window.player : null;
+	if (player) {
+		player.position.set(cellToWorldX(surpriseStartC), 0, cellToWorldZ(surpriseStartR));
+		const followers = typeof window !== "undefined" ? window.fieldPartyModels || [] : [];
+		followers.forEach((m, i) => {
+			if (m) m.position.set(cellToWorldX(surpriseStartC), 0, cellToWorldZ(surpriseStartR) + 1.3 * (i + 1));
+		});
+	}
+	if (f.mesh) {
+		if (window.scene) window.scene.remove(f.mesh);
+		if (typeof disposeStageGeometry === "function") disposeStageGeometry(f.mesh);
+		if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== f.mesh);
+	}
+	if (typeof window.showToast === "function") window.showToast("……あれ？ さっきの場所に もどってきた！ 偽の出口だったみたい！");
+}
+/** 食べ物の雨の拾い物メッシュ(栄養の色の丸い食べ物) */
+function buildFoodRainDropMesh(color) {
+	const group = new THREE.Group();
+	const ball = new THREE.Mesh(new THREE.SphereGeometry(.24, 10, 8), new THREE.MeshStandardMaterial({
+		color,
+		roughness: .6
+	}));
+	group.add(ball);
+	const cap = new THREE.Mesh(new THREE.BoxGeometry(.2, .2, .2), new THREE.MeshStandardMaterial({
+		color: 0xfff2c0,
+		roughness: .5
+	}));
+	cap.position.y = .3;
+	group.add(cap);
+	return group;
+}
+/** 食べ物の雨を1個落とす。落とし先は到達できるセルだけ(foodRain.cells)。 */
+function spawnFoodRainDrop(player) {
+	if (!foodRain || !player) return;
+	const pc = surpriseCellFromWorld(player.position.x, player.position.z, foodRain.cols, foodRain.rows);
+	const cell = foodRainDropCell(foodRain.cells, pc.r, pc.c, Math.random);
+	if (!cell) return;
+	const nutrientIdx = Math.floor(Math.random() * SURPRISE_NUTRIENTS.length);
+	const nutrient = SURPRISE_NUTRIENTS[nutrientIdx];
+	const x = cellToWorldX(cell.c) + (Math.random() - .5) * 2.4;
+	const z = cellToWorldZ(cell.r) + (Math.random() - .5) * 2.4;
+	const mesh = buildFoodRainDropMesh(FOOD_RAIN_COLORS[nutrientIdx]);
+	mesh.position.set(x, FOOD_RAIN_START_Y, z);
+	if (window.scene) window.scene.add(mesh);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(mesh);
+	foodRain.drops.push({
+		mesh,
+		x,
+		y: FOOD_RAIN_START_Y,
+		z,
+		nutrient
+	});
+	foodRain.spawned++;
+}
+function removeFoodRainDrop(index) {
+	if (!foodRain) return;
+	const drop = foodRain.drops[index];
+	if (!drop) return;
+	if (window.scene && drop.mesh) window.scene.remove(drop.mesh);
+	if (drop.mesh && typeof disposeStageGeometry === "function") disposeStageGeometry(drop.mesh);
+	if (drop.mesh && typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== drop.mesh);
+	foodRain.drops.splice(index, 1);
+}
+/** 栄養を胃袋に入れてトーストで知らせる(食べ物の雨・お菓子の家共通) */
+function grantSurpriseNutrient(nutrient, leadText) {
+	if (typeof addNutrient === "function") addNutrient(nutrient);
+	const name = typeof window.getNutritionDisplayName === "function" ? window.getNutritionDisplayName(nutrient) : nutrient;
+	if (typeof window.showToast === "function") window.showToast(`${leadText}「${name}」が胃袋に入ったよ。`);
+	if (typeof SFX !== "undefined" && typeof SFX.chest === "function") SFX.chest();
+}
+/** お菓子の家を置く(壁4面とクリームの屋根。食べると壁が1面ずつ消える) */
+function spawnCandyHouse(x, z, r, c, stageNo) {
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	if (!scene) return null;
+	const group = new THREE.Group();
+	group.position.set(x, 0, z);
+	const wallMat = new THREE.MeshStandardMaterial({
+		color: 0xff9db1,
+		roughness: .7
+	});
+	const creamMat = new THREE.MeshStandardMaterial({
+		color: 0xfff2c0,
+		roughness: .6
+	});
+	const floor = new THREE.Mesh(new THREE.BoxGeometry(1.9, .12, 1.9), creamMat);
+	floor.position.y = .06;
+	group.add(floor);
+	const mkWall = (w, d, px, pz) => {
+		const m = new THREE.Mesh(new THREE.BoxGeometry(w, 1.1, d), wallMat);
+		m.position.set(px, .65, pz);
+		group.add(m);
+		return m;
+	};
+	const wallF = mkWall(1.9, .12, 0, .9);
+	const wallB = mkWall(1.9, .12, 0, -.9);
+	const wallL = mkWall(.12, 1.7, -.9, 0);
+	const wallR = mkWall(.12, 1.7, .9, 0);
+	const door = new THREE.Mesh(new THREE.BoxGeometry(.45, .7, .06), new THREE.MeshStandardMaterial({
+		color: 9067067,
+		roughness: .8
+	}));
+	door.position.set(0, -.2, .09);
+	wallF.add(door);
+	const roof = new THREE.Mesh(new THREE.ConeGeometry(1.55, .85, 4), creamMat);
+	roof.position.y = 1.65;
+	roof.rotation.y = Math.PI / 4;
+	group.add(roof);
+	const marker = new THREE.Mesh(new THREE.SphereGeometry(.16, 8, 8), new THREE.MeshBasicMaterial({ color: 0xff5b75 }));
+	marker.position.y = 2.4;
+	group.add(marker);
+	scene.add(group);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(group);
+	const rec = {
+		group,
+		walls: [
+			wallF,
+			wallL,
+			wallR,
+			wallB
+		],
+		x,
+		z,
+		r,
+		c,
+		stageNo,
+		bites: 0,
+		done: false,
+		promptOpen: false,
+		promptAnswered: false
+	};
+	candyHouses.push(rec);
+	return rec;
+}
+/** お菓子の家の魔女戦を始める。道中イベント戦と同じ扱い(isEventBattle で逃走不可)。
+*  魔女はそのステージ帯の雑魚プールから選ぶため、捕獲は通常敵と同じ扱い。 */
+function startCandyWitchBattle(house) {
+	const types = typeof ENEMY_TYPES !== "undefined" ? ENEMY_TYPES : (typeof window !== "undefined" ? window.ENEMY_TYPES : null) || [];
+	const idx = pickCandyWitchTypeIdx(house.stageNo, types);
+	const type = idx >= 0 ? types[idx] : null;
+	if (!type) {
+		if (typeof window.showToast === "function") window.showToast("魔女は いなかったみたい……");
+		return;
+	}
+	const hp = typeof window.scaleEnemyHp === "function" ? window.scaleEnemyHp(type.baseHp, house.stageNo) : type.baseHp;
+	const enemy = {
+		type,
+		hp,
+		maxHp: hp,
+		alive: true,
+		isBoss: false,
+		mesh: null,
+		eventGroupSize: 1,
+		isEventBattle: true,
+		atkDebuffMult: 1,
+		atkDebuffTurns: 0,
+		bound: false
+	};
+	const begin = () => {
+		if (typeof actuallyStartBattle === "function") actuallyStartBattle(enemy);
+	};
+	if (typeof window.beginBattleWithLoading === "function") window.beginBattleWithLoading(begin);
+	else begin();
+}
+/** お菓子の家の壁を1回食べる。3回目で魔女戦になる。
+*  2026/12/11 変更(ユーザー決定): 食べられない理由は栄養が満ちている状態にそろえる。
+*  栄養総攻撃で消費すれば島へ戻らなくてもまた食べられる。入り直しでも回復する。 */
+function eatCandyHouseWall(house) {
+	if (house.done) return;
+	if (typeof window.isNutrientBufferFull === "function" && window.isNutrientBufferFull()) {
+		house.promptAnswered = true;
+		if (typeof window.showToast === "function") {
+			window.showToast("栄養がいっぱい……栄養総攻撃で消費すると また食べられる（食べなくても先へ進めるよ）");
+		}
+		return;
+	}
+	house.bites++;
+	const nutrient = SURPRISE_NUTRIENTS[Math.floor(Math.random() * SURPRISE_NUTRIENTS.length)];
+	grantSurpriseNutrient(nutrient, "お菓子の壁を食べた！");
+	const wall = house.walls[house.bites - 1];
+	if (wall) wall.visible = false;
+	if (house.group && house.group.scale && typeof house.group.scale.multiplyScalar === "function") house.group.scale.multiplyScalar(.88);
+	house.promptAnswered = true;
+	if (house.bites >= CANDY_HOUSE_MAX_BITES) {
+		house.done = true;
+		if (typeof SFX !== "undefined" && typeof SFX.surprisePop === "function") SFX.surprisePop();
+		if (typeof window.showToast === "function") window.showToast("お菓子の家から 魔女が あらわれた！");
+		if (window.scene && house.group) window.scene.remove(house.group);
+		if (house.group && typeof disposeStageGeometry === "function") disposeStageGeometry(house.group);
+		if (house.group && typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== house.group);
+		startCandyWitchBattle(house);
+	} else if (house.bites === CANDY_HOUSE_MAX_BITES - 1) {
+		if (typeof window.showToast === "function") window.showToast("家の中から 怒った声が聞こえる……！");
+	}
+}
+/** 今のフロアに驚き要素5つを置く。resetExploration() から呼ぶ。
+*  対象外のステージ・候補が無いフロアでは何もしない。 */
+function spawnSurpriseElementsForStage(grid, startR = 0, startC = 0, stageLabel = "", hotspots = []) {
+	clearSurpriseElements();
+	const stageNo = typeof currentStageNo === "number" ? currentStageNo : 1;
+	if (SURPRISE_STAGES.indexOf(stageNo) < 0) return;
+	if (!grid) return;
+	if (typeof isCurrentVillage !== "undefined" && isCurrentVillage) return;
+	const floorIdx = surpriseFloorIdxFromLabel(stageLabel);
+	surpriseStartR = startR;
+	surpriseStartC = startC;
+	const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 15;
+	const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 15;
+	const far = typeof findFarthestCell === "function" ? findFarthestCell(grid, cols, rows, startR, startC) : null;
+	const farR = far ? far.r : rows - 1;
+	const farC = far ? far.c : cols - 1;
+	// 2026/12/11 修正(配置重なり): ゴール(ボス門/階段)と固定宝箱のセルは、
+	// ブレイド前の最奥セルで決まるため、ブレイド後の最奥(far)とずれることがある。
+	// ずれた場合に偽の出口・大群・お菓子の家が門や固定宝箱のセルへ重なっていた
+	// (実測: ステージ7・2階で偽の出口がボス門セル、大群が固定宝箱セルと一致)。
+	// ステージ側が渡す実ゴール/固定宝箱セル(hotspots)の近くも候補から外す。
+	const hotspotList = Array.isArray(hotspots) ? hotspots : [];
+	const nearHotspot = (r, c) => hotspotList.some((h) => Math.max(Math.abs(r - h.r), Math.abs(c - h.c)) < 2);
+	const edgeNearHotspot = (r, c, dir) => nearHotspot(r, c) || (dir === "E" ? nearHotspot(r, c + 1) : nearHotspot(r + 1, c));
+	const usedCells = new Set();
+	// 壁ミミックの辺は倒すまで通れないため、川の配置検証では塞がれた辺として扱う
+	const mimicBlockedEdges = new Set();
+	// 1 壁ミミック(壁の辺を1つ選び、グリッドの壁を外して抜け道にする)
+	const walledEdges = findSurpriseWalledEdges(grid, cols, rows, startR, startC, farR, farC).filter((e) => !edgeNearHotspot(e.r, e.c, e.dir));
+	const wallPick = surprisePick(walledEdges, stageNo, floorIdx, 3);
+	if (wallPick) {
+		const a = grid[wallPick.r][wallPick.c];
+		if (wallPick.dir === "E") {
+			a.walls.E = false;
+			grid[wallPick.r][wallPick.c + 1].walls.W = false;
+		} else {
+			a.walls.S = false;
+			grid[wallPick.r + 1][wallPick.c].walls.N = false;
+		}
+		mimicBlockedEdges.add(`${wallPick.r},${wallPick.c},${wallPick.dir}`);
+		const pos = movingChocoWallEdgePosition(wallPick.r, wallPick.c, wallPick.dir);
+		spawnWallMimicDisguise(pos.x, pos.z, pos.axis, wallPick, stageNo, floorIdx);
+	}
+	// 2 落とし穴(1階だけ。落ちるとふりだしに戻される)
+	if (floorIdx === 0) {
+		const corridorCells = findSurpriseCorridorCells(grid, cols, rows, startR, startC, farR, farC).filter((cd) => !usedCells.has(`${cd.r},${cd.c}`) && !nearHotspot(cd.r, cd.c));
+		const pitPick = surprisePick(corridorCells, stageNo, floorIdx, 11);
+		if (pitPick) {
+			usedCells.add(`${pitPick.r},${pitPick.c}`);
+			spawnPitfallTile(cellToWorldX(pitPick.c), cellToWorldZ(pitPick.r), pitPick.r, pitPick.c);
+		}
+	}
+	// 3 チョコの川(直線廊下。種の2マスから、同じ向きの廊下が続く限り
+	//    最大 CHOCO_RIVER_MAX_CELLS マスまで広げる。2026/12/04 変更)
+	// 2026/12/09 変更: 流れに逆らえなくなったため、配置前に
+	// validateChocoRiverPlacement で「流れが入口→ゴール向き」かつ
+	// 「下流端から入口へ戻るループがある」ことを確かめる。成立しない
+	// 候補は別の候補を選び、どれも成立しなければ川を置かない。
+	const riverCorridors = findSurpriseRiverCorridors(grid, cols, rows, startR, startC, farR, farC).filter((rc) => !usedCells.has(`${rc.r},${rc.c}`) && !usedCells.has(`${rc.r2},${rc.c2}`) && !nearHotspot(rc.r, rc.c) && !nearHotspot(rc.r2, rc.c2));
+	{
+		// 広げられる先は「まっすぐな廊下のセル(同じ向き)」だけ。廊下セルは
+		// スタート・最奥の近くを既に除いてあるので、進行の要所には広がらない。
+		// 落とし穴など先に置いた要素のセル(usedCells)にも広げない。
+		const corridorOrient = new Map(findSurpriseCorridorCells(grid, cols, rows, startR, startC, farR, farC).filter((cd) => !nearHotspot(cd.r, cd.c)).map((cd) => [`${cd.r},${cd.c}`, cd.orient]));
+		const expandRiverCells = (seed) => {
+			const wantOrient = seed.axis === "x" ? "ew" : "ns";
+			const stepR = seed.axis === "z" ? 1 : 0;
+			const stepC = seed.axis === "x" ? 1 : 0;
+			let headR = seed.r, headC = seed.c;
+			let tailR = seed.r2, tailC = seed.c2;
+			let cellCount = 2;
+			while (cellCount < CHOCO_RIVER_MAX_CELLS) {
+				const nr = headR - stepR, nc = headC - stepC;
+				if (corridorOrient.get(`${nr},${nc}`) !== wantOrient || usedCells.has(`${nr},${nc}`)) break;
+				headR = nr;
+				headC = nc;
+				cellCount++;
+			}
+			while (cellCount < CHOCO_RIVER_MAX_CELLS) {
+				const nr = tailR + stepR, nc = tailC + stepC;
+				if (corridorOrient.get(`${nr},${nc}`) !== wantOrient || usedCells.has(`${nr},${nc}`)) break;
+				tailR = nr;
+				tailC = nc;
+				cellCount++;
+			}
+			const cells = [];
+			for (let i = 0; i < cellCount; i++) cells.push({
+				r: headR + stepR * i,
+				c: headC + stepC * i
+			});
+			return cells;
+		};
+		// 決定的な候補順(従来の surprisePick の位置から回す)。3マス以上に
+		// 広がる成立候補を優先し、無ければ2マスの成立候補を使う。
+		const startIdx = riverCorridors.length > 0 ? (stageNo * 31 + floorIdx * 17 + 23) % riverCorridors.length : 0;
+		let chosen = null;
+		let fallback = null;
+		for (let i = 0; i < riverCorridors.length && !chosen; i++) {
+			const seed = riverCorridors[(startIdx + i) % riverCorridors.length];
+			const expanded = expandRiverCells(seed);
+			const variants = expanded.length > 2 ? [expanded, [{
+				r: seed.r,
+				c: seed.c
+			}, {
+				r: seed.r2,
+				c: seed.c2
+			}]] : [expanded];
+			for (const cells of variants) {
+				const check = validateChocoRiverPlacement(grid, cols, rows, startR, startC, farR, farC, cells, seed.axis, mimicBlockedEdges);
+				if (!check.ok) continue;
+				// ベルトと逆向きに重なる川は置かない(逆流防止。向きが同じ重なりは可)
+				if (chocoRiverConflictsBelt(cells, seed.axis, check.dirSign, chocoRiverBeltDirs)) continue;
+				if (cells.length >= 3) {
+					chosen = {
+						axis: seed.axis,
+						cells,
+						check
+					};
+					break;
+				}
+				if (!fallback) fallback = {
+					axis: seed.axis,
+					cells,
+					check
+				};
+			}
+		}
+		// まっすぐな廊下の候補がどれも成立しないフロアでは、横の開口がある
+		// セルを含む区間も候補にする(戻りループのある区間を拾うため)。
+		if (!chosen && !fallback) {
+			const segments = findSurpriseRiverSegments(grid, cols, rows, startR, startC, farR, farC, usedCells).filter((seg) => !seg.cells.some((cell) => nearHotspot(cell.r, cell.c)));
+			if (segments.length > 0) {
+				const segStartIdx = (stageNo * 31 + floorIdx * 17 + 23) % segments.length;
+				for (let i = 0; i < segments.length && !chosen; i++) {
+					const seg = segments[(segStartIdx + i) % segments.length];
+					const check = validateChocoRiverPlacement(grid, cols, rows, startR, startC, farR, farC, seg.cells, seg.axis, mimicBlockedEdges);
+					if (!check.ok) continue;
+					if (chocoRiverConflictsBelt(seg.cells, seg.axis, check.dirSign, chocoRiverBeltDirs)) continue;
+					if (seg.cells.length >= 3) chosen = {
+						axis: seg.axis,
+						cells: seg.cells,
+						check
+					};
+					else if (!fallback) fallback = {
+						axis: seg.axis,
+						cells: seg.cells,
+						check
+					};
+				}
+			}
+		}
+		const riverChoice = chosen ?? fallback;
+		if (riverChoice) {
+			const cells = riverChoice.cells;
+			for (const cell of cells) usedCells.add(`${cell.r},${cell.c}`);
+			const head = cells[0], tail = cells[cells.length - 1];
+			const cx = (cellToWorldX(head.c) + cellToWorldX(tail.c)) / 2;
+			const cz = (cellToWorldZ(head.r) + cellToWorldZ(tail.r)) / 2;
+			const orderedCells = riverChoice.check.dirSign === 1 ? cells : cells.slice().reverse();
+			spawnChocoRiver(cx, cz, riverChoice.axis, riverChoice.check.dirSign, cells.length, orderedCells);
+		}
+	}
+	// 4 敵の大群(行き止まり)
+	const deadEnds = findSurpriseDeadEnds(grid, cols, rows, startR, startC, farR, farC).filter((d) => !usedCells.has(`${d.r},${d.c}`) && !nearHotspot(d.r, d.c));
+	const swarmPick = surprisePick(deadEnds, stageNo, floorIdx, 41);
+	if (swarmPick) {
+		usedCells.add(`${swarmPick.r},${swarmPick.c}`);
+		swarmZones.push({
+			x: cellToWorldX(swarmPick.c),
+			z: cellToWorldZ(swarmPick.r),
+			r: swarmPick.r,
+			c: swarmPick.c,
+			used: false
+		});
+	}
+	// 5 偽の出口(行き止まり。大群と別の場所)
+	const fakePick = surprisePick(deadEnds.filter((d) => !usedCells.has(`${d.r},${d.c}`)), stageNo, floorIdx, 59);
+	if (fakePick) {
+		usedCells.add(`${fakePick.r},${fakePick.c}`);
+		const hasFloor2 = surpriseHasFloor2(stageNo);
+		const kind = hasFloor2 && floorIdx === 0 ? "stairs" : "boss";
+		spawnFakeExit(cellToWorldX(fakePick.c), cellToWorldZ(fakePick.r), kind, fakePick.r, fakePick.c);
+	}
+	// 6・7 食べ物の雨 / お菓子の家(2026/12/10 追加)。1回の入場でどちらか
+	// 1つまでを決定的に選び、既存の5つとは usedCells で場所を競合させない。
+	const eventKind = surpriseEventKindForFloor(stageNo, floorIdx);
+	if (eventKind === "rain") {
+		const cells = findSurpriseOpenCells(grid, cols, rows, startR, startC, farR, farC).filter((cell) => !usedCells.has(`${cell.r},${cell.c}`) && !nearHotspot(cell.r, cell.c));
+		if (cells.length > 0) {
+			foodRain = {
+				active: true,
+				started: false,
+				elapsed: 0,
+				spawnTimer: 0,
+				spawned: 0,
+				collected: 0,
+				endToastShown: false,
+				drops: [],
+				cells,
+				cols,
+				rows
+			};
+		}
+	} else if (eventKind === "candyHouse") {
+		const candyDeadEnds = deadEnds.filter((d) => !usedCells.has(`${d.r},${d.c}`));
+		const candyPick = surprisePick(candyDeadEnds, stageNo, floorIdx, 83) ?? surprisePick(findSurpriseOpenCells(grid, cols, rows, startR, startC, farR, farC).filter((cell) => !usedCells.has(`${cell.r},${cell.c}`) && !nearHotspot(cell.r, cell.c)), stageNo, floorIdx, 83);
+		if (candyPick) {
+			usedCells.add(`${candyPick.r},${candyPick.c}`);
+			spawnCandyHouse(cellToWorldX(candyPick.c), cellToWorldZ(candyPick.r), candyPick.r, candyPick.c, stageNo);
+		}
+	}
+}
+/** 夜だけの宝箱(2026/12/03 追加 dk)。夜の時間帯だけ、行き止まりに宝箱が1つ出る。
+*  日付キー入りのIDなので、開けたら翌日まで出ない(開封済みなら spawnChest が false を返す)。
+*  場所は日付で変わる(決定的)。大群・偽の出口と別の場所にするため salt は大きめに。
+*  2026/12/06 変更(宝箱見直し Phase 2): 毎日復活する金箱は格と矛盾するため、ふつうの宝箱に格下げ。
+*  夕方限定の出現ギミックと日替わり復活はそのまま維持し、見た目と中身だけ普通格にした(IDは不変)。 */
+function spawnNightChestForStage(grid, startR, startC, stageLabel, hotspots = []) {
+	const stageNo = typeof currentStageNo === "number" ? currentStageNo : 1;
+	if (SURPRISE_STAGES.indexOf(stageNo) < 0) return;
+	if (!grid) return;
+	if (typeof isCurrentVillage !== "undefined" && isCurrentVillage) return;
+	if (typeof getGameTimeSlot !== "function" || getGameTimeSlot() !== "evening") return;
+	const floorIdx = surpriseFloorIdxFromLabel(stageLabel);
+	const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 15;
+	const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 15;
+	const far = typeof findFarthestCell === "function" ? findFarthestCell(grid, cols, rows, startR, startC) : null;
+	const farR = far ? far.r : rows - 1;
+	const farC = far ? far.c : cols - 1;
+	// 2026/12/11 修正(配置重なり): 実ゴール/固定宝箱セルの近くには夜の宝箱も置かない
+	const deadEnds = findSurpriseDeadEnds(grid, cols, rows, startR, startC, farR, farC).filter((d) => !(Array.isArray(hotspots) ? hotspots : []).some((h) => Math.max(Math.abs(d.r - h.r), Math.abs(d.c - h.c)) < 2));
+	const dayKey = typeof getGameDayKey === "function" ? getGameDayKey() : "";
+	let daySalt = 0;
+	for (let i = 0; i < dayKey.length; i++) daySalt = daySalt * 31 + dayKey.charCodeAt(i) >>> 0;
+	const pick = surprisePick(deadEnds, stageNo, floorIdx, 71 + daySalt % 97);
+	if (!pick) return;
+	const id = `night-chest-${stageNo}-${floorIdx}-${dayKey}`;
+	const spawned = typeof spawnChest === "function" ? spawnChest(cellToWorldX(pick.c), cellToWorldZ(pick.r), false, id) : false;
+	if (spawned && typeof window.showToast === "function") {
+		window.showToast("夜だけの宝箱が あらわれた！");
+	}
+}
+/** 驚き要素を全部片付ける(ステージ切り替え時。clearStageObjects() から呼ぶ)。 */
+function clearSurpriseElements() {
+	pitfallFallState = null;
+	window.surprisePitfallFalling = false;
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	for (const m of wallMimics) {
+		if (typeof mazeWallColliders !== "undefined") {
+			mazeWallColliders = mazeWallColliders.filter((c) => c !== m.collider);
+		}
+		if (scene && m.group) scene.remove(m.group);
+		if (typeof disposeStageGeometry === "function" && m.group) disposeStageGeometry(m.group);
+		if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== m.group);
+	}
+	wallMimics = [];
+	for (const p of pitfalls) {
+		if (scene && p.group) scene.remove(p.group);
+		if (typeof disposeStageGeometry === "function" && p.group) disposeStageGeometry(p.group);
+		if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== p.group);
+	}
+	pitfalls = [];
+	for (const r of chocoRivers) {
+		if (scene && r.group) scene.remove(r.group);
+		if (typeof disposeStageGeometry === "function" && r.group) disposeStageGeometry(r.group);
+		if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== r.group);
+	}
+	chocoRivers = [];
+	if (typeof puddingFloors !== "undefined") {
+		for (const pf of puddingFloors) {
+			if (scene && pf.mesh) scene.remove(pf.mesh);
+			if (typeof disposeStageGeometry === "function" && pf.mesh) disposeStageGeometry(pf.mesh);
+		}
+		puddingFloors = [];
+		puddingBounce = null;
+		puddingPrevPlayerPos = null;
+	}
+	swarmZones = [];
+	for (const f of fakeExits) {
+		if (scene && f.mesh) scene.remove(f.mesh);
+		if (typeof disposeStageGeometry === "function" && f.mesh) disposeStageGeometry(f.mesh);
+		if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== f.mesh);
+	}
+	fakeExits = [];
+	if (foodRain) {
+		for (const d of foodRain.drops) {
+			if (scene && d.mesh) scene.remove(d.mesh);
+			if (typeof disposeStageGeometry === "function" && d.mesh) disposeStageGeometry(d.mesh);
+			if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((s) => s !== d.mesh);
+		}
+	}
+	foodRain = null;
+	for (const h of candyHouses) {
+		if (scene && h.group) scene.remove(h.group);
+		if (typeof disposeStageGeometry === "function" && h.group) disposeStageGeometry(h.group);
+		if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== h.group);
+	}
+	candyHouses = [];
+}
+/** 驚き要素の毎フレーム更新。main.ts のフィールド探索分岐から呼ぶ
+*  (会話・メニュー・戦闘中はその分岐に入らないので、自然に止まる)。 */
+function updateSurpriseElements(dt) {
+	if (wallMimics.length === 0 && pitfalls.length === 0 && chocoRivers.length === 0 && swarmZones.length === 0 && fakeExits.length === 0 && !foodRain && candyHouses.length === 0) return;
+	if (typeof currentMapMode !== "undefined" && currentMapMode !== "stage") return;
+	if (typeof isCurrentVillage !== "undefined" && isCurrentVillage) return;
+	if (typeof battleState !== "undefined" && battleState) return;
+	if (typeof dialogueOpen !== "undefined" && dialogueOpen) return;
+	if (typeof confirmDialogOpen !== "undefined" && confirmDialogOpen) return;
+	const player = typeof window !== "undefined" ? window.player : null;
+	if (!player) return;
+	const now = performance.now();
+	const dtMs = Math.max(0, Math.min(dt, .1)) * 1e3;
+	// 1 壁ミミック(目の点滅・飛び出し・倒されたら抜け道が開く)
+	for (const m of wallMimics) {
+		const open = wallMimicEyesOpen(now, m.eyePhase);
+		for (const eye of m.eyes) eye.visible = open && !m.popped;
+		if (m.popped) {
+			// 倒されたら当たり判定を外す(抜け道が開く)。逃げられたら塞いだまま。
+			if (!m.defeated && m.enemy && !m.enemy.alive) {
+				m.defeated = true;
+				if (typeof mazeWallColliders !== "undefined") {
+					mazeWallColliders = mazeWallColliders.filter((c) => c !== m.collider);
+				}
+				if (typeof window.showToast === "function") window.showToast("板チョコを たおした！ 抜け道が ひらけた！");
+			}
+			continue;
+		}
+		const dist = Math.hypot(player.position.x - m.x, player.position.z - m.z);
+		if (dist < 6 && !m.introToastShown) {
+			m.introToastShown = true;
+			// 目が開いているのを見たことがあるプレイヤーへの、さりげないヒント
+			if (typeof window.showToast === "function") window.showToast("この壁、なんだか 様子がおかしい……？");
+		}
+		if (dist < WALL_MIMIC_TRIGGER_DIST) popWallMimic(m);
+	}
+	// 2 落とし穴(落下中は落下アニメだけ進める)
+	if (pitfallFallState) {
+		const fs = pitfallFallState;
+		if (fs.phase === "dropping") {
+			fs.t += dtMs;
+			if (player) player.position.y = -Math.min(1, fs.t / PITFALL_FALL_MS) * 2.4;
+			if (fs.t >= PITFALL_FALL_MS) {
+				fs.phase = "transitioning";
+				if (typeof window.showTransitionLoading === "function") {
+					// 2026/12/07 追加(ロード画面の見直し): 落ちた先のステージ名だけ添える
+					// (豆知識は出さず、驚きの間を保つ)。
+					const fallInfo = typeof window.getStageLoadingInfo === "function" && typeof currentStageNo === "number" ? window.getStageLoadingInfo(currentStageNo) : null;
+					window.showTransitionLoading("fall", fallInfo ? { destination: fallInfo.name } : undefined);
+				}
+				if (typeof window.afterTwoFrames === "function") window.afterTwoFrames(runPitfallTransition);
+				else runPitfallTransition();
+			}
+		}
+	} else {
+		for (const p of pitfalls) {
+			if (p.used) continue;
+			const dist = Math.hypot(player.position.x - p.x, player.position.z - p.z);
+			if (dist < 3 && !p.hintShown) {
+				p.hintShown = true;
+				if (typeof window.showToast === "function") window.showToast("ゆかが ひび割れている……気をつけて");
+			}
+			if (dist < PITFALL_TRIGGER_DIST) triggerPitfall(p);
+		}
+	}
+	// 3 チョコの川(立っていると流される。筋も流れる)
+	for (const river of chocoRivers) {
+		const len = river.len ?? (typeof window.CELL === "number" ? window.CELL : 4) * 2;
+		river.flowT += dt * CHOCO_RIVER_SPEED * .6;
+		// 筋は実際に流される向きへ動かす(2026/12/04 修正: 以前は川の向きに
+		// 関わらず常に+方向へ動いていて、逆流して見える川があった)
+		const flowSign = river.axis === "x" ? river.dirX : river.dirZ;
+		river.stripes.forEach((stripe, i) => {
+			const base = river.stripeBase[i] ?? 0;
+			const along = ((base + river.flowT * flowSign) % len + len) % len - len / 2;
+			if (river.axis === "x") stripe.position.set(along, .095, 0);
+			else stripe.position.set(0, .095, along);
+		});
+		// 泡は流れに合わせて小さく上下する
+		for (const b of river.bubbles ?? []) {
+			b.mesh.position.y = b.baseY + Math.sin(river.flowT * 2.2 + b.phase) * .025;
+		}
+		const drift = chocoRiverDriftAt(river, player.position.x, player.position.z);
+		if (drift) {
+			if (!river.hintShown) {
+				river.hintShown = true;
+				if (typeof window.showToast === "function") window.showToast("チョコの川が ながれている！ 流れが強くて 逆らえない！");
+			}
+			applyChocoRiverDrift(player, drift, dt);
+		}
+	}
+	// 4 敵の大群(行き止まりに入ったら湧く)
+	for (const zone of swarmZones) {
+		if (zone.used) continue;
+		const dist = Math.hypot(player.position.x - zone.x, player.position.z - zone.z);
+		if (dist < SWARM_TRIGGER_DIST) triggerSwarmZone(zone);
+	}
+	// 5 偽の出口(近づいたら確認ダイアログ。本物と同じ文面が罠)
+	for (const f of fakeExits) {
+		// 2026/12/09 追加: ダイアログが開いていないのに promptOpen が残っていたら古い待ち状態として戻す
+		if (f.promptOpen && !window.confirmDialogOpen) f.promptOpen = false;
+		if (f.used || f.promptOpen) continue;
+		const dist = Math.hypot(player.position.x - f.x, player.position.z - f.z);
+		if (dist < FAKE_EXIT_TRIGGER_DIST && !f.promptAnswered) {
+			// 2026/12/03 修正(バグ修正の弾・M3): 開けたときだけ promptOpen を立てる。
+			// 旧: 開く前に立てていたので、他のダイアログが開いているときに上書きされて
+			// promptOpen がずっと true のままになり、偽の出口の判定が止まることがあった。
+			if (typeof window.openConfirmDialog === "function") {
+				const opened = window.openConfirmDialog({
+					message: (f.kind === "stairs" ? "2かいへ すすみますか？" : "ボスの間へ すすみますか？") + "\n" + (f.kind === "stairs" ? "この先は 2かいへの かいだんだ" : "この先に入ると、たおすまで もどれません"),
+					yesLabel: "すすむ",
+					noLabel: "やめる",
+					onYes: () => {
+						f.promptOpen = false;
+						triggerFakeExit(f);
+					},
+					onNo: () => {
+						f.promptOpen = false;
+						f.promptAnswered = true;
+					}
+				});
+				if (opened) f.promptOpen = true;
+			}
+		} else if (dist > FAKE_EXIT_RESET_DIST && f.promptAnswered) {
+			f.promptAnswered = false;
+		}
+	}
+	// 6 食べ物の雨(30秒間、到達できるセルにだけ落とす。キャッチで栄養)
+	if (foodRain && foodRain.active) {
+		if (!foodRain.started) {
+			foodRain.started = true;
+			if (typeof window.showToast === "function") window.showToast("空から 食べ物が 降ってきた！ キャッチしてね（取らなくても進めるよ）");
+		}
+		foodRain.elapsed += dt;
+		if (foodRain.spawned < FOOD_RAIN_MAX && foodRain.elapsed < FOOD_RAIN_DURATION) {
+			foodRain.spawnTimer += dt;
+			while (foodRain.spawnTimer >= FOOD_RAIN_INTERVAL && foodRain.spawned < FOOD_RAIN_MAX) {
+				foodRain.spawnTimer -= FOOD_RAIN_INTERVAL;
+				spawnFoodRainDrop(player);
+			}
+		}
+		for (let i = foodRain.drops.length - 1; i >= 0; i--) {
+			const drop = foodRain.drops[i];
+			drop.y -= FOOD_RAIN_FALL_SPEED * dt;
+			if (drop.mesh) drop.mesh.position.set(drop.x, drop.y, drop.z);
+			if (foodRainCanCollect(drop.x, drop.y, drop.z, player.position.x, player.position.z)) {
+				const nutrient = drop.nutrient;
+				removeFoodRainDrop(i);
+				foodRain.collected++;
+				grantSurpriseNutrient(nutrient, "食べ物をキャッチ！");
+				continue;
+			}
+			if (drop.y <= .15) removeFoodRainDrop(i);
+		}
+		if (foodRain.elapsed >= FOOD_RAIN_DURATION && !foodRain.endToastShown) {
+			foodRain.endToastShown = true;
+			if (typeof window.showToast === "function") window.showToast("食べ物の雨が やんだよ。");
+		}
+		if (foodRain.elapsed >= FOOD_RAIN_DURATION && foodRain.drops.length === 0) foodRain.active = false;
+	}
+	// 7 お菓子の家(近づいたら確認。3回食べると魔女戦)
+	for (const h of candyHouses) {
+		if (h.promptOpen && !window.confirmDialogOpen) h.promptOpen = false;
+		if (h.done || h.promptOpen) continue;
+		const dist = Math.hypot(player.position.x - h.x, player.position.z - h.z);
+		if (dist < CANDY_HOUSE_TRIGGER_DIST && !h.promptAnswered) {
+			// 栄養が満ちている間は確認を出さず、回復方法を知らせる(離れれば再度聞ける)
+			if (typeof window.isNutrientBufferFull === "function" && window.isNutrientBufferFull()) {
+				h.promptAnswered = true;
+				if (typeof window.showToast === "function") {
+					window.showToast("栄養がいっぱい……栄養総攻撃で消費すると また食べられる（食べなくても先へ進めるよ）");
+				}
+				continue;
+			}
+			if (typeof window.openConfirmDialog === "function") {
+				const opened = window.openConfirmDialog({
+					message: "お菓子の家だ！\n壁を ひとくち 食べる？ 甘くて おいしいよ（食べなくても先へ進めるよ）",
+					yesLabel: "食べる",
+					noLabel: "やめておく",
+					onYes: () => {
+						h.promptOpen = false;
+						eatCandyHouseWall(h);
+					},
+					onNo: () => {
+						h.promptOpen = false;
+						h.promptAnswered = true;
+					}
+				});
+				if (opened) h.promptOpen = true;
+			}
+		} else if (dist > CANDY_HOUSE_RESET_DIST && h.promptAnswered) {
+			h.promptAnswered = false;
+		}
+	}
+}
+if (typeof window !== "undefined") {
+	window.spawnSurpriseElementsForStage = spawnSurpriseElementsForStage;
+	window.updateSurpriseElements = updateSurpriseElements;
+	window.clearSurpriseElements = clearSurpriseElements;
+	window.surpriseFloorIdxFromLabel = surpriseFloorIdxFromLabel;
+	window.surprisePick = surprisePick;
+	window.findSurpriseWalledEdges = findSurpriseWalledEdges;
+	window.findSurpriseDeadEnds = findSurpriseDeadEnds;
+	window.findSurpriseCorridorCells = findSurpriseCorridorCells;
+	window.findSurpriseRiverCorridors = findSurpriseRiverCorridors;
+	window.findSurpriseRiverSegments = findSurpriseRiverSegments;
+	window.surpriseHasFloor2 = surpriseHasFloor2;
+	window.surpriseSwarmCount = surpriseSwarmCount;
+	window.surpriseEventKindForFloor = surpriseEventKindForFloor;
+	window.findSurpriseOpenCells = findSurpriseOpenCells;
+	window.pickCandyWitchTypeIdx = pickCandyWitchTypeIdx;
+	window.foodRainDropCell = foodRainDropCell;
+	window.foodRainCanCollect = foodRainCanCollect;
+	window.chocoRiverDriftAt = chocoRiverDriftAt;
+	window.getChocoRiverDriftAt = getChocoRiverDriftAt;
+	window.chocoRiverRemoveUpstreamComponent = chocoRiverRemoveUpstreamComponent;
+	window.validateChocoRiverPlacement = validateChocoRiverPlacement;
+	window.wallMimicEyesOpen = wallMimicEyesOpen;
+	// テスト・デバッグ用: 今のフロアに置かれた驚き要素の位置と状態を返す。
+	window.getSurpriseElementsDebug = () => ({
+		wallMimics: wallMimics.map((m) => ({
+			x: m.x,
+			z: m.z,
+			popped: m.popped,
+			defeated: m.defeated
+		})),
+		pitfalls: pitfalls.map((p) => ({
+			x: p.x,
+			z: p.z,
+			used: p.used
+		})),
+		chocoRivers: chocoRivers.map((r) => ({
+			x: r.x,
+			z: r.z,
+			minX: r.minX,
+			maxX: r.maxX,
+			minZ: r.minZ,
+			maxZ: r.maxZ,
+			dirX: r.dirX,
+			dirZ: r.dirZ,
+			axis: r.axis,
+			cells: (r.cells ?? []).map((cell) => ({
+				r: cell.r,
+				c: cell.c
+			}))
+		})),
+		swarmZones: swarmZones.map((s) => ({
+			x: s.x,
+			z: s.z,
+			used: s.used
+		})),
+		fakeExits: fakeExits.map((f) => ({
+			x: f.x,
+			z: f.z,
+			kind: f.kind,
+			used: f.used
+		})),
+		foodRain: foodRain ? {
+			active: foodRain.active,
+			started: foodRain.started,
+			elapsed: foodRain.elapsed,
+			spawned: foodRain.spawned,
+			collected: foodRain.collected,
+			drops: foodRain.drops.map((d) => ({
+				x: d.x,
+				y: d.y,
+				z: d.z,
+				nutrient: d.nutrient
+			})),
+			cells: foodRain.cells.map((cell) => ({
+				r: cell.r,
+				c: cell.c
+			}))
+		} : null,
+		candyHouses: candyHouses.map((h) => ({
+			x: h.x,
+			z: h.z,
+			r: h.r,
+			c: h.c,
+			bites: h.bites,
+			done: h.done
+		}))
+	});
+}
+/* ---------------------------------------------------------
+わな4種 (2026/12/09 追加: ユーザーが4つ全部採用)
+とげ床 / 杵プレス / はちみつ粘着床 / 炭酸ふきだし。
+共通の決まり:
+- わなは見て分かる形にする(隠し要素の落とし穴とは別)。
+- 本線に置くときは、安全に通れる道かタイミングで抜けられる間を残す。
+とげ床は本線に置かず近道側だけに置き、とげを避けても
+入口→ゴールへ到達できることを validateTrapPlacement で保証する。
+- ダメージは最大HPの5%で、HP1未満にはならない(わなだけで倒れない)。
+- 配置は配置台帳の指標(本線・距離帯・外れ具合)で選び、
+beginMazePlacement が 'trap' として台帳に確保する。
+- ステージ1には置かない(チュートリアルのため)。
+--------------------------------------------------------- */
+/** わなを置くステージ(驚き要素と同じグリッド迷路のメインステージ) */
+const TRAP_STAGES = [
+	2,
+	3,
+	5,
+	6,
+	7,
+	8,
+	11,
+	13,
+	14,
+	15,
+	16
+];
+/** わなのダメージ割合(最大HPに対する割合) */
+const TRAP_DAMAGE_RATIO = .05;
+/** とげ床: 踏んだ判定の半径(セル中心から)・硬直秒・再発動までの秒 */
+const TRAP_THORN_RADIUS = 1.7;
+const TRAP_THORN_STUN_SEC = .45;
+const TRAP_THORN_COOLDOWN_SEC = 1.4;
+/** 杵プレス: 周期秒・落ちる瞬間の判定半径・押し戻し距離 */
+const TRAP_PRESS_PERIOD_SEC = 2.8;
+const TRAP_PRESS_RADIUS = 1.8;
+const TRAP_PRESS_PUSHBACK = 2;
+/** はちみつ粘着床: 移動速度の倍率(ダッシュも無効) */
+const TRAP_HONEY_SPEED_MULT = .5;
+/** 炭酸ふきだし: 周期秒・吹き出し中の押し戻し速度 */
+const TRAP_SODA_PERIOD_SEC = 3.2;
+const TRAP_SODA_PUSH_SPEED = 6;
+/** わなのダメージを受けた直後の無敵秒(連続被弾で溶けないため) */
+const TRAP_DAMAGE_INVULN_SEC = 1;
+/** わなのダメージ量(最大HPの5%、最低1)。純粋関数。 */
+function trapDamageForMaxHp(maxHp) {
+	return Math.max(1, Math.ceil((typeof maxHp === "number" && maxHp > 0 ? maxHp : 1) * TRAP_DAMAGE_RATIO));
+}
+/** わなのダメージ適用後のHP(1未満にはならない)。純粋関数。 */
+function applyTrapDamageToHp(hp, maxHp) {
+	return Math.max(1, hp - trapDamageForMaxHp(maxHp));
+}
+/**
+* わな配置の検証 (2026/12/09 追加)。純粋関数。
+* - 同じセルに2つ以上ない
+* - 入口・ゴール・入口の隣にない
+* - とげ床を全部避けても入口→ゴールへ到達できる(安全な道が残る)
+* - 全てのわなセルへ入口から到達できる
+*/
+function validateTrapPlacement(grid, cols, rows, startR, startC, goalR, goalC, traps) {
+	const issues = [];
+	if (!grid) return ["グリッドがない"];
+	const keyOf = (r, c) => `${r},${c}`;
+	const seen = new Set();
+	for (const t of traps) {
+		const k = keyOf(t.r, t.c);
+		if (seen.has(k)) issues.push(`わなが同じセルに重なっている （${k}）`);
+		seen.add(k);
+		if (t.r === startR && t.c === startC) issues.push(`わなが入口にある （${k}）`);
+		if (t.r === goalR && t.c === goalC) issues.push(`わながゴールにある （${k}）`);
+		if (Math.max(Math.abs(t.r - startR), Math.abs(t.c - startC)) <= 1) issues.push(`わなが入口の隣にある （${k}）`);
+	}
+	const cellAt = (r, c) => {
+		if (r < 0 || r >= rows || c < 0 || c >= cols) return null;
+		const row = grid[r];
+		return row && row[c] ? row[c] : null;
+	};
+	const bfs = (blocked) => {
+		const reached = new Set();
+		const queue = [{
+			r: startR,
+			c: startC
+		}];
+		reached.add(keyOf(startR, startC));
+		while (queue.length) {
+			const cur = queue.shift();
+			const cell = cellAt(cur.r, cur.c);
+			if (!cell || !cell.walls) continue;
+			const nexts = [
+				{
+					r: cur.r - 1,
+					c: cur.c,
+					open: !cell.walls.N
+				},
+				{
+					r: cur.r + 1,
+					c: cur.c,
+					open: !cell.walls.S
+				},
+				{
+					r: cur.r,
+					c: cur.c + 1,
+					open: !cell.walls.E
+				},
+				{
+					r: cur.r,
+					c: cur.c - 1,
+					open: !cell.walls.W
+				}
+			];
+			for (const n of nexts) {
+				if (!n.open) continue;
+				const nk = keyOf(n.r, n.c);
+				if (reached.has(nk) || blocked.has(nk)) continue;
+				if (!cellAt(n.r, n.c)) continue;
+				reached.add(nk);
+				queue.push({
+					r: n.r,
+					c: n.c
+				});
+			}
+		}
+		return reached;
+	};
+	const thornKeys = new Set(traps.filter((t) => t.kind === "thorn").map((t) => keyOf(t.r, t.c)));
+	const safeReached = bfs(thornKeys);
+	if (!safeReached.has(keyOf(goalR, goalC))) {
+		issues.push("とげ床を避けるとゴールへ到達できない（安全な道がない）");
+	}
+	const allReached = bfs(new Set());
+	for (const t of traps) {
+		if (!allReached.has(keyOf(t.r, t.c))) issues.push(`わなへ到達できない ${t.kind} （${t.r},${t.c}）`);
+	}
+	return issues;
+}
+if (typeof window !== "undefined") window.validateTrapPlacement = validateTrapPlacement;
+/**
+* わなの配置セルを選ぶ (2026/12/09 追加)。
+* 配置台帳の指標で候補を絞り、決定的な回転で選ぶ
+* (再訪しても同じ場所になる。驚き要素と同じ決め方)。
+* 台帳は beginMazePlacement が作った実物を受け取り、選んだセルは
+* 'trap' としてその台帳に確保する(後の敵・宝箱の配置が避ける)。
+*/
+function selectTrapCells(ledger, grid, cols, rows, startR, startC, goalR, goalC, stageNo, floorIdx) {
+	if (!grid || !ledger || TRAP_STAGES.indexOf(stageNo) < 0) return [];
+	const selected = [];
+	const cheb = (a, b) => Math.max(Math.abs(a.r - b.r), Math.abs(a.c - b.c));
+	const candidates = (pred) => {
+		const out = [];
+		for (let r = 0; r < rows; r++) {
+			for (let c = 0; c < cols; c++) {
+				if (!ledger.walkable(r, c)) continue;
+				if (ledger.isClaimed(r, c)) continue;
+				if (ledger.dist[r][c] < 3) continue;
+				if (cheb({
+					r,
+					c
+				}, {
+					r: goalR,
+					c: goalC
+				}) < 2) continue;
+				if (selected.some((s) => cheb(s, {
+					r,
+					c
+				}) < 2)) continue;
+				if (!pred(r, c)) continue;
+				out.push({
+					r,
+					c
+				});
+			}
+		}
+		return out;
+	};
+	const pickFrom = (list, salt) => {
+		if (!list.length) return null;
+		return list[(stageNo * 31 + floorIdx * 17 + salt) % list.length] ?? null;
+	};
+	const addTrap = (kind, list, salt) => {
+		const pick = pickFrom(list, salt);
+		if (!pick) return;
+		if (!ledger.claim(pick.r, pick.c, "trap")) return;
+		selected.push({
+			kind,
+			r: pick.r,
+			c: pick.c
+		});
+	};
+	// 2階の主役(杵プレス・炭酸)は本線沿いの候補が限られるので先に置く
+	if (floorIdx === 1) {
+		// 杵プレス: 本線かその隣。タイミングで抜けられるので本線可。ステージ8は2つ
+		const pressPred = (r, c) => {
+			const rt = ledger.ratio(r, c);
+			return rt >= .3 && rt <= .9 && ledger.offPath[r][c] <= 1;
+		};
+		addTrap("press", candidates(pressPred), 109);
+		if (stageNo === 8) addTrap("press", candidates(pressPred), 113);
+		// 炭酸ふきだし: 本線かその隣。吹き出しの合間に進める
+		addTrap("soda", candidates((r, c) => {
+			const rt = ledger.ratio(r, c);
+			return rt >= .3 && rt <= .85 && ledger.offPath[r][c] <= 1;
+		}), 127);
+	}
+	// とげ床: 本線に置かず、近道側(本線から1〜4マス外れた枝)に置く
+	const thornPred = (r, c) => {
+		const off = ledger.offPath[r][c];
+		const rt = ledger.ratio(r, c);
+		return off >= 1 && off <= 4 && rt >= .25 && rt <= .95;
+	};
+	addTrap("thorn", candidates(thornPred), 101);
+	addTrap("thorn", candidates(thornPred), 103);
+	// とげを避けてもゴールへ行けることを保証する(行けなければ後から置いた分を外す)
+	while (selected.some((s) => s.kind === "thorn")) {
+		const issues = validateTrapPlacement(grid, cols, rows, startR, startC, goalR, goalC, selected);
+		if (!issues.some((i) => i.indexOf("安全な道がない") >= 0)) break;
+		const lastThornIdx = selected.map((s) => s.kind).lastIndexOf("thorn");
+		if (lastThornIdx < 0) break;
+		selected.splice(lastThornIdx, 1);
+	}
+	// はちみつ粘着床: 1階は中盤〜後半、2階も1つ
+	addTrap("honey", candidates((r, c) => {
+		const rt = ledger.ratio(r, c);
+		return rt >= .4 && rt <= .85 && ledger.offPath[r][c] <= 2;
+	}), 107);
+	return selected;
+}
+if (typeof window !== "undefined") window.selectTrapCells = selectTrapCells;
+let mazeTraps = [];
+let trapStunUntil = 0;
+let trapInvulnUntil = 0;
+let trapHintShown = false;
+/** わなに近づいたときの案内を出す距離 (判定半径より手前で分かるように) */
+const TRAP_NEAR_HINT_RADIUS = 5;
+let trapNearHintShownKinds = new Set();
+/** わなに近づいたときの案内文 (種類ごと、一度だけ出す) (純粋関数) */
+function trapNearHintText(kind) {
+	if (kind === "thorn") return "くりのいがだ！ とげに触れると 少しダメージを受けるよ。避けて通ろう";
+	if (kind === "press") return "もちつきの杵だ！ 影が濃くなったら 離れよう";
+	if (kind === "honey") return "はちみつの床だ！ 乗ると足が遅くなるよ";
+	return "炭酸の吹き出し口だ！ 泡が出ている間は 押し戻されるよ";
+}
+if (typeof window !== "undefined") window.trapNearHintText = trapNearHintText;
+/** わなの見た目を作る。どれも「見て分かる」形にする。 */
+function buildTrapMesh(kind) {
+	const group = new THREE.Group();
+	let pestle = null;
+	let shadow = null;
+	let bubbles = null;
+	if (kind === "thorn") {
+		// くりのいが: 丸い殻にとげを生やす
+		const shell = new THREE.Mesh(new THREE.SphereGeometry(.85, 10, 8), new THREE.MeshStandardMaterial({
+			color: 7031343,
+			flatShading: true,
+			roughness: .95
+		}));
+		shell.scale.y = .45;
+		shell.position.y = .12;
+		group.add(shell);
+		const spikeMat = new THREE.MeshStandardMaterial({
+			color: 9071162,
+			flatShading: true,
+			roughness: .8
+		});
+		for (let i = 0; i < 9; i++) {
+			const spike = new THREE.Mesh(new THREE.ConeGeometry(.09, .55, 5), spikeMat);
+			const ang = i / 9 * Math.PI * 2;
+			spike.position.set(Math.cos(ang) * .55, .42, Math.sin(ang) * .55);
+			spike.rotation.set(Math.sin(ang) * .5, 0, -Math.cos(ang) * .5);
+			group.add(spike);
+		}
+		const center = new THREE.Mesh(new THREE.ConeGeometry(.1, .7, 5), spikeMat);
+		center.position.y = .5;
+		group.add(center);
+	} else if (kind === "press") {
+		// もちつきの杵: 臼の輪＋落ちる杵＋予告の影
+		const mortar = new THREE.Mesh(new THREE.TorusGeometry(1.15, .16, 8, 20), new THREE.MeshStandardMaterial({
+			color: 8018490,
+			flatShading: true,
+			roughness: .9
+		}));
+		mortar.rotation.x = -Math.PI / 2;
+		mortar.position.y = .08;
+		group.add(mortar);
+		shadow = new THREE.Mesh(new THREE.CircleGeometry(1.15, 20), new THREE.MeshBasicMaterial({
+			color: 1708552,
+			transparent: true,
+			opacity: .12,
+			depthWrite: false
+		}));
+		shadow.rotation.x = -Math.PI / 2;
+		shadow.position.y = .03;
+		group.add(shadow);
+		pestle = new THREE.Group();
+		const head = new THREE.Mesh(new THREE.CylinderGeometry(.85, .95, .7, 12), new THREE.MeshStandardMaterial({
+			color: 0xa87a4a,
+			flatShading: true,
+			roughness: .85
+		}));
+		head.position.y = .35;
+		pestle.add(head);
+		const handle = new THREE.Mesh(new THREE.CylinderGeometry(.14, .14, 2.6, 8), new THREE.MeshStandardMaterial({
+			color: 9069112,
+			flatShading: true,
+			roughness: .85
+		}));
+		handle.position.y = 1.9;
+		pestle.add(handle);
+		pestle.position.y = 5.2;
+		group.add(pestle);
+	} else if (kind === "honey") {
+		// はちみつの水たまり: 琥珀色の円盤＋滴
+		const pool = new THREE.Mesh(new THREE.CylinderGeometry(1.7, 1.85, .07, 18), new THREE.MeshStandardMaterial({
+			color: 0xf2a81c,
+			flatShading: true,
+			roughness: .25,
+			transparent: true,
+			opacity: .88
+		}));
+		pool.position.y = .04;
+		group.add(pool);
+		const dripMat = new THREE.MeshStandardMaterial({
+			color: 0xffc94d,
+			flatShading: true,
+			roughness: .2
+		});
+		for (let i = 0; i < 4; i++) {
+			const drip = new THREE.Mesh(new THREE.SphereGeometry(.22, 8, 6), dripMat);
+			const ang = i * 1.7 + .6;
+			drip.scale.y = .5;
+			drip.position.set(Math.cos(ang) * 1.1, .1, Math.sin(ang) * 1.1);
+			group.add(drip);
+		}
+	} else {
+		// 炭酸の吹き出し口: 噴出口＋泡
+		const vent = new THREE.Mesh(new THREE.CylinderGeometry(.7, .95, .35, 12), new THREE.MeshStandardMaterial({
+			color: 0x9adbe8,
+			flatShading: true,
+			roughness: .4
+		}));
+		vent.position.y = .17;
+		group.add(vent);
+		bubbles = new THREE.Group();
+		const bubbleMat = new THREE.MeshStandardMaterial({
+			color: 0xe8fbff,
+			flatShading: true,
+			roughness: .15,
+			transparent: true,
+			opacity: .85
+		});
+		for (let i = 0; i < 7; i++) {
+			const b = new THREE.Mesh(new THREE.SphereGeometry(.13 + i % 3 * .05, 8, 6), bubbleMat);
+			const ang = i / 7 * Math.PI * 2;
+			b.position.set(Math.cos(ang) * .35, .5 + i % 3 * .3, Math.sin(ang) * .35);
+			bubbles.add(b);
+		}
+		bubbles.visible = false;
+		group.add(bubbles);
+	}
+	return {
+		group,
+		pestle,
+		shadow,
+		bubbles
+	};
+}
+/** 今のフロアのわなを片付ける */
+function clearMazeTraps() {
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	for (const t of mazeTraps) {
+		if (scene && t.group) scene.remove(t.group);
+		if (typeof disposeStageGeometry === "function" && t.group) disposeStageGeometry(t.group);
+		if (typeof stageDecorations !== "undefined") stageDecorations = stageDecorations.filter((d) => d !== t.group);
+	}
+	mazeTraps = [];
+	trapStunUntil = 0;
+	trapInvulnUntil = 0;
+	trapHintShown = false;
+	trapNearHintShownKinds = new Set();
+}
+if (typeof window !== "undefined") window.clearMazeTraps = clearMazeTraps;
+/**
+* わなを置く (2026/12/09 追加)。beginMazePlacement() の最後に呼ぶ。
+* 台帳が確定した後なので、先行配置(驚き要素・夜宝箱・池などの
+* 歩行不可セル)をすべて避けて置ける。階数は resetExploration が
+* 記録した currentMazeFloorIdx を使う。
+*/
+function spawnTrapsWithLedger(ledger, grid, cols, rows, goalCell) {
+	clearMazeTraps();
+	const stageNo = typeof currentStageNo === "number" ? currentStageNo : 1;
+	if (TRAP_STAGES.indexOf(stageNo) < 0) return;
+	if (!grid || !ledger) return;
+	if (typeof isCurrentVillage !== "undefined" && isCurrentVillage) return;
+	const floorIdx = typeof currentMazeFloorIdx !== "undefined" && typeof currentMazeFloorIdx === "number" ? currentMazeFloorIdx : 0;
+	const specs = selectTrapCells(ledger, grid, cols, rows, 0, 0, goalCell.r, goalCell.c, stageNo, floorIdx);
+	const scene = typeof window !== "undefined" ? window.scene : null;
+	for (const spec of specs) {
+		const x = cellToWorldX(spec.c);
+		const z = cellToWorldZ(spec.r);
+		const built = buildTrapMesh(spec.kind);
+		built.group.position.set(x, 0, z);
+		if (scene) scene.add(built.group);
+		if (typeof stageDecorations !== "undefined") stageDecorations.push(built.group);
+		mazeTraps.push({
+			kind: spec.kind,
+			r: spec.r,
+			c: spec.c,
+			x,
+			z,
+			group: built.group,
+			phaseOffset: (spec.r * 7 + spec.c * 13) % 10 / 10,
+			cooldownUntil: 0,
+			pressHitDone: false,
+			pestle: built.pestle,
+			shadow: built.shadow,
+			bubbles: built.bubbles
+		});
+	}
+}
+if (typeof window !== "undefined") window.spawnTrapsWithLedger = spawnTrapsWithLedger;
+/** わなのダメージをパーティ全体へ与える(HP1未満にはならない) */
+function applyTrapDamage(kind) {
+	const now = performance.now();
+	if (now < trapInvulnUntil) return false;
+	trapInvulnUntil = now + TRAP_DAMAGE_INVULN_SEC * 1e3;
+	if (typeof party !== "undefined" && Array.isArray(party)) {
+		for (const f of party) {
+			if (f && typeof f.hp === "number" && f.hp > 0 && typeof f.maxHp === "number") {
+				f.hp = applyTrapDamageToHp(f.hp, f.maxHp);
+			}
+		}
+	}
+	if (typeof window.updatePartyPanel === "function") window.updatePartyPanel();
+	if (typeof SFX !== "undefined") {
+		const sfx = SFX;
+		if (typeof sfx.damage === "function") sfx.damage();
+		else if (typeof sfx.hit === "function") sfx.hit();
+	}
+	if (typeof window.showToast === "function") {
+		window.showToast(kind === "press" ? "杵が おちてきた！ パーティが 少し ダメージを うけた" : "とげが ささった！ パーティが 少し ダメージを うけた");
+	}
+	if (!trapHintShown) {
+		trapHintShown = true;
+		if (typeof window.showToast === "function") {
+			window.showToast("わなは 見た目で わかるよ。とげは 避けて通れるし、杵は 影が濃くなったら 離れよう", { duration: 5200 });
+		}
+	}
+	if (typeof window.saveGame === "function") window.saveGame(false);
+	return true;
+}
+/** はちみつ粘着床の上か(移動速度とダッシュ判定用) */
+function isOnHoneyTrap(x, z) {
+	for (const t of mazeTraps) {
+		if (t.kind !== "honey") continue;
+		if (Math.abs(x - t.x) <= 1.9 && Math.abs(z - t.z) <= 1.9) return true;
+	}
+	return false;
+}
+if (typeof window !== "undefined") window.isOnHoneyTrap = isOnHoneyTrap;
+/** わなによる移動速度倍率(はちみつの上では半分) */
+function getTrapMoveSpeedMult(x, z) {
+	return isOnHoneyTrap(x, z) ? TRAP_HONEY_SPEED_MULT : 1;
+}
+if (typeof window !== "undefined") window.getTrapMoveSpeedMult = getTrapMoveSpeedMult;
+/** とげ・杵で動けない間か */
+function isPlayerTrapStunned() {
+	return performance.now() < trapStunUntil;
+}
+if (typeof window !== "undefined") window.isPlayerTrapStunned = isPlayerTrapStunned;
+/** 炭酸ふきだしの押し戻し速度(吹き出し中だけ、吹き出し口から外向き) */
+function getSodaPushVelocity(x, z) {
+	const nowSec = performance.now() / 1e3;
+	for (const t of mazeTraps) {
+		if (t.kind !== "soda") continue;
+		const phase = (nowSec + t.phaseOffset * TRAP_SODA_PERIOD_SEC) % TRAP_SODA_PERIOD_SEC;
+		if (phase < 1.6 || phase >= 2.8) continue;
+		const dx = x - t.x;
+		const dz = z - t.z;
+		const dist = Math.hypot(dx, dz);
+		if (dist > 2) continue;
+		const ramp = Math.min(1, (phase - 1.6) / .25);
+		if (dist < .05) return {
+			x: 0,
+			z: TRAP_SODA_PUSH_SPEED * ramp
+		};
+		return {
+			x: dx / dist * TRAP_SODA_PUSH_SPEED * ramp,
+			z: dz / dist * TRAP_SODA_PUSH_SPEED * ramp
+		};
+	}
+	return {
+		x: 0,
+		z: 0
+	};
+}
+if (typeof window !== "undefined") window.getSodaPushVelocity = getSodaPushVelocity;
+/** 杵プレスの周期位置(0〜1)から杵の高さと影の濃さを求める */
+function trapPressPose(phase01) {
+	const t = phase01 * TRAP_PRESS_PERIOD_SEC;
+	if (t < 1.2) return {
+		y: 5.2,
+		shadowOpacity: .12,
+		falling: false
+	};
+	if (t < 1.9) {
+		const k = (t - 1.2) / .7;
+		return {
+			y: 5.2 + k * .5,
+			shadowOpacity: .12 + k * .45,
+			falling: false
+		};
+	}
+	if (t < 2.02) {
+		const k = (t - 1.9) / .12;
+		return {
+			y: 5.7 - k * 5.15,
+			shadowOpacity: .57,
+			falling: true
+		};
+	}
+	if (t < 2.5) return {
+		y: .55,
+		shadowOpacity: .57,
+		falling: false
+	};
+	const k = (t - 2.5) / .3;
+	return {
+		y: .55 + k * 4.65,
+		shadowOpacity: .57 - k * .45,
+		falling: false
+	};
+}
+/** わなの毎フレーム更新。main.ts のフィールド探索分岐から呼ぶ。 */
+function updateMazeTraps(dt) {
+	if (mazeTraps.length === 0) return;
+	if (typeof currentMapMode !== "undefined" && currentMapMode !== "stage") return;
+	if (typeof isCurrentVillage !== "undefined" && isCurrentVillage) return;
+	if (typeof battleState !== "undefined" && battleState) return;
+	if (typeof dialogueOpen !== "undefined" && dialogueOpen) return;
+	if (typeof confirmDialogOpen !== "undefined" && confirmDialogOpen) return;
+	const player = typeof window !== "undefined" ? window.player : null;
+	if (!player) return;
+	const now = performance.now();
+	const nowSec = now / 1e3;
+	const px = player.position.x;
+	const pz = player.position.z;
+	for (const t of mazeTraps) {
+		const dist = Math.hypot(px - t.x, pz - t.z);
+		// 2026/12/10 追加: わなに近づいた時点で一度だけ種類に応じた案内を出す
+		// (ダメージを受けた後ではなく、触れる前に分かるように)
+		if (dist < TRAP_NEAR_HINT_RADIUS && !trapNearHintShownKinds.has(t.kind)) {
+			trapNearHintShownKinds.add(t.kind);
+			if (typeof window.showToast === "function") window.showToast(trapNearHintText(t.kind));
+		}
+		if (t.kind === "thorn") {
+			if (dist < TRAP_THORN_RADIUS && now >= t.cooldownUntil && now >= trapInvulnUntil) {
+				t.cooldownUntil = now + TRAP_THORN_COOLDOWN_SEC * 1e3;
+				if (applyTrapDamage("thorn")) {
+					trapStunUntil = now + TRAP_THORN_STUN_SEC * 1e3;
+				}
+			}
+		} else if (t.kind === "press") {
+			const phase01 = (nowSec + t.phaseOffset * TRAP_PRESS_PERIOD_SEC) % TRAP_PRESS_PERIOD_SEC / TRAP_PRESS_PERIOD_SEC;
+			const pose = trapPressPose(phase01);
+			if (t.pestle) t.pestle.position.y = pose.y;
+			if (t.shadow) t.shadow.material.opacity = pose.shadowOpacity;
+			if (pose.falling) {
+				if (!t.pressHitDone) {
+					t.pressHitDone = true;
+					if (dist < TRAP_PRESS_RADIUS && applyTrapDamage("press")) {
+						trapStunUntil = now + .3 * 1e3;
+						// 押し戻し(壁にめり込まない範囲で中心から外へ)
+						const dx = px - t.x;
+						const dz = pz - t.z;
+						const len = Math.hypot(dx, dz) || 1;
+						const nx = px + dx / len * TRAP_PRESS_PUSHBACK;
+						const nz = pz + dz / len * TRAP_PRESS_PUSHBACK;
+						if (typeof collidesWithWalls === "function") {
+							if (!collidesWithWalls(nx, pz, .4)) player.position.x = nx;
+							if (!collidesWithWalls(player.position.x, nz, .4)) player.position.z = nz;
+						} else {
+							player.position.x = nx;
+							player.position.z = nz;
+						}
+					}
+				}
+			} else if (phase01 * TRAP_PRESS_PERIOD_SEC < 1.2) {
+				t.pressHitDone = false;
+			}
+		} else if (t.kind === "soda") {
+			const phase = (nowSec + t.phaseOffset * TRAP_SODA_PERIOD_SEC) % TRAP_SODA_PERIOD_SEC;
+			const blowing = phase >= 1.6 && phase < 2.8;
+			if (t.bubbles) {
+				t.bubbles.visible = blowing;
+				if (blowing) {
+					const bob = Math.sin(nowSec * 9 + t.phaseOffset * 20) * .08;
+					t.bubbles.position.y = bob;
+				}
+			}
+		}
+	}
+}
+if (typeof window !== "undefined") {
+	window.updateMazeTraps = updateMazeTraps;
+	window.getMazeTrapsDebug = () => mazeTraps.map((t) => ({
+		kind: t.kind,
+		r: t.r,
+		c: t.c,
+		x: t.x,
+		z: t.z
+	}));
+}
+/* ---------------------------------------------------------
+ボタン(スイッチ)ギミック (2026/08/12 追加)
+--------------------------------------------------------- */
+let switchButtons = [];
+let switchGates = [];
+let switchHintUntil = 0;
+let switchInteractionUntil = 0;
+/** ボタンの見た目 (押されるとへこんで色が変わる、餅の的をイメージ) */
+function buildSwitchButton() {
+	const g = new THREE.Group();
+	const base = new THREE.Mesh(new THREE.CylinderGeometry(.55, .6, .22, 12), new THREE.MeshStandardMaterial({
+		color: 5917242,
+		flatShading: true,
+		roughness: .8
+	}));
+	base.position.y = .11;
+	base.castShadow = true;
+	g.add(base);
+	const padMat = new THREE.MeshStandardMaterial({
+		color: 0xd8a850,
+		emissive: 5910544,
+		emissiveIntensity: .25,
+		flatShading: true
+	});
+	const pad = new THREE.Mesh(new THREE.CylinderGeometry(.42, .42, .14, 12), padMat);
+	pad.position.y = .29;
+	pad.castShadow = true;
+	g.add(pad);
+	const light = new THREE.PointLight(0xffcf80, 0, 3.2, 2);
+	light.position.y = .5;
+	g.add(light);
+	g.userData.pad = pad;
+	g.userData.padMat = padMat;
+	g.userData.light = light;
+	return g;
+}
+/** ボタンの見た目を「押された状態」にする(演出込みのpressSwitchButtonと、演出無しの復元処理の共通部分) */
+function applySwitchButtonPressedVisual(btn) {
+	btn.mesh.userData.pad.position.y = .2;
+	btn.mesh.userData.padMat.color.setHex(8048746);
+	btn.mesh.userData.padMat.emissive.setHex(1722896);
+	btn.mesh.userData.light.intensity = 1.1;
+}
+/** 指定groupIdの押下数がrequiredCountに達しているゲートを(演出無しで)開く */
+function tryOpenSwitchGatesSilently(groupId) {
+	const pressedCount = switchButtons.filter((b) => b.groupId === groupId && b.pressed).length;
+	for (const gate of switchGates) {
+		if (gate.opened || gate.groupId !== groupId) continue;
+		if (pressedCount >= gate.requiredCount) {
+			gate.opened = true;
+			removeRemovableWallSegment(gate.handle);
+		}
+	}
+}
+/**
+* ボタンを1つ配置する。同じgroupIdのボタン全てが押されると対応するゲートが開く。
+* idを渡しておくと、以前このidで既に押されていた場合(学びの回廊から戻った場合など)は
+* 押された見た目・状態のまま復元される (2026/09/11 追加。openedChestIdsと同じ考え方)。
+*/
+function spawnSwitchButton(x, z, groupId, id = null, colorHex) {
+	const mesh = buildSwitchButton();
+	mesh.position.set(x, 0, z);
+	if (typeof colorHex === "number" && mesh.userData.padMat) {
+		mesh.userData.padMat.color.setHex(colorHex);
+		mesh.userData.padMat.emissive.setHex(colorHex);
+	}
+	// 2026/12/09 追加(迷宮再設計 Phase 2): 順番パズルのリセットで元の色に戻すため覚えておく
+	mesh.userData.baseColorHex = typeof colorHex === "number" ? colorHex : 0xd8a850;
+	if (window.scene) window.scene.add(mesh);
+	const btn = {
+		mesh,
+		x,
+		z,
+		groupId,
+		pressed: false,
+		id
+	};
+	switchButtons.push(btn);
+	if (id && pressedSwitchIds.has(id)) {
+		btn.pressed = true;
+		applySwitchButtonPressedVisual(btn);
+		tryOpenSwitchGatesSilently(groupId);
+	}
+}
+/**
+* 取り外し可能な壁を「ゲート」として登録する。
+*/
+function registerSwitchGate(handle, groupId, requiredCount) {
+	switchGates.push({
+		handle,
+		groupId,
+		requiredCount,
+		opened: false
+	});
+}
+/** フルーツの色の順番パズル: 次に押すべき色の番号 (0=赤 1=黄 2=緑) */
+const FRUIT_COLOR_ORDER_NAMES = [
+	"あか",
+	"きいろ",
+	"みどり"
+];
+/**
+* 2026/12/09 追加(迷宮再設計 Phase 2): 色の順番パズルの判定 (純粋関数)。
+* pressedIndexes は既に正しく押された色の番号の並び。nextIndex が
+* 次の正解なら 'correct' (3色そろえば 'complete')、違えば 'wrong'。
+*/
+function fruitColorOrderVerdict(pressedIndexes, nextIndex) {
+	if (nextIndex !== pressedIndexes.length) return "wrong";
+	return pressedIndexes.length + 1 >= FRUIT_COLOR_ORDER_NAMES.length ? "complete" : "correct";
+}
+if (typeof window !== "undefined") window.fruitColorOrderVerdict = fruitColorOrderVerdict;
+/** パンの焼き色の順番パズル (2026/12/09 追加・迷宮再設計 Phase 3 ステージ8):
+*  次に開けるべき焼き色の番号 (0=うすい 1=きつね色 2=こんがり)。順番は1階の棚の焼き色で分かる。 */
+const BAKE_COLOR_ORDER_NAMES = [
+	"うすい",
+	"きつね色",
+	"こんがり"
+];
+/**
+* 2026/12/09 追加(迷宮再設計 Phase 3): 焼き色の順番パズルの判定 (純粋関数)。
+* 色の順番パズルと同じ形で、間違えてもリセットのみ (罰は無い)。
+*/
+function bakeColorOrderVerdict(pressedIndexes, nextIndex) {
+	if (nextIndex !== pressedIndexes.length) return "wrong";
+	return pressedIndexes.length + 1 >= BAKE_COLOR_ORDER_NAMES.length ? "complete" : "correct";
+}
+if (typeof window !== "undefined") window.bakeColorOrderVerdict = bakeColorOrderVerdict;
+/** ボタンの見た目を「押されていない状態」に戻す (順番パズルのリセット用) */
+function resetSwitchButtonVisual(btn) {
+	btn.mesh.userData.pad.position.y = .29;
+	const base = typeof btn.mesh.userData.baseColorHex === "number" ? btn.mesh.userData.baseColorHex : 0xd8a850;
+	btn.mesh.userData.padMat.color.setHex(base);
+	btn.mesh.userData.padMat.emissive.setHex(base);
+	btn.mesh.userData.light.intensity = 0;
+}
+/** ボタンのID (stage3-f1-fruit-color-{番号}-{r}-{c}) から色の番号を取り出す */
+function fruitColorIndexOfButton(btn) {
+	const m = /fruit-color-(\d+)-/.exec(String(btn.id || ""));
+	return m ? Number(m[1]) : -1;
+}
+/** ボタンのID (stage8-f2-bake-color-{番号}-{r}-{c}) から焼き色の番号を取り出す */
+function bakeColorIndexOfButton(btn) {
+	const m = /bake-color-(\d+)-/.exec(String(btn.id || ""));
+	return m ? Number(m[1]) : -1;
+}
+function pressSwitchButton(btn) {
+	// 2026/12/09 変更(迷宮再設計 Phase 2): ステージ3の色スイッチは
+	// 「村の歌の順 (あか→きいろ→みどり)」に押す順番パズルにした。
+	// 間違えると押した色が全部リセットされるだけで、罰は無い。
+	if (String(btn.groupId) === "stage3-f1-fruit-colors") {
+		const pressedIndexes = switchButtons.filter((b) => b.groupId === btn.groupId && b.pressed).map((b) => fruitColorIndexOfButton(b)).sort((a, b) => a - b);
+		const verdict = fruitColorOrderVerdict(pressedIndexes, fruitColorIndexOfButton(btn));
+		if (verdict === "wrong") {
+			for (const b of switchButtons) {
+				if (b.groupId !== btn.groupId || !b.pressed) continue;
+				b.pressed = false;
+				if (b.id) pressedSwitchIds.delete(b.id);
+				resetSwitchButtonVisual(b);
+			}
+			if (typeof window.SFX !== "undefined" && typeof window.SFX.pickup === "function") window.SFX.pickup();
+			if (typeof window.showToast === "function") window.showToast("順番がちがうみたい……色が消えた。歌の順を思い出そう");
+			return;
+		}
+	}
+	// 2026/12/09 追加(迷宮再設計 Phase 3): ステージ8の窯スイッチは
+	// 「焼き色の順 (うすい→きつね色→こんがり)」に開ける順番パズル。
+	// 間違えると押した色が全部リセットされるだけで、罰は無い。
+	if (String(btn.groupId) === "stage8-f2-bake-order") {
+		const pressedIndexes = switchButtons.filter((b) => b.groupId === btn.groupId && b.pressed).map((b) => bakeColorIndexOfButton(b)).sort((a, b) => a - b);
+		const verdict = bakeColorOrderVerdict(pressedIndexes, bakeColorIndexOfButton(btn));
+		if (verdict === "wrong") {
+			for (const b of switchButtons) {
+				if (b.groupId !== btn.groupId || !b.pressed) continue;
+				b.pressed = false;
+				if (b.id) pressedSwitchIds.delete(b.id);
+				resetSwitchButtonVisual(b);
+			}
+			if (typeof window.SFX !== "undefined" && typeof window.SFX.pickup === "function") window.SFX.pickup();
+			if (typeof window.showToast === "function") window.showToast("焼き色の順番がちがうみたい……窯がとじた。1かいの棚を思い出そう");
+			return;
+		}
+	}
+	btn.pressed = true;
+	applySwitchButtonPressedVisual(btn);
+	if (btn.id) pressedSwitchIds.add(btn.id);
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.pickup === "function") window.SFX.pickup();
+	const pressedCount = switchButtons.filter((b) => b.groupId === btn.groupId && b.pressed).length;
+	let openedNow = false;
+	for (const gate of switchGates) {
+		if (gate.opened || gate.groupId !== btn.groupId) continue;
+		if (pressedCount >= gate.requiredCount) {
+			gate.opened = true;
+			removeRemovableWallSegment(gate.handle);
+			openedNow = true;
+		}
+	}
+	if (openedNow) {
+		// 2026/12/04 追加(SE監査): トーストが「扉が開いた音がした」と伝えるのに実際の音が
+		// 無かったため、壁が動く地鳴り(chocoRumble)を鳴らして文面とそろえる。
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.chocoRumble === "function") window.SFX.chocoRumble();
+		if (typeof window.showToast === "function") {
+			// 2026/12/09 追加(迷宮再設計 Phase 1): ステージ1の橋・ろうそく・近道は専用の文面にする
+			const openedMessage = String(btn.groupId) === "stage1-f1-bridge" ? "橋が かかった！ チョコの川を わたれる！" : String(btn.groupId) === "stage1-f1-candles" ? "ろうそくが 全部消えた！ どこかで チョコの壁が 溶けた音がした！" : String(btn.groupId) === "stage1-f2-shortcut" ? "近道の 扉が開いた！" : String(btn.groupId) === "stage8-f2-bake-order" ? "窯が いい焼き色で開いた！ 奥への近道だ！" : "ゴゴゴゴ……どこかで扉が開いた音がした！";
+			window.showToast(openedMessage);
+		}
+	} else {
+		const need = (switchGates.find((g) => g.groupId === btn.groupId)?.requiredCount || 0) - pressedCount;
+		if (need > 0 && typeof window.showToast === "function") {
+			const message = String(btn.groupId) === "stage3-f1-fruit-colors" ? `${FRUIT_COLOR_ORDER_NAMES[fruitColorIndexOfButton(btn)] || ""}の色が ともった！ つぎは ${FRUIT_COLOR_ORDER_NAMES[pressedCount] || ""} （あと ${need}色）` : String(btn.groupId) === "stage8-f2-bake-order" ? `${BAKE_COLOR_ORDER_NAMES[bakeColorIndexOfButton(btn)] || ""}の窯が開いた！ つぎは ${BAKE_COLOR_ORDER_NAMES[pressedCount] || ""} （あと ${need}つ）` : String(btn.groupId) === "stage5-f1-spirit-light" ? `精霊の光が ともった！ （あと ${need}つ）` : String(btn.groupId) === "stage1-f1-candles" ? `ろうそくを 吹き消した！ （のこり ${need}本）` : `ボタンを押した！ （のこり ${need}こ）`;
+			window.showToast(message);
+		}
+	}
+}
+/** ボタン演出とZキー押下判定(毎フレーム呼び出す) */
+function updateSwitchButtons() {
+	if (currentMapMode !== "stage" || !switchButtons.length) return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	// 2026/09/01 修正: 宝箱確認は汎用ConfirmDialogに移行したので window.confirmDialogOpen を見る。
+	// 2026/09/03 修正: ゲート確認(ボスの間)も同じく汎用ConfirmDialogへ移行したため、
+	// window.confirmDialogOpen 側のチェックだけで両方カバーされるようになった。
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (window.battleState) return;
+	const player = window.player;
+	const keys = window.keys || {};
+	if (!player) return;
+	for (const btn of switchButtons) {
+		if (btn.pressed) continue;
+		const dist = Math.hypot(player.position.x - btn.x, player.position.z - btn.z);
+		if (dist > 1.6) continue;
+		if ((keys["z"] || keys["enter"]) && performance.now() > switchInteractionUntil) {
+			switchInteractionUntil = performance.now() + 900;
+			pressSwitchButton(btn);
+			return;
+		}
+		if (performance.now() > switchHintUntil) {
+			switchHintUntil = performance.now() + 2200;
+			if (typeof window.showToast === "function") window.showToast(`${interactPressLabel()} ボタンをおす`);
+		}
+	}
+}
+/* ---------------------------------------------------------
+迷宮再設計 Phase 2 共通システム (2026/12/09 追加)
+栄養の扉 / 隠し基盤 (ひび割れ・音の手がかり・落とし穴の隠し) /
+ゼリーの床 / 2階改変ヘルパー / 隠し金箱の★4上限
+--------------------------------------------------------- */
+/** イベント解放の金箱 (装備は★4上限。星5はボス再戦・本線金箱・試練のみ) */
+const EVENT_UNLOCK_GOLD_CHEST_IDS = [
+	"stage2-f1-switch-treasure",
+	"stage3-f1-fruit-parlor",
+	"stage5-f1-spirit-sanctuary",
+	"stage6-tide-niche-chest"
+];
+/** 装備の★を4までにする宝箱か (イベント解放の金箱と隠し部屋の金箱) (純粋関数) */
+function isStarCappedChestId(id) {
+	if (!id) return false;
+	if (EVENT_UNLOCK_GOLD_CHEST_IDS.includes(id)) return true;
+	// 2026/12/10 追加(無限の島): 隠しの銀の宝箱も星5を入れない
+	if (/^infinite-\d+-f\d+-secret-chest$/.test(id)) return true;
+	// 2026/12/10 修正(再点検): 無限の島の金箱も★4上限にする。再挑戦で宝箱IDが
+	// 新しくなるため無限に入手でき、金箱の★5率(有限前提の調整)と目玉枠が
+	// 「星5はボス再戦・本線金箱・試練のみ」の方針をすり抜けていた。
+	// 無限の島自体の星5はクリア報酬の「しんかいのくつ」(初回のみ)で別枠。
+	if (/^infinite-\d+-f\d+-gold-\d+-\d+$/.test(id)) return true;
+	return /^hidden-\d+-f\d+-chest$/.test(id);
+}
+if (typeof window !== "undefined") window.isStarCappedChestId = isStarCappedChestId;
+/** 宝箱IDに応じて装備の★を上限で切る (純粋関数) */
+function capChestEquipRarity(id, rarity) {
+	return isStarCappedChestId(id) ? Math.min(rarity, 4) : rarity;
+}
+if (typeof window !== "undefined") window.capChestEquipRarity = capChestEquipRarity;
+/** 栄養の扉: 栄養素ごとの扉の色 */
+const NUTRIENT_DOOR_COLORS = {
+	protein: 0xe85a5a,
+	carb: 0xf6bd3d,
+	fat: 0xf2a6c6,
+	vitamin: 6473578,
+	mineral: 4889289
+};
+/** 栄養の扉が開くか (パーティの栄養の顔ぶれに必要な栄養素があるか) (純粋関数) */
+function nutritionDoorCanOpen(nutrient, partyNutrients) {
+	return partyNutrients.includes(nutrient);
+}
+if (typeof window !== "undefined") window.nutritionDoorCanOpen = nutritionDoorCanOpen;
+/** 今のパーティ (主人公+仲間) の栄養の顔ぶれ。編成ボーナスと同じ割り当てを使う */
+function currentPartyNutrients() {
+	const info = typeof window.getPartyFormationBonusInfo === "function" ? window.getPartyFormationBonusInfo() : null;
+	if (info && Array.isArray(info.entries)) return info.entries.map((e) => e.nutrient || null);
+	const members = [];
+	if (typeof TRAINER !== "undefined" && TRAINER) members.push(TRAINER);
+	if (Array.isArray(window.party)) members.push(...window.party);
+	return members.map((f) => typeof window.getNutrientOfFighter === "function" ? window.getNutrientOfFighter(f) : null);
+}
+let nutritionDoors = [];
+let nutritionDoorInteractionUntil = 0;
+/**
+* 栄養の扉を置く (2026/12/09 追加・迷宮再設計 Phase 2)。
+* 取り外し可能な壁に栄養素の色のパネルを付け、その栄養素を持つ仲間が
+* パーティにいるとZキーで開く。隠し部屋の入口専用で、必須路には置かない。
+* 開いた状態は storyFlags[id] に保存し、再訪では開いたままになる。
+*/
+function spawnNutritionDoor(cx, cz, width, depth, nutrient, id, opts = {}) {
+	const handle = opts.handle || addRemovableWallSegment(cx, cz, width, depth);
+	const color = NUTRIENT_DOOR_COLORS[nutrient] ?? 0xffffff;
+	const panel = new THREE.Mesh(new THREE.BoxGeometry(Math.max(width, .3), 1.1, Math.max(depth, .3)), new THREE.MeshStandardMaterial({
+		color,
+		emissive: color,
+		emissiveIntensity: .25,
+		flatShading: true,
+		roughness: .6
+	}));
+	panel.position.set(cx, 1.15, cz);
+	panel.castShadow = true;
+	if (window.scene) window.scene.add(panel);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(panel);
+	const flags = window.storyFlags || {};
+	const door = {
+		id,
+		nutrient,
+		x: cx,
+		z: cz,
+		handle,
+		panel,
+		opened: false,
+		hintUntil: 0,
+		onOpen: opts.onOpen || null
+	};
+	nutritionDoors.push(door);
+	if (flags[id]) {
+		door.opened = true;
+		removeRemovableWallSegment(handle);
+		if (window.scene) window.scene.remove(panel);
+	}
+	return door;
+}
+if (typeof window !== "undefined") window.spawnNutritionDoor = spawnNutritionDoor;
+/** 栄養の扉の近接ヒントとZキー開錠判定 (毎フレーム呼び出す) */
+function updateNutritionDoors() {
+	if (currentMapMode !== "stage" || !nutritionDoors.length) return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (window.battleState) return;
+	const player = window.player;
+	const keys = window.keys || {};
+	if (!player) return;
+	for (const door of nutritionDoors) {
+		if (door.opened) continue;
+		const dist = Math.hypot(player.position.x - door.x, player.position.z - door.z);
+		if (dist > 2) continue;
+		const nutrientName = typeof window.getNutritionDisplayName === "function" ? window.getNutritionDisplayName(door.nutrient) : door.nutrient;
+		const canOpen = nutritionDoorCanOpen(door.nutrient, currentPartyNutrients());
+		if ((keys["z"] || keys["enter"]) && performance.now() > nutritionDoorInteractionUntil) {
+			nutritionDoorInteractionUntil = performance.now() + 900;
+			if (canOpen) {
+				door.opened = true;
+				const flags = window.storyFlags || (window.storyFlags = {});
+				flags[door.id] = true;
+				removeRemovableWallSegment(door.handle);
+				if (window.scene) window.scene.remove(door.panel);
+				if (typeof window.SFX !== "undefined" && typeof window.SFX.chocoRumble === "function") window.SFX.chocoRumble();
+				if (typeof window.showToast === "function") window.showToast(`${nutrientName}の扉が開いた！`);
+				if (door.onOpen) door.onOpen();
+			} else if (typeof window.showToast === "function") {
+				window.showToast(`${nutrientName}の仲間がいると開きそうだ……（開けなくても先へ進めるよ）`);
+			}
+			return;
+		}
+		if (performance.now() > door.hintUntil) {
+			door.hintUntil = performance.now() + 2400;
+			if (typeof window.showToast === "function") {
+				window.showToast(canOpen ? `${interactPressLabel()} ${nutrientName}の扉をあける` : `${nutrientName}の扉だ。開けなくても先へ進めるよ。${nutrientName}の仲間がいると開きそう`);
+			}
+		}
+	}
+}
+if (typeof window !== "undefined") window.updateNutritionDoors = updateNutritionDoors;
+let crackedSecrets = [];
+let crackedSecretInteractionUntil = 0;
+/** ひび割れの見た目 (暗い細い箱を数本)。近づいたときだけ見える (確かめる段階) */
+function buildCrackOverlay() {
+	const g = new THREE.Group();
+	const mat = new THREE.MeshBasicMaterial({ color: 1707268 });
+	const lines = [
+		[
+			0,
+			.7,
+			.06,
+			.7
+		],
+		[
+			.18,
+			.45,
+			.05,
+			.4
+		],
+		[
+			-.15,
+			.5,
+			.05,
+			.5
+		],
+		[
+			.05,
+			.25,
+			.04,
+			.3
+		]
+	];
+	for (const [x, y, w, h] of lines) {
+		const m = new THREE.Mesh(new THREE.BoxGeometry(w, h, .03), mat);
+		m.position.set(x, y, 0);
+		m.rotation.z = x * 2.2;
+		g.add(m);
+	}
+	g.visible = false;
+	return g;
+}
+function buildCrackedSecretMesh(kind) {
+	const g = new THREE.Group();
+	if (kind === "stone") {
+		const stone = new THREE.Mesh(new THREE.DodecahedronGeometry(.55, 0), new THREE.MeshStandardMaterial({
+			color: 9080726,
+			flatShading: true,
+			roughness: .9
+		}));
+		stone.position.y = .4;
+		stone.castShadow = true;
+		g.add(stone);
+	} else if (kind === "shelf") {
+		const frameMat = new THREE.MeshStandardMaterial({
+			color: 9067054,
+			flatShading: true,
+			roughness: .85
+		});
+		const shelf = new THREE.Mesh(new THREE.BoxGeometry(1.8, 2, .5), frameMat);
+		shelf.position.y = 1;
+		shelf.castShadow = true;
+		g.add(shelf);
+		const fruitColors = [
+			0xe84f5b,
+			0xf6bd3d,
+			6473578,
+			0xffa83a
+		];
+		for (let i = 0; i < 4; i++) {
+			const fruit = new THREE.Mesh(new THREE.SphereGeometry(.17, 8, 8), new THREE.MeshStandardMaterial({
+				color: fruitColors[i],
+				flatShading: true,
+				roughness: .6
+			}));
+			fruit.position.set(-.6 + i * .4, 1.45, .3);
+			g.add(fruit);
+		}
+	} else if (kind === "tree") {
+		const trunk = new THREE.Mesh(new THREE.CylinderGeometry(.14, .2, 1.1, 6), new THREE.MeshStandardMaterial({
+			color: 5914664,
+			flatShading: true,
+			roughness: .9
+		}));
+		trunk.position.y = .55;
+		trunk.castShadow = true;
+		g.add(trunk);
+		const canopy = new THREE.Mesh(new THREE.SphereGeometry(.85, 8, 8), new THREE.MeshStandardMaterial({
+			color: 4885050,
+			flatShading: true,
+			roughness: .8
+		}));
+		canopy.position.y = 1.7;
+		canopy.castShadow = true;
+		g.add(canopy);
+		for (let i = 0; i < 3; i++) {
+			const melon = new THREE.Mesh(new THREE.SphereGeometry(.2, 8, 8), new THREE.MeshStandardMaterial({
+				color: 0x9fd06a,
+				flatShading: true,
+				roughness: .6
+			}));
+			melon.position.set(Math.cos(i * 2.1) * .6, 1.45, Math.sin(i * 2.1) * .6);
+			g.add(melon);
+		}
+	} else if (kind === "coal") {
+		// coal: 炭の山 (黒い塊の集まりに、赤く光る炭を少し混ぜる。ステージ7の炭掘り用)
+		const coalMat = new THREE.MeshStandardMaterial({
+			color: 1841690,
+			flatShading: true,
+			roughness: .95
+		});
+		const emberMat = new THREE.MeshStandardMaterial({
+			color: 0xff5a1e,
+			emissive: 0xff3c00,
+			emissiveIntensity: .8,
+			flatShading: true
+		});
+		const chunks = [
+			[
+				0,
+				.3,
+				0,
+				.42
+			],
+			[
+				.42,
+				.2,
+				.18,
+				.3
+			],
+			[
+				-.4,
+				.2,
+				-.12,
+				.28
+			],
+			[
+				.15,
+				.18,
+				-.4,
+				.26
+			],
+			[
+				-.18,
+				.2,
+				.38,
+				.24
+			]
+		];
+		for (const [cx, cy, cz, cr] of chunks) {
+			const chunk = new THREE.Mesh(new THREE.DodecahedronGeometry(cr, 0), coalMat);
+			chunk.position.set(cx, cy, cz);
+			chunk.castShadow = true;
+			g.add(chunk);
+		}
+		const ember = new THREE.Mesh(new THREE.DodecahedronGeometry(.16, 0), emberMat);
+		ember.position.set(.1, .55, .05);
+		g.add(ember);
+	} else if (kind === "shell") {
+		// shell: 水面の貝殻の模様 (扇形に並んだ貝殻。ステージ6の浅い隠し)
+		const shellMat = new THREE.MeshStandardMaterial({
+			color: 0xf6e3c8,
+			flatShading: true,
+			roughness: .45,
+			emissive: 9071162,
+			emissiveIntensity: .25
+		});
+		const shellMat2 = new THREE.MeshStandardMaterial({
+			color: 0xffc8d8,
+			flatShading: true,
+			roughness: .45,
+			emissive: 9063002,
+			emissiveIntensity: .25
+		});
+		for (let i = 0; i < 7; i++) {
+			const a = (i / 6 - .5) * 1.9;
+			const shell = new THREE.Mesh(new THREE.SphereGeometry(.17, 7, 5), i % 2 === 0 ? shellMat : shellMat2);
+			shell.scale.set(1, .35, 1.3);
+			shell.position.set(Math.sin(a) * .75, .16, Math.cos(a) * .55);
+			shell.rotation.y = a;
+			g.add(shell);
+		}
+		const center = new THREE.Mesh(new THREE.SphereGeometry(.2, 7, 5), shellMat2);
+		center.scale.set(1, .35, 1.3);
+		center.position.y = .16;
+		g.add(center);
+	} else {
+		// bamboo: 竹の影 (細い竹を数本立て、影の模様を手がかりにする)
+		const bambooMat = new THREE.MeshStandardMaterial({
+			color: 3828270,
+			flatShading: true,
+			roughness: .8
+		});
+		for (let i = 0; i < 5; i++) {
+			const pole = new THREE.Mesh(new THREE.CylinderGeometry(.06, .06, 2.6, 5), bambooMat);
+			pole.position.set(-.7 + i * .35, 1.3, i % 2 * .3 - .15);
+			pole.castShadow = true;
+			g.add(pole);
+		}
+	}
+	return g;
+}
+/**
+* ひび割れの隠しを置く (2026/12/09 追加・迷宮再設計 Phase 2)。
+* 手がかりは3段階: 遠くでは音 (トースト) → 近づくとひびが見える → Zで開く。
+* 光るマーカーは使わない。開いた状態は storyFlags[id] に保存する。
+* visibleWhen が false の間は姿も手がかりも出ない (池底の石など)。
+*/
+function spawnCrackedSecret(x, z, opts) {
+	const mesh = buildCrackedSecretMesh(opts.kind);
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(mesh);
+	const crackMesh = buildCrackOverlay();
+	crackMesh.position.set(x, .1, z + .45);
+	if (window.scene) window.scene.add(crackMesh);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(crackMesh);
+	const flags = window.storyFlags || {};
+	const secret = {
+		id: opts.id,
+		kind: opts.kind,
+		x,
+		z,
+		mesh,
+		crackMesh,
+		opened: !!flags[opts.id],
+		soundUntil: 0,
+		hintUntil: 0,
+		shakeT: 0,
+		onOpen: opts.onOpen || null,
+		visibleWhen: opts.visibleWhen || null,
+		soundText: opts.soundText || "……どこかで カサッと音がした",
+		nearText: opts.nearText || "ひびが入っている。調べられそうだ"
+	};
+	if (secret.opened) applyCrackedSecretOpenedVisual(secret);
+	crackedSecrets.push(secret);
+	return secret;
+}
+if (typeof window !== "undefined") window.spawnCrackedSecret = spawnCrackedSecret;
+/** 開いたあとの見た目 (石は沈む・棚はずれる・木は実が落ちる・竹は倒れる) */
+function applyCrackedSecretOpenedVisual(secret) {
+	secret.crackMesh.visible = false;
+	if (secret.kind === "stone" || secret.kind === "coal") secret.mesh.position.y = -.35;
+	else if (secret.kind === "shelf") secret.mesh.position.x += 1.1;
+	else if (secret.kind === "bamboo") secret.mesh.rotation.z = .5;
+	else if (secret.kind === "shell") secret.mesh.position.y = -.08;
+}
+function openCrackedSecret(secret) {
+	secret.opened = true;
+	const flags = window.storyFlags || (window.storyFlags = {});
+	flags[secret.id] = true;
+	applyCrackedSecretOpenedVisual(secret);
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.chocoRumble === "function") window.SFX.chocoRumble();
+	if (secret.onOpen) secret.onOpen();
+}
+/** ひび割れの隠しの手がかりとZキー開錠判定 (毎フレーム呼び出す) */
+function updateCrackedSecrets(dt = .016) {
+	if (currentMapMode !== "stage" || !crackedSecrets.length) return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (window.battleState) return;
+	const player = window.player;
+	const keys = window.keys || {};
+	if (!player) return;
+	for (const secret of crackedSecrets) {
+		const visible = !secret.visibleWhen || secret.visibleWhen();
+		secret.mesh.visible = visible;
+		if (!visible) {
+			secret.crackMesh.visible = false;
+			continue;
+		}
+		if (secret.shakeT > 0) {
+			secret.shakeT = Math.max(0, secret.shakeT - dt);
+			secret.mesh.rotation.z = Math.sin(secret.shakeT * 40) * .06 * (secret.shakeT / .6);
+			if (secret.shakeT === 0) secret.mesh.rotation.z = 0;
+		}
+		if (secret.opened) continue;
+		const dist = Math.hypot(player.position.x - secret.x, player.position.z - secret.z);
+		// 段階1: 遠くでは音だけ (気づく)
+		if (dist < 7 && dist >= 2.2 && performance.now() > secret.soundUntil) {
+			secret.soundUntil = performance.now() + 7e3;
+			if (typeof window.showToast === "function") window.showToast(secret.soundText);
+		}
+		// 段階2: 近づくとひびが見える (確かめる)
+		secret.crackMesh.visible = dist < 4.5;
+		if (dist >= 2.2) continue;
+		// 段階3: Zで開く
+		if ((keys["z"] || keys["enter"]) && performance.now() > crackedSecretInteractionUntil) {
+			crackedSecretInteractionUntil = performance.now() + 900;
+			if (secret.kind === "tree") secret.shakeT = .6;
+			openCrackedSecret(secret);
+			return;
+		}
+		if (performance.now() > secret.hintUntil) {
+			secret.hintUntil = performance.now() + 2400;
+			if (typeof window.showToast === "function") window.showToast(`${interactPressLabel()} ${secret.nearText}`);
+		}
+	}
+}
+if (typeof window !== "undefined") window.updateCrackedSecrets = updateCrackedSecrets;
+let hiddenPitfalls = [];
+let returnLadders = [];
+let returnLadderInteractionUntil = 0;
+/**
+* 落とし穴の隠しを置く (2026/12/09 追加・迷宮再設計 Phase 2)。
+* 踏むと落ちて小部屋 (landingX/Z) へ着地する。ダメージは無い。
+* 戻りは spawnReturnLadder のはしごで元の場所へ戻る。
+*/
+function spawnHiddenPitfall(x, z, landingX, landingZ, id, opts = {}) {
+	const hole = new THREE.Mesh(new THREE.CircleGeometry(.85, 12), new THREE.MeshBasicMaterial({ color: 656899 }));
+	hole.rotation.x = -Math.PI / 2;
+	hole.position.set(x, .03, z);
+	hole.visible = false;
+	if (window.scene) window.scene.add(hole);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(hole);
+	const pit = {
+		id,
+		x,
+		z,
+		landingX,
+		landingZ,
+		fallT: -1,
+		armed: opts.armed !== false
+	};
+	pit.hole = hole;
+	hiddenPitfalls.push(pit);
+	return pit;
+}
+if (typeof window !== "undefined") window.spawnHiddenPitfall = spawnHiddenPitfall;
+/** 落とし穴の隠しを有効化する (手がかりを調べたあとに崩れる形で使う) */
+function armHiddenPitfall(id) {
+	const pit = hiddenPitfalls.find((p) => p.id === id);
+	if (pit) pit.armed = true;
+}
+if (typeof window !== "undefined") window.armHiddenPitfall = armHiddenPitfall;
+/** 落とし穴の小部屋から戻るはしごを置く */
+function spawnReturnLadder(x, z, targetX, targetZ) {
+	const ladderMat = new THREE.MeshStandardMaterial({
+		color: 9067054,
+		flatShading: true,
+		roughness: .85
+	});
+	const g = new THREE.Group();
+	for (const dx of [-.3, .3]) {
+		const pole = new THREE.Mesh(new THREE.CylinderGeometry(.05, .05, 2.2, 5), ladderMat);
+		pole.position.set(dx, 1.1, 0);
+		g.add(pole);
+	}
+	for (let i = 0; i < 4; i++) {
+		const rung = new THREE.Mesh(new THREE.BoxGeometry(.65, .07, .07), ladderMat);
+		rung.position.set(0, .35 + i * .5, 0);
+		g.add(rung);
+	}
+	g.position.set(x, 0, z);
+	if (window.scene) window.scene.add(g);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(g);
+	returnLadders.push({
+		x,
+		z,
+		targetX,
+		targetZ,
+		hintUntil: 0
+	});
+}
+if (typeof window !== "undefined") window.spawnReturnLadder = spawnReturnLadder;
+const HIDDEN_PITFALL_TRIGGER_DIST = 1.1;
+const HIDDEN_PITFALL_REARM_DIST = 3;
+const RETURN_LADDER_TRIGGER_DIST = 1.8;
+/** 落とし穴の1フレーム分の判定: 再武装 (中心から離れたら) と落下開始 */
+function pitfallFrameStep(armed, dist) {
+	let nextArmed = armed;
+	if (!nextArmed && dist > HIDDEN_PITFALL_REARM_DIST) nextArmed = true;
+	return {
+		armed: nextArmed,
+		shouldFall: nextArmed && dist < HIDDEN_PITFALL_TRIGGER_DIST
+	};
+}
+/**
+* はしごの戻り先が落とし穴の判定中心と重なるときの安全な着地点。
+* 判定範囲 (1.1) の外で、壁・障害物に当たらない場所を8方向から探す。
+* 見つからなければ中心を返す (戻り直後の無効化で再落下は防ぐ)。
+*/
+function pitfallSafeReturnSpot(pitX, pitZ, isBlocked) {
+	const dirs = [
+		[1, 0],
+		[-1, 0],
+		[0, 1],
+		[0, -1],
+		[1, 1],
+		[1, -1],
+		[-1, 1],
+		[-1, -1]
+	];
+	for (const d of [
+		1.7,
+		2.2,
+		1.4
+	]) {
+		for (const [dx, dz] of dirs) {
+			const len = Math.hypot(dx, dz);
+			const x = pitX + dx / len * d;
+			const z = pitZ + dz / len * d;
+			if (!isBlocked(x, z)) return {
+				x,
+				z
+			};
+		}
+	}
+	return {
+		x: pitX,
+		z: pitZ
+	};
+}
+/**
+* はしごで戻る先を決める (2026/12/10 修正)。
+* 戻り先が落とし穴の中心と重なっていると、登った直後に再落下して往復ループになる
+* (下の小部屋で再武装されてしまうため)。その場合は落とし穴を無効化し、
+* 判定範囲の外の安全な着地点へずらす。範囲を出て入り直せば再び落ちられる。
+*/
+function resolveLadderReturn(ladder, pitfalls, isBlocked) {
+	const pit = pitfalls.find((p) => Math.hypot(p.x - ladder.targetX, p.z - ladder.targetZ) < .01);
+	if (!pit) return {
+		x: ladder.targetX,
+		z: ladder.targetZ,
+		disarmPitId: null
+	};
+	const spot = pitfallSafeReturnSpot(pit.x, pit.z, isBlocked);
+	return {
+		x: spot.x,
+		z: spot.z,
+		disarmPitId: pit.id
+	};
+}
+/** ワープ (落下・はしご・滝の裏など) で位置が跳んだか。跳んだ直後はZ押しっぱなしで反対側の判定を発火させない */
+function isTeleportJump(lastX, lastZ, x, z) {
+	return Math.hypot(x - lastX, z - lastZ) > 2;
+}
+let returnLadderKeyLatch = false;
+let lastPitfallPlayerX = NaN;
+let lastPitfallPlayerZ = NaN;
+/** ワープ直後のZ押しっぱなしで反対側の判定 (はしご・滝の裏) を発火させないためのラッチ状態 */
+function returnLadderKeyLatched() {
+	return returnLadderKeyLatch;
+}
+if (typeof window !== "undefined") window.returnLadderKeyLatched = returnLadderKeyLatched;
+/** 落とし穴の隠しの落下と戻りはしごの判定 (毎フレーム呼び出す) */
+function updateHiddenPitfalls(dt = .016) {
+	if (currentMapMode !== "stage") return;
+	const player = window.player;
+	if (!player) return;
+	const keys = window.keys || {};
+	const keyHeld = !!(keys["z"] || keys["enter"]);
+	// ワープ直後は、キーを離すまで反対側の判定を発火させない (往復ループ防止)
+	if (!keyHeld) returnLadderKeyLatch = false;
+	else if (!Number.isNaN(lastPitfallPlayerX) && isTeleportJump(lastPitfallPlayerX, lastPitfallPlayerZ, player.position.x, player.position.z)) {
+		returnLadderKeyLatch = true;
+	}
+	lastPitfallPlayerX = player.position.x;
+	lastPitfallPlayerZ = player.position.z;
+	for (const pit of hiddenPitfalls) {
+		if (pit.fallT >= 0) {
+			pit.fallT += dt / .55;
+			player.position.y = -2.2 * Math.min(1, pit.fallT);
+			if (pit.fallT >= 1) {
+				pit.fallT = -1;
+				pit.armed = false;
+				player.position.set(pit.landingX, 0, pit.landingZ);
+				// 着地点ははしごの判定範囲内 (1.2) のため、Z押しっぱなしで即登り直さないようラッチする
+				returnLadderKeyLatch = true;
+				if (typeof window.showToast === "function") window.showToast("下に 小さな部屋があった！");
+			}
+			continue;
+		}
+		const dist = Math.hypot(player.position.x - pit.x, player.position.z - pit.z);
+		const step = pitfallFrameStep(pit.armed, dist);
+		pit.armed = step.armed;
+		if (step.shouldFall && !window.battleState) {
+			pit.fallT = 0;
+			pit.hole.visible = true;
+			if (typeof window.SFX !== "undefined" && typeof window.SFX.pitfallFall === "function") window.SFX.pitfallFall();
+			if (typeof window.showToast === "function") window.showToast("ズズズ……ゆかが 抜けた！");
+		}
+	}
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (window.battleState) return;
+	for (const ladder of returnLadders) {
+		const dist = Math.hypot(player.position.x - ladder.x, player.position.z - ladder.z);
+		if (dist > RETURN_LADDER_TRIGGER_DIST) continue;
+		if (keyHeld && !returnLadderKeyLatch && performance.now() > returnLadderInteractionUntil) {
+			returnLadderInteractionUntil = performance.now() + 900;
+			returnLadderKeyLatch = true;
+			const isBlocked = (x, z) => typeof collidesWithWalls === "function" && collidesWithWalls(x, z, .4) || typeof checkCollision === "function" && checkCollision(x, z, .5);
+			const dest = resolveLadderReturn(ladder, hiddenPitfalls, isBlocked);
+			if (dest.disarmPitId) {
+				const pit = hiddenPitfalls.find((p) => p.id === dest.disarmPitId);
+				if (pit) pit.armed = false;
+			}
+			player.position.set(dest.x, 0, dest.z);
+			if (typeof window.showToast === "function") window.showToast("はしごを のぼって戻った");
+			return;
+		}
+		if (performance.now() > ladder.hintUntil) {
+			ladder.hintUntil = performance.now() + 2400;
+			if (typeof window.showToast === "function") window.showToast(`${interactPressLabel()} はしごをのぼる`);
+		}
+	}
+}
+if (typeof window !== "undefined") window.updateHiddenPitfalls = updateHiddenPitfalls;
+/**
+* グリッドの外の小部屋を作る (2026/12/09 追加)。
+* 4面のうち openDir の面だけ開けておき、扉 (栄養の扉など) は呼び出し側が置く。
+* 床パッチも敷く (ステージ2の西の部屋と同じ方法)。
+*/
+function buildMazeOutsideRoom(cx, cz, openDir) {
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	if (openDir !== "N") addWallSegment(cx, cz - cellConst / 2, cellConst, wallThick);
+	if (openDir !== "S") addWallSegment(cx, cz + cellConst / 2, cellConst, wallThick);
+	if (openDir !== "W") addWallSegment(cx - cellConst / 2, cz, wallThick, cellConst);
+	if (openDir !== "E") addWallSegment(cx + cellConst / 2, cz, wallThick, cellConst);
+	if (typeof mazeFloorMat !== "undefined" && mazeFloorMat && window.scene) {
+		const patch = new THREE.Mesh(new THREE.PlaneGeometry(cellConst, cellConst), mazeFloorMat);
+		patch.rotation.x = -Math.PI / 2;
+		patch.position.set(cx, .02, cz);
+		patch.receiveShadow = true;
+		window.scene.add(patch);
+		stageDecorations.push(patch);
+	}
+}
+if (typeof window !== "undefined") window.buildMazeOutsideRoom = buildMazeOutsideRoom;
+let jellyRects = [];
+let jellySlideDir = null;
+let jellySlideLastX = 0;
+let jellySlideLastZ = 0;
+let jellySlideStuckT = 0;
+let jellyPitfallTiles = [];
+let jellyHintShown = false;
+const JELLY_SLIDE_SPEED = 7.5;
+/** ゼリーの床の案内を出す距離 (床の縁から) */
+const JELLY_HINT_DISTANCE = 3.5;
+/** 滑る方向を決める (入力ベクトルを正規化。ほぼ0なら null) (純粋関数) */
+function computeJellySlideDirection(vx, vz) {
+	const len = Math.hypot(vx, vz);
+	if (len < .5) return null;
+	return {
+		dx: vx / len,
+		dz: vz / len
+	};
+}
+if (typeof window !== "undefined") window.computeJellySlideDirection = computeJellySlideDirection;
+/** 座標がゼリーの床の上か (純粋関数) */
+function jellyRectAt(rects, x, z) {
+	for (const r of rects) {
+		if (x >= r.minX && x <= r.maxX && z >= r.minZ && z <= r.maxZ) return r;
+	}
+	return null;
+}
+if (typeof window !== "undefined") window.jellyRectAt = jellyRectAt;
+/** 座標からゼリーの床の縁までの距離 (床の上なら0) (純粋関数) */
+function jellyRectDistance(rect, x, z) {
+	const dx = Math.max(rect.minX - x, 0, x - rect.maxX);
+	const dz = Math.max(rect.minZ - z, 0, z - rect.maxZ);
+	return Math.hypot(dx, dz);
+}
+if (typeof window !== "undefined") window.jellyRectDistance = jellyRectDistance;
+/** ゼリーの床に近づいたときの案内文 (純粋関数) */
+function jellyNearHintText(kind) {
+	return kind === "wet" ? "濡れた床だ！ 乗ると滑って止まれないよ" : "ゼリーの床だ！ 乗ると滑って止まれないよ";
+}
+if (typeof window !== "undefined") window.jellyNearHintText = jellyNearHintText;
+/**
+* ゼリーの床を敷く (2026/12/09 追加・迷宮再設計 Phase 2)。
+* 乗ると滑って止まれない。滑る向きは入ったときの移動方向で、
+* 床を出るか壁にぶつかるまで滑り続ける。ダメージは無い。
+*/
+function addJellyRect(cx, cz, w, d, kind = "jelly") {
+	const rect = {
+		minX: cx - w / 2,
+		maxX: cx + w / 2,
+		minZ: cz - d / 2,
+		maxZ: cz + d / 2,
+		kind
+	};
+	jellyRects.push(rect);
+	const color = kind === "jelly" ? 0xff8fb3 : 6994152;
+	const mesh = new THREE.Mesh(new THREE.BoxGeometry(w, .08, d), new THREE.MeshStandardMaterial({
+		color,
+		transparent: true,
+		opacity: .55,
+		roughness: .25,
+		emissive: color,
+		emissiveIntensity: .12
+	}));
+	mesh.position.set(cx, .04, cz);
+	mesh.receiveShadow = true;
+	if (window.scene) window.scene.add(mesh);
+	if (typeof stageDecorations !== "undefined") stageDecorations.push(mesh);
+	return rect;
+}
+if (typeof window !== "undefined") window.addJellyRect = addJellyRect;
+/** ゼリーの滑りすぎ先の落とし穴 (落ちるとふりだしに戻る既存の落とし穴を使う) */
+function addJellyPitfall(x, z, r, c) {
+	if (typeof spawnPitfallTile !== "function") return;
+	const pit = spawnPitfallTile(x, z, r, c);
+	if (pit) jellyPitfallTiles.push(pit);
+}
+if (typeof window !== "undefined") window.addJellyPitfall = addJellyPitfall;
+/**
+* 移動ベクトルをゼリーの床に合わせて調整する (main.ts の移動処理から呼ぶ)。
+* 床の上では滑り方向の速度に置き換わり、入力では止まれない。
+*/
+function getJellySlideVelocity(x, z, velX, velZ) {
+	const rect = jellyRectAt(jellyRects, x, z) || jellyRectAt(jellyRects, x + velX * .016, z + velZ * .016);
+	if (!rect) return {
+		x: velX,
+		z: velZ
+	};
+	if (!jellySlideDir) {
+		jellySlideDir = computeJellySlideDirection(velX, velZ);
+		if (!jellySlideDir) return {
+			x: velX,
+			z: velZ
+		};
+		jellySlideLastX = x;
+		jellySlideLastZ = z;
+		jellySlideStuckT = 0;
+	}
+	return {
+		x: jellySlideDir.dx * JELLY_SLIDE_SPEED,
+		z: jellySlideDir.dz * JELLY_SLIDE_SPEED
+	};
+}
+if (typeof window !== "undefined") window.getJellySlideVelocity = getJellySlideVelocity;
+/** ゼリーの滑りの終了判定と落とし穴の再武装 (毎フレーム呼び出す) */
+function updateJellyFloors(dt = .016) {
+	if (currentMapMode !== "stage") return;
+	const player = window.player;
+	if (!player) return;
+	// 2026/12/10 追加: 床に近づいた時点で一度だけ案内を出す (乗る前に分かるように)
+	if (!jellyHintShown) {
+		for (const rect of jellyRects) {
+			if (jellyRectDistance(rect, player.position.x, player.position.z) < JELLY_HINT_DISTANCE) {
+				jellyHintShown = true;
+				if (typeof window.showToast === "function") window.showToast(jellyNearHintText(rect.kind));
+				break;
+			}
+		}
+	}
+	// 落とし穴は離れたら再び落ちられるようにする
+	for (const pit of jellyPitfallTiles) {
+		if (pit.used && Math.hypot(player.position.x - pit.x, player.position.z - pit.z) > 3) pit.used = false;
+	}
+	if (!jellySlideDir) return;
+	if (!jellyRectAt(jellyRects, player.position.x, player.position.z)) {
+		jellySlideDir = null;
+		return;
+	}
+	const moved = Math.hypot(player.position.x - jellySlideLastX, player.position.z - jellySlideLastZ);
+	jellySlideLastX = player.position.x;
+	jellySlideLastZ = player.position.z;
+	if (moved < .01) {
+		jellySlideStuckT += dt;
+		if (jellySlideStuckT > .2) {
+			jellySlideDir = null;
+			jellySlideStuckT = 0;
+		}
+	} else {
+		jellySlideStuckT = 0;
+	}
+}
+if (typeof window !== "undefined") window.updateJellyFloors = updateJellyFloors;
+/* ----- 2階改変ヘルパー (扉のずれ・一方通行ショートカット) ----- */
+/** グリッドの深いコピー (台帳用に辺を閉じた版を作るため) */
+function cloneMazeGrid(grid) {
+	return grid.map((row) => row.map((cell) => ({
+		visited: cell.visited,
+		walls: {
+			N: cell.walls.N,
+			S: cell.walls.S,
+			E: cell.walls.E,
+			W: cell.walls.W
+		}
+	})));
+}
+if (typeof window !== "undefined") window.cloneMazeGrid = cloneMazeGrid;
+/** 辺 (r,c) から dir 方向の壁が開いているか */
+function mazeEdgeOpen(grid, r, c, dir) {
+	const cell = grid[r]?.[c];
+	if (!cell) return false;
+	return dir === "E" ? !cell.walls.E : !cell.walls.S;
+}
+/** 辺 (r,c) から dir 方向の壁を開ける/閉じる (両側そろえる) */
+function setMazeEdge(grid, r, c, dir, open) {
+	const a = grid[r]?.[c];
+	const b = dir === "E" ? grid[r]?.[c + 1] : grid[r + 1]?.[c];
+	if (!a || !b) return;
+	if (dir === "E") {
+		a.walls.E = !open;
+		b.walls.W = !open;
+	} else {
+		a.walls.S = !open;
+		b.walls.N = !open;
+	}
+}
+if (typeof window !== "undefined") window.setMazeEdge = setMazeEdge;
+/** 入口から到達できるセル数 (詰み防止の検証用) */
+function mazeReachableCount(grid, cols, rows) {
+	const dist = bfsDistances(grid, cols, rows, 0, 0);
+	let n = 0;
+	for (const row of dist) for (const d of row) if (d >= 0) n++;
+	return n;
+}
+/**
+* 2階改変1「扉のずれ」: 2回目以降の入場で、ゴール近くの扉が1つずれる。
+* 閉じている辺を1つ開け、近くの開いている辺を1つ閉じる交換で、
+* 到達できるセル数が減らない場合だけ適用する。ずれた状態は以後固定。
+* 戻り値: 今回の入場でずれた状態か。
+*/
+function applyMazeDoorShift(grid, cols, rows, goal, stageNo) {
+	const flags = window.storyFlags || (window.storyFlags = {});
+	const flagKey = `stage${stageNo}F2DoorShifted`;
+	const shifted = !!flags[flagKey];
+	if (!shifted) {
+		flags[flagKey] = true;
+		return false;
+	}
+	const baseDist = bfsDistances(grid, cols, rows, 0, 0);
+	const goalDist = baseDist[goal.r][goal.c];
+	if (goalDist <= 0) return false;
+	const baseReach = mazeReachableCount(grid, cols, rows);
+	// 開ける候補: ゴール側 (距離帯55〜90%) の閉じた辺
+	const openCandidates = [];
+	// 閉じる候補: 同じ帯の開いている辺 (入口・ゴールのセルに接する辺は除く)
+	const closeCandidates = [];
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			const d = baseDist[r][c];
+			if (d < 0) continue;
+			const band = d / goalDist;
+			if (band < .5 || band > .95) continue;
+			if (r === 0 && c === 0 || r === goal.r && c === goal.c) continue;
+			for (const dir of ["E", "S"]) {
+				const nr = dir === "S" ? r + 1 : r;
+				const nc = dir === "E" ? c + 1 : c;
+				if (nr >= rows || nc >= cols) continue;
+				if (nr === 0 && nc === 0 || nr === goal.r && nc === goal.c) continue;
+				if (mazeEdgeOpen(grid, r, c, dir)) closeCandidates.push({
+					r,
+					c,
+					dir
+				});
+				else openCandidates.push({
+					r,
+					c,
+					dir
+				});
+			}
+		}
+	}
+	for (const openEdge of openCandidates) {
+		for (const closeEdge of closeCandidates) {
+			if (Math.abs(openEdge.r - closeEdge.r) + Math.abs(openEdge.c - closeEdge.c) > 3) continue;
+			setMazeEdge(grid, openEdge.r, openEdge.c, openEdge.dir, true);
+			setMazeEdge(grid, closeEdge.r, closeEdge.c, closeEdge.dir, false);
+			const ok = mazeReachableCount(grid, cols, rows) >= baseReach && bfsDistances(grid, cols, rows, 0, 0)[goal.r][goal.c] >= 0;
+			if (ok) return true;
+			setMazeEdge(grid, openEdge.r, openEdge.c, openEdge.dir, false);
+			setMazeEdge(grid, closeEdge.r, closeEdge.c, closeEdge.dir, true);
+		}
+	}
+	return false;
+}
+if (typeof window !== "undefined") window.applyMazeDoorShift = applyMazeDoorShift;
+/**
+* 2階改変2「一方通行ショートカット」の辺を探す。
+* 開けると入口→ゴールの距離が最も縮む閉じた辺を返す (縮みが4未満なら null)。
+*/
+function findMazeShortcutEdge(grid, cols, rows, goal) {
+	const baseDist = bfsDistances(grid, cols, rows, 0, 0);
+	const baseGoal = baseDist[goal.r][goal.c];
+	if (baseGoal <= 0) return null;
+	let best = null;
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (baseDist[r][c] < 0) continue;
+			for (const dir of ["E", "S"]) {
+				const nr = dir === "S" ? r + 1 : r;
+				const nc = dir === "E" ? c + 1 : c;
+				if (nr >= rows || nc >= cols) continue;
+				if (mazeEdgeOpen(grid, r, c, dir)) continue;
+				// 両側とも到達可能な辺だけ (未到達セルへの近道は作らない)
+				if (baseDist[nr][nc] < 0) continue;
+				setMazeEdge(grid, r, c, dir, true);
+				const nd = bfsDistances(grid, cols, rows, 0, 0)[goal.r][goal.c];
+				setMazeEdge(grid, r, c, dir, false);
+				if (nd < 0) continue;
+				const saving = baseGoal - nd;
+				if (saving >= 4 && (!best || saving > best.saving)) best = {
+					r,
+					c,
+					dir,
+					saving
+				};
+			}
+		}
+	}
+	return best;
+}
+if (typeof window !== "undefined") window.findMazeShortcutEdge = findMazeShortcutEdge;
+/**
+* ショートカットの辺に取り外し壁を置き、ゴール側のスイッチで開く形にする。
+* 辺はグリッド上は開けた状態で壁を作り、取り外し壁で塞ぐ (Phase 1と同じ方法)。
+* スイッチはゴール側 (距離帯70%以上) に置くので、開くのは奥からだけ。
+*/
+function setupMazeShortcutGate(grid, cols, rows, edge, ledger, groupId, switchId) {
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	const cx = edge.dir === "E" ? cellToWorldX(edge.c) + cellConst / 2 : cellToWorldX(edge.c);
+	const cz = edge.dir === "S" ? cellToWorldZ(edge.r) + cellConst / 2 : cellToWorldZ(edge.r);
+	const handle = edge.dir === "E" ? addRemovableWallSegment(cx, cz, wallThick, cellConst) : addRemovableWallSegment(cx, cz, cellConst, wallThick);
+	registerSwitchGate(handle, groupId, 1);
+	const spot = ledger.pick("gimmick", {
+		bandMin: .7,
+		minSeparation: 1
+	});
+	if (!spot) return false;
+	spawnSwitchButton(cellToWorldX(spot.c), cellToWorldZ(spot.r), groupId, switchId, 9067068);
+	return true;
+}
+if (typeof window !== "undefined") window.setupMazeShortcutGate = setupMazeShortcutGate;
+/** 指定座標(x,z)が壁コライダーと衝突しているか判定 */
+/** 壁AABBへのめり込みの深さ。0以下なら当たっていない。箱の外では「半径−箱までの距離」、
+* 箱の中では「半径＋いちばん近い面までの距離」で、深いほど大きい。 */
+function wallPenetrationDepth(w, x, z, radius) {
+	const cx = Math.max(w.minX, Math.min(x, w.maxX));
+	const cz = Math.max(w.minZ, Math.min(z, w.maxZ));
+	const dx = x - cx, dz = z - cz;
+	const d2 = dx * dx + dz * dz;
+	if (d2 > 0) return radius - Math.sqrt(d2);
+	const face = Math.min(x - w.minX, w.maxX - x, z - w.minZ, w.maxZ - z);
+	return radius + face;
+}
+function collidesWithWalls(x, z, radius, fromX, fromZ) {
+	for (const w of mazeWallColliders) {
+		const depth = wallPenetrationDepth(w, x, z, radius);
+		if (depth <= 0) continue;
+		// 2026/12/09 修正(詰み防止): すでに壁の中にいる(家の退出・ワープなどで入ってしまった)
+		// ときは、めり込みが深くならない動きだけは許す。以前は内側から出る動きまで止めて、
+		// 家を出た直後に柵の壁の中で一歩も動けなくなった(実機報告)。丸型障害物(checkCollision)
+		// には前から同じ救済があり、壁側に無かった。
+		if (typeof fromX === "number" && typeof fromZ === "number") {
+			const fromDepth = wallPenetrationDepth(w, fromX, fromZ, radius);
+			if (fromDepth > 0 && depth <= fromDepth + 1e-6) continue;
+		}
+		return true;
+	}
+	return false;
+}
+/**
+* 2026/11/25 追加: 飾り(岩・キノコ・小物)に丸い当たり判定(obstacles)を足す。ただし「詰まない」ことを確かめてから足す。
+* 当たり判定を足したせいで通路がふさがる・出発点やボスに行けなくなる、が起きないよう、1つずつ次を確かめる:
+*   ・重要地点(keyPoints)から、判定の輪まで十分あいている
+*   ・仮に足した状態で、出発点(keyPoints[0])から行ける場所が「その輪の分だけ」しか減らない(=どこも切り離されない)
+*   ・足す前に行けた重要地点に、足したあとも行ける
+* 条件を満たさない飾りには当たり判定をつけない(見た目だけ。すり抜けられる)。
+* 行ける場所と無関係な飾り(壁の外など)にも付けない。足せた個数を返す。
+* 壁との判定は main.ts と同じ 0.4、丸型障害物との判定は 0.5 で、0.25 刻みの格子で調べる。
+*/
+function addSafePropObstacles(candidates, keyPoints) {
+	if (!candidates || candidates.length === 0 || !keyPoints || keyPoints.length === 0 || mazeWallColliders.length === 0) return 0;
+	const WALL_R = .4;
+	const PLAYER_R = .5;
+	const STEP = .25;
+	const KEY_GAP = .7;
+	let minX = Infinity, maxX = -Infinity, minZ = Infinity, maxZ = -Infinity;
+	for (const w of mazeWallColliders) {
+		minX = Math.min(minX, w.minX);
+		maxX = Math.max(maxX, w.maxX);
+		minZ = Math.min(minZ, w.minZ);
+		maxZ = Math.max(maxZ, w.maxZ);
+	}
+	minX -= 1;
+	minZ -= 1;
+	maxX += 1;
+	maxZ += 1;
+	const nx = Math.floor((maxX - minX) / STEP) + 1;
+	const nz = Math.floor((maxZ - minZ) / STEP) + 1;
+	const total = nx * nz;
+	if (total > 6e5) return 0;
+	const blocked = new Uint8Array(total);
+	// 円(中心 ox,oz・半径 reach)に重なる格子点をふさぐ。newly があれば「新しくふさいだ点」を入れる
+	const markCircle = (ox, oz, reach, newly) => {
+		const i0 = Math.max(0, Math.floor((ox - reach - minX) / STEP)), i1 = Math.min(nx - 1, Math.ceil((ox + reach - minX) / STEP));
+		const j0 = Math.max(0, Math.floor((oz - reach - minZ) / STEP)), j1 = Math.min(nz - 1, Math.ceil((oz + reach - minZ) / STEP));
+		for (let j = j0; j <= j1; j++) {
+			for (let i = i0; i <= i1; i++) {
+				const dx = minX + i * STEP - ox, dz = minZ + j * STEP - oz;
+				if (dx * dx + dz * dz >= reach * reach) continue;
+				const k = j * nx + i;
+				if (!blocked[k]) {
+					blocked[k] = 1;
+					if (newly) newly.push(k);
+				}
+			}
+		}
+	};
+	// 壁(四角)は、四角の外側 WALL_R までをふさぐ(collidesWithWalls と同じ判定)
+	for (const w of mazeWallColliders) {
+		const i0 = Math.max(0, Math.floor((w.minX - WALL_R - minX) / STEP)), i1 = Math.min(nx - 1, Math.ceil((w.maxX + WALL_R - minX) / STEP));
+		const j0 = Math.max(0, Math.floor((w.minZ - WALL_R - minZ) / STEP)), j1 = Math.min(nz - 1, Math.ceil((w.maxZ + WALL_R - minZ) / STEP));
+		for (let j = j0; j <= j1; j++) {
+			for (let i = i0; i <= i1; i++) {
+				const x = minX + i * STEP, z = minZ + j * STEP;
+				const dx = x - Math.max(w.minX, Math.min(x, w.maxX)), dz = z - Math.max(w.minZ, Math.min(z, w.maxZ));
+				if (dx * dx + dz * dz < WALL_R * WALL_R) blocked[j * nx + i] = 1;
+			}
+		}
+	}
+	obstacles.forEach((o) => markCircle(o.x, o.z, o.r + PLAYER_R, null));
+	const nodeOf = (x, z) => {
+		const i = Math.round((x - minX) / STEP), j = Math.round((z - minZ) / STEP);
+		return i < 0 || j < 0 || i >= nx || j >= nz ? -1 : j * nx + i;
+	};
+	const queue = new Int32Array(total);
+	const flood = (startK) => {
+		const seen = new Uint8Array(total);
+		if (startK < 0 || blocked[startK]) return {
+			count: 0,
+			seen
+		};
+		let head = 0, tail = 0;
+		queue[tail++] = startK;
+		seen[startK] = 1;
+		while (head < tail) {
+			const k = queue[head++];
+			const i = k % nx;
+			if (i > 0 && !blocked[k - 1] && !seen[k - 1]) {
+				seen[k - 1] = 1;
+				queue[tail++] = k - 1;
+			}
+			if (i < nx - 1 && !blocked[k + 1] && !seen[k + 1]) {
+				seen[k + 1] = 1;
+				queue[tail++] = k + 1;
+			}
+			if (k >= nx && !blocked[k - nx] && !seen[k - nx]) {
+				seen[k - nx] = 1;
+				queue[tail++] = k - nx;
+			}
+			if (k + nx < total && !blocked[k + nx] && !seen[k + nx]) {
+				seen[k + nx] = 1;
+				queue[tail++] = k + nx;
+			}
+		}
+		return {
+			count: tail,
+			seen
+		};
+	};
+	const startK = nodeOf(keyPoints[0].x, keyPoints[0].z);
+	let state = flood(startK);
+	if (state.count === 0) return 0;
+	const keyNodes = keyPoints.map((p) => nodeOf(p.x, p.z));
+	const keyWasReachable = keyNodes.map((k) => k >= 0 && state.seen[k] === 1);
+	let added = 0;
+	for (const cand of candidates) {
+		const reach = cand.r + PLAYER_R;
+		if (keyPoints.some((p) => Math.hypot(p.x - cand.x, p.z - cand.z) < reach + KEY_GAP)) continue;
+		// 2026/12/12 追加: 壁や既存の丸障害物との間に「細い隙間」(通行幅0以上0.5未満)を
+		// 作る候補には当たり判定を付けない。隙間先のくぼみに入り込んで出られなくなる
+		// ポケット防止(実プレイ検証で確定。詰まった柵角の通行幅は0.25だった)。
+		// 通路中央の小物が作る0.5以上の両側通路は従来通り許可する。
+		// 隙間が閉じている(通行幅<0)場合は従来通り下の到達確認で判定する。
+		const makesSlit = mazeWallColliders.some((w) => {
+			const dx = cand.x - Math.max(w.minX, Math.min(cand.x, w.maxX));
+			const dz = cand.z - Math.max(w.minZ, Math.min(cand.z, w.maxZ));
+			const passage = Math.hypot(dx, dz) - reach - WALL_R;
+			return passage >= 0 && passage < .5;
+		}) || obstacles.some((o) => {
+			const passage = Math.hypot(cand.x - o.x, cand.z - o.z) - reach - (o.r + PLAYER_R);
+			return passage >= 0 && passage < .5;
+		});
+		if (makesSlit) continue;
+		const newly = [];
+		markCircle(cand.x, cand.z, reach, newly);
+		const undo = () => {
+			for (const k of newly) blocked[k] = 0;
+		};
+		const reachedNow = newly.filter((k) => state.seen[k] === 1).length;
+		if (reachedNow === 0) {
+			undo();
+			continue;
+		}
+		const after = flood(startK);
+		const keepsKeys = keyNodes.every((k, idx) => !keyWasReachable[idx] || k >= 0 && after.seen[k] === 1);
+		if (after.count < state.count - reachedNow || !keepsKeys) {
+			undo();
+			continue;
+		}
+		obstacles.push({
+			x: cand.x,
+			z: cand.z,
+			r: cand.r
+		});
+		state = after;
+		added++;
+	}
+	return added;
+}
+window.addSafePropObstacles = addSafePropObstacles;
+/**
+* ステージ1〜13の迷路装飾を、通行可能性を確認してから当たり判定へ登録する。
+* setupMazeFloorから遅延実行し、各ステージが敵・宝箱・ボス門を配置し終えた後に評価する。
+*/
+function scheduleSafeStagePropObstacles() {
+	const generation = mazeSceneGeneration;
+	const stageNo = currentStageNo;
+	if (stageNo < 1 || stageNo > 13 || currentMapMode !== "stage") return;
+	setTimeout(() => {
+		if (generation !== mazeSceneGeneration || currentStageNo !== stageNo || currentMapMode !== "stage") return;
+		const candidates = [];
+		// 2026/12/11 修正(実機報告): 松明は torches 側に登録されるため、候補の走査に含める
+		const torchList = typeof torches !== "undefined" && Array.isArray(torches) ? torches : [];
+		[...stageDecorations, ...torchList].filter((obj) => obj?.userData?.mazePropObstacleCandidate).forEach((obj) => {
+			obj.updateWorldMatrix?.(true, true);
+			const box = new THREE.Box3().setFromObject(obj);
+			if (box.isEmpty()) return;
+			const size = box.getSize(new THREE.Vector3());
+			const center = box.getCenter(new THREE.Vector3());
+			if (size.y < .45) return;
+			const r = Math.min(.9, Math.max(.25, Math.min(size.x, size.z) * .35));
+			candidates.push({
+				x: center.x,
+				z: center.z,
+				r
+			});
+		});
+		if (!candidates.length || typeof addSafePropObstacles !== "function") return;
+		const keyPoints = [];
+		if (window.player) keyPoints.push({
+			x: window.player.position.x,
+			z: window.player.position.z
+		});
+		enemies.forEach((enemy) => {
+			if (enemy.mesh) keyPoints.push({
+				x: enemy.mesh.position.x,
+				z: enemy.mesh.position.z
+			});
+		});
+		chests.forEach((chest) => {
+			if (chest.mesh) keyPoints.push({
+				x: chest.mesh.position.x,
+				z: chest.mesh.position.z
+			});
+		});
+		if (bossGate && bossGate.x !== null && bossGate.z !== null) keyPoints.push({
+			x: bossGate.x,
+			z: bossGate.z
+		});
+		if (keyPoints.length) addSafePropObstacles(candidates, keyPoints);
+	}, 0);
+}
+window.scheduleSafeStagePropObstacles = scheduleSafeStagePropObstacles;
+/* ---------------------------------------------------------
+宝箱
+--------------------------------------------------------- */
+/**
+* @param isGolden 見た目と報酬倍率(コイン多め・装備ドロップ確定/高レア寄り)だけを決める「金色」フラグ。
+* @param isBossReward これがtrueの宝箱だけが、ものがたりアイテム(あかし)を渡し、島へ自動的に
+*   送り返す(ボス撃破直後の金の宝箱専用)。スイッチ仕掛けや隠し部屋などの「見た目は金だが
+*   探索中のおまけ報酬」の宝箱はisGoldenだけtrueにしてisBossRewardはfalseのままにする
+*   (2026/09/10 追加: 以前はisGoldenだけで両方を兼ねていたため、探索中の金の宝箱を開けると
+*   ステージクリア扱いで島に戻されてしまうバグがあった)。
+*/
+/**
+* 2026/10/23 追加: この宝箱をミミックにするか。迷路に並ぶ「ふつうの宝箱」(…-chest-行-列 / stage4-chest-番号)だけが対象で、
+* 奥の固定宝箱・金の宝箱・隠し宝箱・ボス報酬は対象外。id の文字列から決めるので、読み込み直しても同じ箱が同じ結果になる。
+*/
+function isMimicChestId(id, stageNo) {
+	if (!id || typeof stageNo !== "number") return false;
+	const first = typeof MIMIC_FIRST_STAGE !== "undefined" ? MIMIC_FIRST_STAGE : 3;
+	const oneIn = typeof MIMIC_CHEST_ONE_IN !== "undefined" ? MIMIC_CHEST_ONE_IN : 6;
+	if (stageNo < first || stageNo > 11) return false;
+	if (!/-chest-\d+(-\d+)?$/.test(id)) return false;
+	let h = 5381;
+	for (let i = 0; i < id.length; i++) h = (h * 33 ^ id.charCodeAt(i)) >>> 0;
+	return h % oneIn === 0;
+}
+/**
+* 2026/12/03 追加(db): この宝箱が「あほなミミック」か。ミミックの宝箱のうち、
+* ハッシュが 18 で割り切れるものだけがあほなミミックになる(ミミック全体の 1/3、
+* ふつうの宝箱全体では 1/18)。isMimicChestId と同じハッシュ・同じ範囲
+* (ステージ3〜11・ふつうの宝箱のみ)なので、あほなミミックは必ずミミックでもある。
+*/
+function isSillyMimicChestId(id, stageNo) {
+	if (!id || typeof stageNo !== "number") return false;
+	const first = typeof MIMIC_FIRST_STAGE !== "undefined" ? MIMIC_FIRST_STAGE : 3;
+	const oneIn = typeof SILLY_MIMIC_ONE_IN !== "undefined" ? SILLY_MIMIC_ONE_IN : 18;
+	if (stageNo < first || stageNo > 11) return false;
+	if (!/-chest-\d+(-\d+)?$/.test(id)) return false;
+	let h = 5381;
+	for (let i = 0; i < id.length; i++) h = (h * 33 ^ id.charCodeAt(i)) >>> 0;
+	return h % oneIn === 0;
+}
+/**
+* 2026/12/06 追加(宝箱レア度): 宝箱のレア度を決める。配置側の呼び出しは従来どおり
+* (isGolden / isBossReward / id) で、レア度はここで一元的に導出する。
+*  ボス報酬 → ボスの金 / 金色指定 → 金 / 隠れた場所・奥の通常宝箱 → 銀 / その他 → ブロンズ。
+* 銀の対象: 奥の固定宝箱(-f2-fixed-chest)・村の家B・村の裏の隠し宝箱・夜の宝箱・
+* 秘密の宝箱(secret / memory)・紋章の隠し箱・ステージ12の部屋の宝箱・101の船長室。
+* 宝箱IDは変えないので、開封済みの宝箱が復活したり中身が変わったりはしない。
+*/
+function chestRarityForSpawn(isGolden, id, isBossReward) {
+	if (isBossReward) return "bossGold";
+	if (isGolden) return "gold";
+	if (id) {
+		if (/-f2-fixed-chest$/.test(id)) return "silver";
+		if (/-house-b$/.test(id)) return "silver";
+		if (/-back$/.test(id)) return "silver";
+		if (/^night-chest-/.test(id)) return "silver";
+		if (/secret|memory/.test(id)) return "silver";
+		if (id === "stage9-crest-cache") return "silver";
+		if (id === "stage12-room5-chest" || id === "stage12-room6-chest") return "silver";
+		if (id === "stage101-cabin-chest") return "silver";
+	}
+	return "bronze";
+}
+window.chestRarityForSpawn = chestRarityForSpawn;
+/** レア度ごとの宝箱の色 (金具 trim / 木部 wood / マーカー / 発光)。buildChest の
+*  元色 (金具 0xd9a13c・木部 0x8a5a2a) を置き換える。宝石飾りはそのまま残す。 */
+const CHEST_RARITY_COLORS = {
+	bronze: {
+		trim: 0xcd7f32,
+		wood: 7226656,
+		marker: 0xffd9a0,
+		emissive: 0,
+		emissiveIntensity: 0
+	},
+	silver: {
+		trim: 0xdfe6f0,
+		wood: 7371402,
+		marker: 0xe8f0ff,
+		emissive: 2765892,
+		emissiveIntensity: .25
+	},
+	gold: {
+		trim: 0xffd447,
+		wood: 0xb87818,
+		marker: 0xffe45e,
+		emissive: 4859392,
+		emissiveIntensity: .35
+	},
+	bossGold: {
+		trim: 0xffd447,
+		wood: 0xb87818,
+		marker: 0xffb020,
+		emissive: 4859392,
+		emissiveIntensity: .5
+	}
+};
+function spawnChest(x, z, isGolden = false, id = null, isBossReward = false) {
+	// ボス報酬の金箱だけは従来IDがnullで、再訪時に再出現する余地があった。
+	// ステージ番号を含む固定IDにして、通常の開封済み箱と同じ保存経路へ乗せる。
+	if (isBossReward && !id) id = `stage${currentStageNo || 1}-boss-reward-chest`;
+	const rarity = chestRarityForSpawn(isGolden, id, isBossReward);
+	// 2026/12/06 変更(宝箱レア度): ボスの金の宝箱は再戦時にも出現する (初回=証のみ、
+	// 再戦=装備1品)。開封済みでも出すので、開封記録による抑制はボス報酬には掛けない。
+	// 初回かどうかは「このIDをまだ開けていない」で判定し、宝箱オブジェクトに持たせる。
+	const isFirstClearReward = isBossReward && !(id && openedChestIds.has(id));
+	// 2026/11/10 修正: 開封済みで出さなかったときは false を返す。呼び出し側(ボス撃破処理)が
+	// 「金の宝箱が出現した！」と案内して宝箱を開けるのを待ち続け、宝箱が無いのに島へ戻れなくなっていた。
+	if (!isBossReward && id && openedChestIds.has(id)) return false;
+	// ミミック化はブロンズだけ (銀・金・ボスの金は対象外)
+	if (rarity === "bronze" && isSillyMimicChestId(id, currentStageNo)) {
+		spawnSillyMimicChest(x, z, id);
+		return true;
+	}
+	if (rarity === "bronze" && isMimicChestId(id, currentStageNo)) {
+		spawnMimicChest(x, z, id);
+		return true;
+	}
+	const mesh = typeof window.buildChest === "function" ? window.buildChest() : new THREE.Group();
+	const colors = CHEST_RARITY_COLORS[rarity];
+	mesh.traverse((child) => {
+		if (!child.material?.color) return;
+		const hex = child.material.color.getHex();
+		if (hex === 0xd9a13c) child.material.color.setHex(colors.trim);
+		else if (hex === 9067050) child.material.color.setHex(colors.wood);
+		else return;
+		child.material.emissive?.setHex(colors.emissive);
+		if (child.material.emissiveIntensity !== undefined) child.material.emissiveIntensity = colors.emissiveIntensity;
+	});
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = new THREE.Mesh(new THREE.SphereGeometry(.16, 8, 8), new THREE.MeshBasicMaterial({ color: colors.marker }));
+	marker.position.y = 1.8;
+	mesh.add(marker);
+	mesh.rotation.y = (Math.random() - .5) * .4;
+	chests.push({
+		mesh,
+		opened: false,
+		isGolden: rarity === "gold" || rarity === "bossGold",
+		rarity,
+		isFirstClearReward,
+		id,
+		isMimic: false,
+		isBossReward
+	});
+	return true;
+}
+/**
+* 2026/12/09 追加(実機指摘): この場面に未開封のボス報酬宝箱が残っているか。
+* ボス撃破後の自動帰還とリタイア確認が、宝箱の取り逃しを防ぐために使う。
+*/
+function hasUnopenedBossRewardChest() {
+	return chests.some((c) => c.isBossReward && !c.opened);
+}
+window.hasUnopenedBossRewardChest = hasUnopenedBossRewardChest;
+function spawnMimicChest(x, z, id = null) {
+	if (id && openedChestIds.has(id)) return;
+	const mesh = typeof window.buildChest === "function" ? window.buildChest() : new THREE.Group();
+	mesh.position.set(x, 0, z);
+	mesh.rotation.y = (Math.random() - .5) * .4;
+	if (window.scene) window.scene.add(mesh);
+	const marker = new THREE.Mesh(new THREE.SphereGeometry(.16, 8, 8), new THREE.MeshBasicMaterial({ color: 0xff5b75 }));
+	marker.position.y = 1.8;
+	mesh.add(marker);
+	chests.push({
+		mesh,
+		opened: false,
+		isGolden: false,
+		rarity: "bronze",
+		id,
+		isMimic: true,
+		isBossReward: false
+	});
+}
+/**
+* 2026/12/03 追加(db): あほなミミックの宝箱。見た目は普通のミミックの宝箱と
+* まったく同じ(マーカーも同じピンク)にしておき、開けるまであほなミミックか
+* 分からないようにする。驚きがネタなので、見た目では区別できないのが仕様。
+*/
+function spawnSillyMimicChest(x, z, id = null) {
+	if (id && openedChestIds.has(id)) return;
+	const mesh = typeof window.buildChest === "function" ? window.buildChest() : new THREE.Group();
+	mesh.position.set(x, 0, z);
+	mesh.rotation.y = (Math.random() - .5) * .4;
+	if (window.scene) window.scene.add(mesh);
+	const marker = new THREE.Mesh(new THREE.SphereGeometry(.16, 8, 8), new THREE.MeshBasicMaterial({ color: 0xff5b75 }));
+	marker.position.y = 1.8;
+	mesh.add(marker);
+	chests.push({
+		mesh,
+		opened: false,
+		isGolden: false,
+		rarity: "bronze",
+		id,
+		isMimic: true,
+		isSillyMimic: true,
+		isBossReward: false
+	});
+}
+/** 金の宝箱の「目玉」プール (特技変更装備・船パーツ等の専用報酬の置き場所)。
+*  2026/12/06 (宝箱見直し Phase 4): 特技変更装備3品を投入した。
+*  2026/12/06 (船移動 Phase 4): 船パーツ7品も投入した (kind: 'shipPart'、
+*  定義と所持判定は ship-parts.ts 側。解禁ステージは定義の chestMinStage)。
+*  2026/12/08 変更: 店売りの基本船パーツ4品も投入した (全11品)。店は
+*  「買えば確実」、宝箱は「運」。未所持のみ出るため重複はない。
+*  2026/12/06 (装備拡充): 特技変更装備3品 (星5) と効果つき装備5品
+*  (kind: 'effectEquip'、定義は config.ts の EFFECT_EQUIP_DEFS) を投入した。
+*  実際に引けるかどうかは getAvailableChestSpecialEntries が
+*  「未所持・そのキャラ加入後のステージ以降」で絞る。 */
+const CHEST_SPECIAL_POOL = [
+	{ key: "bravePendant" },
+	{ key: "bigGameHook" },
+	{ key: "matchingRibbon" },
+	{ key: "windBandana" },
+	{ key: "danceHappi" },
+	{ key: "hokuhokuHat" },
+	{
+		key: "cheerMantle",
+		kind: "effectEquip"
+	},
+	{
+		key: "windSocks",
+		kind: "effectEquip"
+	},
+	{
+		key: "manpukuHat",
+		kind: "effectEquip"
+	},
+	{
+		key: "moistNecklace",
+		kind: "effectEquip"
+	},
+	{
+		key: "stickyApron",
+		kind: "effectEquip"
+	},
+	{
+		key: "figurehead_star",
+		kind: "shipPart"
+	},
+	{
+		key: "sail_big",
+		kind: "shipPart"
+	},
+	{
+		key: "cannon_bronze",
+		kind: "shipPart"
+	},
+	{
+		key: "hull_sturdy",
+		kind: "shipPart"
+	},
+	{
+		key: "sail_stripe",
+		kind: "shipPart"
+	},
+	{
+		key: "hull_candy",
+		kind: "shipPart"
+	},
+	{
+		key: "figurehead_whale",
+		kind: "shipPart"
+	},
+	{
+		key: "cannon_silver",
+		kind: "shipPart"
+	},
+	{
+		key: "figurehead_moon",
+		kind: "shipPart"
+	},
+	{
+		key: "hull_gold",
+		kind: "shipPart"
+	},
+	{
+		key: "cannon_gold",
+		kind: "shipPart"
+	}
+];
+/**
+* 2026/12/06 追加(宝箱見直し Phase 4): 今この宝箱から出してよい目玉プールの項目。
+* 条件: 定義がある / まだ持っていない (skillChangeKey で所持判定) /
+* ステージが定義の minStage (そのキャラ加入後のステージ) 以降。
+* イベントステージ (100番台) は消耗アイテムと同じく実効ステージ13として扱う。
+* 船パーツ (kind: 'shipPart') は ship-parts.ts の定義 (chestMinStage) と
+* 所持判定 (ownsShipPart) で同じ条件にそろえる。
+*/
+function getAvailableChestSpecialEntries(stageNo) {
+	if (!Array.isArray(CHEST_SPECIAL_POOL) || CHEST_SPECIAL_POOL.length === 0) return [];
+	const stage = typeof stageNo === "number" && Number.isFinite(stageNo) ? stageNo : 1;
+	const effective = stage >= 100 ? 13 : Math.max(1, stage);
+	const owned = new Set();
+	const ownedEffect = new Set();
+	if (typeof playerEquipInventory !== "undefined" && Array.isArray(playerEquipInventory)) {
+		playerEquipInventory.forEach((it) => {
+			if (it && typeof it.skillChangeKey === "string") owned.add(it.skillChangeKey);
+			if (it && typeof it.effectEquipKey === "string") ownedEffect.add(it.effectEquipKey);
+		});
+	}
+	return CHEST_SPECIAL_POOL.filter((entry) => {
+		if (entry.kind === "shipPart") {
+			// ship-parts.ts の API は window 経由。window が無い検証環境でも落ちないよう
+			// グローバルオブジェクトを安全に引く (ブラウザでは window === globalThis)。
+			const g = typeof window !== "undefined" ? window : globalThis;
+			const partDef = typeof g.getShipPartDef === "function" ? g.getShipPartDef(entry.key) : null;
+			if (!partDef || typeof partDef.chestMinStage !== "number") return false;
+			if (typeof g.ownsShipPart === "function" && g.ownsShipPart(entry.key)) return false;
+			return effective >= partDef.chestMinStage;
+		}
+		if (entry.kind === "effectEquip") {
+			// 2026/12/06 追加(装備拡充): 効果つき装備は EFFECT_EQUIP_DEFS の
+			// minStage と effectEquipKey の所持判定で同じ条件にそろえる。
+			const effectDef = typeof getEffectEquipDef === "function" ? getEffectEquipDef(entry.key) : null;
+			if (!effectDef) return false;
+			if (ownedEffect.has(effectDef.key)) return false;
+			return effective >= effectDef.minStage;
+		}
+		const def = typeof getSkillChangeEquipDef === "function" ? getSkillChangeEquipDef(entry.key) : null;
+		if (!def) return false;
+		if (owned.has(def.key)) return false;
+		return effective >= def.minStage;
+	});
+}
+window.getAvailableChestSpecialEntries = getAvailableChestSpecialEntries;
+/**
+* 2026/12/08 追加: 目玉プールから1品引く。
+* 出せる船パーツと装備系の両方があるときは、50%で船パーツ枠を引く
+* (船カスタマイズに触れる機会を増やすため。全品均等だと船パーツは
+* 解禁・所持状況で3割前後まで薄まる)。片方しか無ければそちらから引く。
+*/
+function pickChestSpecialEntry(available) {
+	if (!Array.isArray(available) || available.length === 0) return null;
+	const shipParts = available.filter((e) => e.kind === "shipPart");
+	const others = available.filter((e) => e.kind !== "shipPart");
+	const pool = shipParts.length && others.length ? Math.random() < .5 ? shipParts : others : shipParts.length ? shipParts : others;
+	return pool[Math.floor(Math.random() * pool.length)] ?? null;
+}
+window.pickChestSpecialEntry = pickChestSpecialEntry;
+/** 宝箱から出る消耗アイテムの候補。minStage は村のどうぐやの解放段階
+*  (battle-commands.ts の POTION_TIERS / REVIVE_TIERS の unlockStage) に合わせる。 */
+const CHEST_CONSUMABLE_POOL = [
+	{
+		key: "potion",
+		name: "きずぐすり",
+		icon: "🧪",
+		minStage: 1
+	},
+	{
+		key: "mpPotion",
+		name: "MPのくすり",
+		icon: "💧",
+		minStage: 1
+	},
+	{
+		key: "revive",
+		name: "ふっかつのくすり",
+		icon: "✨",
+		minStage: 1
+	},
+	{
+		key: "potionM",
+		name: "いいきずぐすり",
+		icon: "🧪",
+		minStage: 5
+	},
+	{
+		key: "reviveM",
+		name: "いいふっかつのくすり",
+		icon: "✨",
+		minStage: 5
+	},
+	{
+		key: "potionL",
+		name: "すごいきずぐすり",
+		icon: "🧪",
+		minStage: 12
+	},
+	{
+		key: "reviveMax",
+		name: "せいなるふっかつのくすり",
+		icon: "✨",
+		minStage: 12
+	},
+	{
+		key: "potionMax",
+		name: "まんたんぐすり",
+		icon: "🧪",
+		minStage: 13
+	}
+];
+/** 宝箱のカテゴリを1つだけ抽選する。金の「目玉」は、出せる項目が無い間は装備に合流する。 */
+function rollChestLootCategory(rarity) {
+	const w = typeof window !== "undefined" ? window : {};
+	const weights = rarity === "gold" || rarity === "bossGold" ? w.GOLDEN_CHEST_LOOT_WEIGHTS || {
+		furniture: 55,
+		equip: 25,
+		special: 15,
+		coin: 5
+	} : rarity === "silver" ? w.SILVER_CHEST_LOOT_WEIGHTS || {
+		item: 45,
+		coin: 35,
+		equip: 20
+	} : w.CHEST_LOOT_WEIGHTS || {
+		coin: 40,
+		item: 35,
+		equip: 25
+	};
+	const keys = Object.keys(weights).filter((k) => (weights[k] || 0) > 0);
+	const total = keys.reduce((sum, k) => sum + (weights[k] || 0), 0);
+	let r = Math.random() * total;
+	let picked = keys[0] || "coin";
+	for (const k of keys) {
+		r -= weights[k] || 0;
+		if (r <= 0) {
+			picked = k;
+			break;
+		}
+	}
+	if (picked === "special") {
+		// 2026/12/06 変更(宝箱見直し Phase 4): 目玉プールに出せる項目 (未所持・加入後ステージ)
+		// があるときだけ 'special' を返す。全て所持済み・解禁前なら装備に合流する。
+		const stageNo = typeof currentStageNo !== "undefined" ? currentStageNo : null;
+		const available = typeof getAvailableChestSpecialEntries === "function" ? getAvailableChestSpecialEntries(stageNo) : [];
+		if (available.length === 0) return "equip";
+		return "special";
+	}
+	return picked;
+}
+window.rollChestLootCategory = rollChestLootCategory;
+/** そのステージで出してよい消耗アイテムを1つ抽選する (進行で上位ティアが混ざる)。
+*  銀の宝箱は回復薬寄り (きずぐすり系・ふっかつ系だけ。MPのくすりは出ない)。 */
+function rollChestConsumable(stageNo, rarity = "bronze") {
+	const stage = typeof stageNo === "number" && Number.isFinite(stageNo) ? stageNo : 1;
+	const effective = stage >= 100 ? 13 : Math.max(1, stage);
+	const basePool = rarity === "silver" ? CHEST_CONSUMABLE_POOL.filter((it) => /^(potion|revive)/.test(it.key)) : CHEST_CONSUMABLE_POOL;
+	const pool = basePool.filter((it) => it.minStage <= effective);
+	const list = pool.length ? pool : basePool.slice(0, 3);
+	return list[Math.floor(Math.random() * list.length)] || list[0];
+}
+window.rollChestConsumable = rollChestConsumable;
+/**
+* 2026/12/06 追加(宝箱レア度): 金の宝箱の家具抽選。家具の定義と所持数は
+* island-decoration.ts が持つので、抽選もそちら (rollChestFurnitureKey) に任せる。
+* 全18種が対象で、未所持の種類を優先して出す (集め切りやすくするため)。
+* 家具は複数所持できる (在庫カウント制) ので、重複しても無駄にはならない。
+* 付与できたら家具の定義を返す。できない環境では null (呼び出し側でコインに振り替える)。
+*/
+function grantChestFurniture() {
+	const g = typeof window !== "undefined" ? window : globalThis;
+	if (typeof g.rollChestFurnitureKey !== "function" || typeof g.grantDecorationItem !== "function") return null;
+	const key = g.rollChestFurnitureKey();
+	if (!key || !g.grantDecorationItem(key)) return null;
+	const def = typeof g.getDecorationItemDef === "function" ? g.getDecorationItemDef(key) : null;
+	return {
+		key,
+		label: def && typeof def.label === "string" ? def.label : key,
+		icon: def && typeof def.icon === "string" ? def.icon : "🪑"
+	};
+}
+window.grantChestFurniture = grantChestFurniture;
+/**
+* 2026/12/09 追加(迷宮再設計 Phase 1): 隠しの宝箱の固定家具を1つ渡す。
+* 抽選ではなく指定の家具を出す(深い隠しの目玉を確定させるため)。
+*/
+function grantSpecificFurniture(key) {
+	const g = typeof window !== "undefined" ? window : globalThis;
+	if (typeof g.grantDecorationItem !== "function" || !g.grantDecorationItem(key)) return null;
+	const def = typeof g.getDecorationItemDef === "function" ? g.getDecorationItemDef(key) : null;
+	return {
+		key,
+		label: def && typeof def.label === "string" ? def.label : key,
+		icon: def && typeof def.icon === "string" ? def.icon : "🪑"
+	};
+}
+window.grantSpecificFurniture = grantSpecificFurniture;
+/**
+* 2026/12/06 追加(宝箱レア度): その名前の装備を今持っているか (所持リスト＋装備中)。
+* 再戦ボス宝箱で「ボス固定ドロップを既に持っているか」の判定に使う。
+*/
+function ownsEquipNamed(name) {
+	if (!name) return false;
+	if (typeof playerEquipInventory !== "undefined" && Array.isArray(playerEquipInventory) && playerEquipInventory.some((it) => it && it.name === name)) return true;
+	const g = typeof window !== "undefined" ? window : globalThis;
+	const fighters = typeof g.getPlayerFighters === "function" ? g.getPlayerFighters() : Array.isArray(g.party) ? g.party : [];
+	return fighters.some((f) => f && f.equips && [
+		"頭",
+		"服",
+		"足"
+	].some((part) => f.equips[part] && f.equips[part].name === name));
+}
+window.ownsEquipNamed = ownsEquipNamed;
+/**
+* 2026/12/09 追加(星5の希少化): ボス再戦宝箱の星5抽選。
+* 確率の定数 BOSS_REMATCH_STAR5_CHANCE は config.ts に1か所だけ置く
+* (金の宝箱のレア度ティアと並べて調整できるようにするため)。
+* 星5は「本当にレア」にする方針 (2026/12/09 ユーザー決定) で、天井保証は付けず
+* 低確率の抽選だけにする。根拠は config.ts の定数コメントと
+* test/test_boss_rematch_star5.js の監査固定を参照。
+*/
+/**
+* 2026/12/09 追加(星5の希少化): そのボスの「ホームステージ」を引く。
+* STAGE_BOSS_TYPE_IDX の逆引き (ステージ11のおにぎりロードは専用idx 40)。
+* 星5抽選プールの解禁判定 (そのボスのステージ以降でだけ出る) に使う。
+* 引けない場合は null (呼び出し側は解禁済みとして扱う)。
+*/
+function bossHomeStageForStar5(bossName) {
+	if (typeof STAGE_BOSS_TYPE_IDX === "undefined" || typeof ENEMY_TYPES === "undefined") return null;
+	let home = null;
+	for (const key of Object.keys(STAGE_BOSS_TYPE_IDX)) {
+		const idx = STAGE_BOSS_TYPE_IDX[Number(key)];
+		const t = typeof idx === "number" ? ENEMY_TYPES[idx] : null;
+		if (t && t.name === bossName) {
+			const st = Number(key);
+			if (home == null || st < home) home = st;
+		}
+	}
+	const t11 = ENEMY_TYPES[40];
+	if (t11 && t11.name === bossName) home = 11;
+	return home;
+}
+window.bossHomeStageForStar5 = bossHomeStageForStar5;
+/**
+* 2026/12/09 追加(星5の希少化): ボス再戦の星5抽選プール。
+* 「まだ持っていない名前つき星5」だけを集める (所持済みを除くため重複は出ない)。
+* 対象は BOSS_STAR5_DROP_TABLE の各ボスの星5 (効果品を所持済みのボスは
+* 振り替え先の素の星5) と、特技変更装備の星5 3品 (かぜのバンダナ等。
+* 金の宝箱の目玉プールだけでは集まり切らないため再戦側にも入れる)。
+* 解禁条件は金の宝箱の目玉と同じ考え方で、実効ステージ (イベント=13) が
+* そのボスのホームステージ / 定義の minStage 以降のものだけを出す。
+* 効果品の定義レア度が星5でない2品 (はげましのマント・はやてのくつした) は
+* 星5プールに入れない (入手は試練・目玉プール。所持後は振り替え先の素の星5が入る)。
+*/
+function getBossRematchStar5Pool(chest) {
+	const stage = typeof currentStageNo === "number" && Number.isFinite(currentStageNo) ? currentStageNo : 1;
+	const effective = stage >= 100 ? 13 : Math.max(1, stage);
+	const pool = [];
+	for (const bossName of Object.keys(BOSS_STAR5_DROP_TABLE)) {
+		const home = bossHomeStageForStar5(bossName);
+		const homeEff = home == null ? 1 : home >= 100 ? 13 : home;
+		if (homeEff > effective) continue;
+		const spec = resolveBossStar5SpecForBoss(bossName);
+		if (!spec || ownsEquipNamed(spec.name)) continue;
+		if (spec.effectEquipKey) {
+			const def = typeof getEffectEquipDef === "function" ? getEffectEquipDef(spec.effectEquipKey) : null;
+			if (def && def.rarity !== 5) continue;
+		}
+		pool.push(spec);
+	}
+	const g = typeof window !== "undefined" ? window : globalThis;
+	const skillDefs = Array.isArray(g.SKILL_CHANGE_EQUIP_DEFS) ? g.SKILL_CHANGE_EQUIP_DEFS : [];
+	for (const def of skillDefs) {
+		if (!def || def.rarity !== 5 || typeof def.name !== "string") continue;
+		if (effective < (typeof def.minStage === "number" ? def.minStage : 1)) continue;
+		if (ownsEquipNamed(def.name)) continue;
+		pool.push({
+			name: def.name,
+			part: def.part,
+			rarity: 5,
+			skillChangeKey: def.key
+		});
+	}
+	return pool;
+}
+window.getBossRematchStar5Pool = getBossRematchStar5Pool;
+/**
+* 2026/12/09 追加(星5の希少化): ボス再戦の星5抽選を1回引く。
+* 確率 BOSS_REMATCH_STAR5_CHANCE で当たり、プールから1品を返す (景品は1品だけ)。
+* 外れ・プールが空 (全種所持済み等) のときは null で、呼び出し側は
+* 従来の固定ドロップ→ランダムへ進む。天井保証は付けない。
+*/
+function rollBossRematchStar5(chest) {
+	const chance = typeof BOSS_REMATCH_STAR5_CHANCE === "number" ? BOSS_REMATCH_STAR5_CHANCE : 0;
+	if (!(chance > 0)) return null;
+	if (Math.random() >= chance) return null;
+	const pool = getBossRematchStar5Pool(chest);
+	if (!pool.length) return null;
+	const spec = pool[Math.floor(Math.random() * pool.length)];
+	return spec ? {
+		...spec,
+		fromStar5Lottery: true
+	} : null;
+}
+window.rollBossRematchStar5 = rollBossRematchStar5;
+/**
+* 2026/12/06 追加(宝箱レア度): 再戦ボス宝箱の装備1品の解決。
+* 2026/12/09 変更(星5の希少化): 装備1品の枠の中で、まず確率
+* BOSS_REMATCH_STAR5_CHANCE の星5抽選を引く (当たれば未所持の星5プールから1品)。
+* 外れたら従来の優先順位: 再戦表 (BOSS_REMATCH_DROP_TABLE・受け口)
+* → ボス固定ドロップ (未所持なら) → null (ランダム抽選にフォールバック)。
+* 試練 (EX) の特技変更装備・船パーツの優先は従来どおり getBossFixedDropSpec /
+* getBossShipPartDrop 側で扱うため、ここは通常ボスの再戦だけを見る
+* (試練の報酬箱は確定優先のまま変えない)。
+*/
+function resolveBossRematchEquipSpec(chest) {
+	const g = typeof window !== "undefined" ? window : globalThis;
+	const bossName = resolveBossNameForRewardChest(chest);
+	if (!bossName) return null;
+	const star5 = rollBossRematchStar5(chest);
+	if (star5) return star5;
+	const rematchTable = g.BOSS_REMATCH_DROP_TABLE;
+	if (rematchTable && typeof rematchTable === "object" && rematchTable[bossName]) {
+		const spec = rematchTable[bossName];
+		if (spec && typeof spec.name === "string" && !ownsEquipNamed(spec.name)) return spec;
+	}
+	const fixed = BOSS_FIXED_DROP_TABLE[bossName];
+	if (fixed && !ownsEquipNamed(fixed.name)) return fixed;
+	return null;
+}
+window.resolveBossRematchEquipSpec = resolveBossRematchEquipSpec;
+/** 消耗アイテムを所持品(consumables)に1つ足す。足せたら true */
+function grantChestConsumable(key) {
+	if (typeof consumables === "undefined" || !consumables) return false;
+	const c = consumables;
+	if (typeof c[key] !== "number") return false;
+	c[key] += 1;
+	// 2026/12/11 追加(獲得台帳): 宝箱のどうぐを入場中の獲得として記録する
+	if (typeof window !== "undefined" && typeof window.recordStageRunItem === "function") {
+		const def = CHEST_CONSUMABLE_POOL.find((it) => it.key === key);
+		window.recordStageRunItem(`consumable:${key}`, def ? def.name : key, 1, def ? def.icon : "🎒");
+	}
+	return true;
+}
+function showChestLootPopup(entries, onDone) {
+	const modal = document.getElementById("chest-loot-modal");
+	const container = document.getElementById("chest-loot-items-container");
+	const closeBtn = document.getElementById("btn-chest-loot-close");
+	if (!modal || !container) {
+		if (onDone) onDone();
+		return;
+	}
+	container.innerHTML = "";
+	entries.forEach((item, index) => {
+		const card = document.createElement("div");
+		card.className = "chest-loot-card";
+		card.style.animationDelay = `${index * .1}s`;
+		const badge = document.createElement("div");
+		badge.className = `chest-item-badge ${item.badgeClass}`;
+		badge.textContent = item.icon;
+		const info = document.createElement("div");
+		info.className = "chest-item-info";
+		const name = document.createElement("div");
+		name.className = "chest-item-name";
+		name.textContent = item.name;
+		info.appendChild(name);
+		if (item.stars || item.statTag || item.subText) {
+			const meta = document.createElement("div");
+			meta.className = "chest-item-meta";
+			if (item.stars) {
+				const starsSpan = document.createElement("span");
+				starsSpan.className = "chest-loot-stars";
+				starsSpan.textContent = item.stars;
+				meta.appendChild(starsSpan);
+			}
+			if (item.statTag) {
+				const tagSpan = document.createElement("span");
+				tagSpan.className = "chest-item-stat-tag";
+				tagSpan.textContent = item.statTag;
+				meta.appendChild(tagSpan);
+			}
+			if (item.subText) {
+				const subSpan = document.createElement("span");
+				subSpan.style.color = "#71717a";
+				subSpan.textContent = item.subText;
+				meta.appendChild(subSpan);
+			}
+			info.appendChild(meta);
+		}
+		card.appendChild(badge);
+		card.appendChild(info);
+		container.appendChild(card);
+	});
+	modal.style.display = "flex";
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.coin === "function") {
+		window.SFX.coin();
+	}
+	let closed = false;
+	const handleClose = () => {
+		if (closed) return;
+		closed = true;
+		modal.style.display = "none";
+		if (closeBtn) closeBtn.removeEventListener("click", handleClose);
+		modal.removeEventListener("click", handleOverlayClick);
+		window.removeEventListener("keydown", handleKeyClose);
+		if (onDone) onDone();
+	};
+	const handleOverlayClick = (e) => {
+		if (e.target === modal) handleClose();
+	};
+	const handleKeyClose = (e) => {
+		if (e.key === "Enter" || e.key === " " || e.key === "Escape" || e.key === "z" || e.key === "Z") {
+			handleClose();
+		}
+	};
+	if (closeBtn) closeBtn.addEventListener("click", handleClose);
+	modal.addEventListener("click", handleOverlayClick);
+	window.addEventListener("keydown", handleKeyClose);
+}
+let goldenChestFxTimer = 0;
+/**
+* 2026/12/03 追加: 金の宝箱だけの特別演出。中身のアイコンを画面中央に大きくポップさせる。
+* iconHtml があればそれ(SVGアイコン)を優先し、無ければ icon(絵文字)を大きく出す。
+* どちらも無い中身でも、コインのSVGアイコン+名前で「金の宝箱らしい」見せ方に落ちる。
+* 操作は止めない(要素側が pointer-events: none)。
+* 2026/12/07 変更(実機報告「ここも被ってますね。どちらか一つに絞った方がいい」):
+* 発表はこのバナー1つに絞る。名前の帯(旧 #golden-chest-fx-name)はバナーの大きな文字と
+* 重複するので廃止し、宝箱の上の名前ラベルはバナーが出るタイミングで消す。
+* 発表中は body.gold-chest-presenting でパーティパネル等の常時UIを薄くし、
+* 会話(「宝箱をあけた！」等)は story.ts のガードで発表が終わるまで待たせる。
+*/
+let goldenChestFxDismiss = null;
+function showGoldenChestFx(icon, name, iconHtml = "") {
+	const fx = document.getElementById("golden-chest-fx");
+	const iconEl = document.getElementById("golden-chest-fx-icon");
+	const bannerEl = document.getElementById("golden-chest-fx-banner");
+	if (!fx || !iconEl) return;
+	if (iconHtml) iconEl.innerHTML = iconHtml;
+	else if (icon) iconEl.textContent = icon;
+	else iconEl.innerHTML = "<span class=\"icon-coin\"></span>";
+	// 2026/12/06 追加: 電波人間の動画を手本に、下部へ「○○を手に入れた！」を大きく発表する
+	if (bannerEl) bannerEl.textContent = `${name || "おたから"} を手に入れた！`;
+	fx.classList.remove("show");
+	void fx.offsetWidth;
+	fx.classList.add("show");
+	// 発表中は常時UI(パーティパネル等)を薄くしてバナーと重ねない
+	if (document.body) document.body.classList.add("gold-chest-presenting");
+	// 宝箱の上の名前ラベルは、バナーが名前を発表するので同時に読ませず消す
+	if (typeof fadeChestShowcaseLabel === "function") fadeChestShowcaseLabel();
+	if (goldenChestFxTimer) window.clearTimeout(goldenChestFxTimer);
+	if (goldenChestFxDismiss) window.removeEventListener("pointerdown", goldenChestFxDismiss);
+	const endPresentation = () => {
+		fx.classList.remove("show");
+		if (document.body) document.body.classList.remove("gold-chest-presenting");
+	};
+	// タップで演出を早送り(スキップ)できるようにする。既定の動作は止めない
+	const dismiss = () => {
+		endPresentation();
+		if (goldenChestFxTimer) {
+			window.clearTimeout(goldenChestFxTimer);
+			goldenChestFxTimer = 0;
+		}
+		window.removeEventListener("pointerdown", dismiss);
+		if (goldenChestFxDismiss === dismiss) goldenChestFxDismiss = null;
+		dismissGoldenChestShowcase();
+	};
+	goldenChestFxDismiss = dismiss;
+	window.addEventListener("pointerdown", dismiss);
+	goldenChestFxTimer = window.setTimeout(() => {
+		endPresentation();
+		window.removeEventListener("pointerdown", dismiss);
+		if (goldenChestFxDismiss === dismiss) goldenChestFxDismiss = null;
+	}, 1750);
+}
+if (typeof window !== "undefined") window.showGoldenChestFx = showGoldenChestFx;
+let goldenChestShowcase = null;
+function cleanupGoldenChestShowcase(sc) {
+	if (goldenChestShowcase === sc) goldenChestShowcase = null;
+	const scene = window.scene;
+	if (scene && sc.group) scene.remove(sc.group);
+	// 演出中は開いた宝箱を見せ続け、片付けのときに宝箱ごと消す
+	// (シーンが切り替わっていたら旧シーンの宝箱には触らない)
+	if (scene && sc.chestMesh && (typeof mazeSceneGeneration !== "number" || sc.chestGeneration === mazeSceneGeneration)) {
+		scene.remove(sc.chestMesh);
+	}
+	if (sc.group && typeof sc.group.traverse === "function") {
+		sc.group.traverse((obj) => {
+			if (obj.geometry && typeof obj.geometry.dispose === "function") obj.geometry.dispose();
+			const mats = Array.isArray(obj.material) ? obj.material : obj.material ? [obj.material] : [];
+			mats.forEach((m) => {
+				if (m.map && typeof m.map.dispose === "function") m.map.dispose();
+				if (typeof m.dispose === "function") m.dispose();
+			});
+		});
+	}
+}
+/** 演出を早送りで消す (タップ時)。immediate=true なら即座に片付ける */
+function dismissGoldenChestShowcase(immediate = false) {
+	const sc = goldenChestShowcase;
+	if (!sc) return;
+	if (immediate) {
+		cleanupGoldenChestShowcase(sc);
+		return;
+	}
+	if (!sc.fadeStart) sc.fadeStart = performance.now();
+}
+if (typeof window !== "undefined") window.dismissGoldenChestShowcase = dismissGoldenChestShowcase;
+/**
+* 2026/12/07 追加(実機報告): 発表バナーが名前を出すので、宝箱の上の名前ラベルは
+* バナーと同時に読ませず消す。ラベル自体は演出の一部として残し、バナー表示の
+* タイミング (showGoldenChestFx) で短くフェードアウトさせる。
+*/
+function fadeChestShowcaseLabel() {
+	const sc = goldenChestShowcase;
+	if (!sc || !sc.labelSprite || sc.labelFadeStart) return;
+	sc.labelFadeStart = performance.now();
+}
+if (typeof window !== "undefined") window.fadeChestShowcaseLabel = fadeChestShowcaseLabel;
+function playGoldenChestShowcase(chest) {
+	if (typeof THREE === "undefined") return;
+	const scene = window.scene;
+	if (!scene || !chest || !chest.mesh) return;
+	dismissGoldenChestShowcase(true);
+	const group = new THREE.Group();
+	group.position.copy(chest.mesh.position);
+	// 蓋はショーケース側で開ける (triggerChestOpenAnimation 側の蓋アニメと二重にしない)
+	const lidHinge = chest.mesh.userData ? chest.mesh.userData.lidHinge : null;
+	if (lidHinge) {
+		chest.mesh.userData.goldenShowcaseOwnsLid = true;
+		lidHinge.rotation.x = 0;
+	}
+	// 宝箱の目印マーカーはお宝と重なるので演出中は隠す
+	if (typeof chest.mesh.traverse === "function") {
+		chest.mesh.traverse((obj) => {
+			if (obj && obj.isMesh && obj.position && obj.position.y > 1.5 && obj.material && obj.material.color && typeof obj.material.color.getHex === "function" && obj.material.color.getHex() === 0xffe45e) obj.visible = false;
+		});
+	}
+	// 光の柱
+	const pillar = new THREE.Mesh(new THREE.CylinderGeometry(.42, .72, 3.2, 14, 1, true), new THREE.MeshBasicMaterial({
+		color: 0xffd76a,
+		transparent: true,
+		opacity: 0,
+		blending: THREE.AdditiveBlending,
+		depthWrite: false,
+		side: THREE.DoubleSide
+	}));
+	pillar.position.y = 1.6;
+	group.add(pillar);
+	// 宝箱の口で光る輪
+	const ring = new THREE.Mesh(new THREE.RingGeometry(.3, .56, 28), new THREE.MeshBasicMaterial({
+		color: 0xffe9a8,
+		transparent: true,
+		opacity: 0,
+		blending: THREE.AdditiveBlending,
+		depthWrite: false,
+		side: THREE.DoubleSide
+	}));
+	ring.rotation.x = -Math.PI / 2;
+	ring.position.y = .9;
+	group.add(ring);
+	// せり上がるお宝 (蓋が開くまでは宝箱の中に隠れている)
+	const gem = new THREE.Mesh(new THREE.OctahedronGeometry(.3, 0), new THREE.MeshStandardMaterial({
+		color: 0xffd447,
+		emissive: 0xff9a1f,
+		emissiveIntensity: 1.3,
+		flatShading: true,
+		transparent: true,
+		opacity: 0
+	}));
+	gem.position.y = .78;
+	gem.visible = false;
+	group.add(gem);
+	// 後光 (放射グラデーションのスプライト)
+	try {
+		const gc = document.createElement("canvas");
+		gc.width = 128;
+		gc.height = 128;
+		const gctx = gc.getContext("2d");
+		if (gctx) {
+			const grad = gctx.createRadialGradient(64, 64, 4, 64, 64, 64);
+			grad.addColorStop(0, "rgba(255,236,170,0.95)");
+			grad.addColorStop(.45, "rgba(255,205,90,0.45)");
+			grad.addColorStop(1, "rgba(255,205,90,0)");
+			gctx.fillStyle = grad;
+			gctx.fillRect(0, 0, 128, 128);
+			const glowTex = new THREE.CanvasTexture(gc);
+			const glow = new THREE.Sprite(new THREE.SpriteMaterial({
+				map: glowTex,
+				transparent: true,
+				opacity: .9,
+				blending: THREE.AdditiveBlending,
+				depthWrite: false
+			}));
+			glow.scale.set(2.1, 2.1, 1);
+			gem.add(glow);
+		}
+	} catch (e) {}
+	// キラキラ粒子 (お宝の周りを漂う)
+	const sparkleData = [];
+	const sparklePositions = new Float32Array(22 * 3);
+	for (let i = 0; i < 22; i++) {
+		sparkleData.push({
+			angle: i / 22 * Math.PI * 2 + i % 5 * .37,
+			radius: .34 + i % 7 * .07,
+			speed: .7 + i % 4 * .22,
+			yOff: -.3 + i % 6 * .14,
+			phase: i * 1.37
+		});
+	}
+	const sparkleGeo = new THREE.BufferGeometry();
+	sparkleGeo.setAttribute("position", new THREE.BufferAttribute(sparklePositions, 3));
+	const sparkles = new THREE.Points(sparkleGeo, new THREE.PointsMaterial({
+		color: 0xffe9a8,
+		size: .12,
+		transparent: true,
+		opacity: 0,
+		blending: THREE.AdditiveBlending,
+		depthWrite: false,
+		sizeAttenuation: true
+	}));
+	sparkles.frustumCulled = false;
+	group.add(sparkles);
+	const light = new THREE.PointLight(0xffc860, 0, 9, 2);
+	light.position.y = 1.1;
+	group.add(light);
+	scene.add(group);
+	const sc = {
+		group,
+		gem,
+		light,
+		pillar,
+		ring,
+		sparkles,
+		sparkleData,
+		lidHinge,
+		chestMesh: chest.mesh,
+		chestGeneration: typeof mazeSceneGeneration === "number" ? mazeSceneGeneration : -1,
+		start: performance.now(),
+		fadeStart: 0,
+		labelSprite: null,
+		labelFadeStart: 0
+	};
+	goldenChestShowcase = sc;
+	const DURATION = 2400;
+	const LID_MS = 520;
+	const RISE_START = 240;
+	const RISE_MS = 1e3;
+	const clamp01 = (v) => Math.min(1, Math.max(0, v));
+	const easeOutBack = (t) => {
+		const c = 1.35;
+		const u = t - 1;
+		return 1 + (c + 1) * u * u * u + c * u * u;
+	};
+	const animateShowcase = () => {
+		if (goldenChestShowcase !== sc) return;
+		if (typeof mazeSceneGeneration === "number" && sc.chestGeneration !== mazeSceneGeneration) {
+			cleanupGoldenChestShowcase(sc);
+			return;
+		}
+		const now = performance.now();
+		const elapsed = now - sc.start;
+		// 1) 蓋が開く (少し行き過ぎてから収まる)
+		if (sc.lidHinge) {
+			const lidT = clamp01(elapsed / LID_MS);
+			sc.lidHinge.rotation.x = -2.02 * easeOutBack(lidT);
+		}
+		// 2) お宝が宝箱の中からせり上がり、宝箱の上に浮かぶ
+		const riseT = clamp01((elapsed - RISE_START) / RISE_MS);
+		const rise = easeOutBack(riseT);
+		const floatT = Math.max(0, elapsed - (RISE_START + RISE_MS));
+		const bob = floatT > 0 ? Math.sin(floatT / 330) * .09 : 0;
+		sc.gem.visible = elapsed >= RISE_START;
+		sc.gem.position.y = .78 + rise * 1.24 + bob;
+		sc.gem.scale.setScalar(.35 + .65 * clamp01(riseT * 1.6));
+		sc.gem.rotation.y = elapsed * .0028;
+		sc.gem.rotation.x = Math.sin(elapsed / 520) * .12;
+		sc.light.position.y = sc.gem.position.y;
+		const fadeIn = clamp01(elapsed / 220);
+		let fadeOut = 1;
+		if (sc.fadeStart) fadeOut = Math.max(0, 1 - (now - sc.fadeStart) / 180);
+		else if (elapsed > DURATION - 350) fadeOut = Math.max(0, (DURATION - elapsed) / 350);
+		const k = fadeIn * fadeOut;
+		const riseK = clamp01(riseT);
+		sc.pillar.material.opacity = .36 * k * (.35 + .65 * riseK);
+		const pillarScale = .55 + .45 * riseK;
+		sc.pillar.scale.set(pillarScale, 1, pillarScale);
+		sc.ring.material.opacity = .5 * k * (1 - riseK * .45);
+		const ringScale = .75 + riseK * .75 + (floatT > 0 ? Math.sin(floatT / 300) * .05 : 0);
+		sc.ring.scale.set(ringScale, ringScale, 1);
+		sc.light.intensity = 2 * k;
+		sc.gem.material.opacity = k;
+		if (sc.labelSprite) {
+			// バナーが出たら名前ラベルは短く消す (名前はバナーの大きな文字で読ませる)
+			const labelFade = sc.labelFadeStart ? Math.max(0, 1 - (now - sc.labelFadeStart) / 200) : 1;
+			sc.labelSprite.material.opacity = k * labelFade;
+			sc.labelSprite.visible = labelFade > 0;
+		}
+		sc.gem.traverse((obj) => {
+			if (obj.isSprite && obj !== sc.labelSprite) obj.material.opacity = .9 * k;
+		});
+		// 3) キラキラ粒子がお宝の周りを漂う
+		if (sc.sparkles && sc.sparkleData) {
+			const pos = sc.sparkles.geometry.attributes.position;
+			sc.sparkleData.forEach((s, i) => {
+				const a = s.angle + elapsed / 1e3 * s.speed;
+				pos.setXYZ(i, Math.cos(a) * s.radius, sc.gem.position.y + s.yOff + Math.sin(elapsed / 300 + s.phase) * .06, Math.sin(a) * s.radius);
+			});
+			pos.needsUpdate = true;
+			sc.sparkles.material.opacity = .95 * k * clamp01(riseT * 2);
+			sc.sparkles.visible = elapsed >= RISE_START;
+		}
+		if (sc.fadeStart && fadeOut <= 0 || elapsed >= DURATION) {
+			cleanupGoldenChestShowcase(sc);
+			return;
+		}
+		requestAnimationFrame(animateShowcase);
+	};
+	requestAnimationFrame(animateShowcase);
+}
+if (typeof window !== "undefined") window.playGoldenChestShowcase = playGoldenChestShowcase;
+/**
+* ショーケースのお宝に「中身の名前」ラベルを付ける (setChestRewardShowcase と同じ描き方)。
+* 中身が確定するタイミング (抽選後) に openChest から呼ばれる。
+*/
+function attachChestShowcaseLabel(_icon, name) {
+	const sc = goldenChestShowcase;
+	if (!sc || !name || typeof THREE === "undefined") return;
+	try {
+		if (sc.labelSprite && sc.labelSprite.parent) sc.labelSprite.parent.remove(sc.labelSprite);
+		const canvas = document.createElement("canvas");
+		canvas.width = 320;
+		canvas.height = 88;
+		const ctx = canvas.getContext("2d");
+		if (!ctx) return;
+		ctx.fillStyle = "rgba(43,28,8,0.88)";
+		ctx.beginPath();
+		if (typeof ctx.roundRect === "function") ctx.roundRect(6, 10, 308, 66, 18);
+		else ctx.rect(6, 10, 308, 66);
+		ctx.fill();
+		ctx.strokeStyle = "#ffd447";
+		ctx.lineWidth = 4;
+		ctx.stroke();
+		ctx.fillStyle = "#fff6d8";
+		ctx.font = "bold 30px sans-serif";
+		ctx.textAlign = "center";
+		ctx.textBaseline = "middle";
+		ctx.fillText(name, 160, 45, 292);
+		const tex = new THREE.CanvasTexture(canvas);
+		const label = new THREE.Sprite(new THREE.SpriteMaterial({
+			map: tex,
+			transparent: true,
+			depthWrite: false
+		}));
+		label.position.set(0, .52, 0);
+		label.scale.set(1.45, .4, 1);
+		sc.gem.add(label);
+		sc.labelSprite = label;
+	} catch (e) {}
+}
+if (typeof window !== "undefined") window.attachChestShowcaseLabel = attachChestShowcaseLabel;
+// 2026/12/09 変更(装備レア度の段階分け): 固定品のレア度もステージ帯に合わせた
+// (ステージ1-2=☆2 / 3-9=☆3 / 10以降=☆4 / 固定☆5の4品は不変)。
+// 所持済みの固定品は入手時のレア度のまま (取り上げない)。
+const BOSS_FIXED_DROP_TABLE = {
+	"バースデーケーキ王": {
+		name: "王のろうそく冠",
+		part: "頭",
+		rarity: 2
+	},
+	"羊羹将軍": {
+		name: "将軍の陣羽織",
+		part: "服",
+		rarity: 2
+	},
+	"マスクメロン将軍": {
+		name: "完熟メロンの兜",
+		part: "頭",
+		rarity: 3
+	},
+	"ケガ二マン": {
+		name: "再生のほうたい",
+		part: "服",
+		rarity: 3
+	},
+	"海の精霊": {
+		name: "潮騒の首飾り",
+		part: "頭",
+		rarity: 3
+	},
+	"うに大王": {
+		name: "ウニの王冠",
+		part: "頭",
+		rarity: 3
+	},
+	"溶岩ステーキ王": {
+		name: "溶岩の鉄板ブーツ",
+		part: "足",
+		rarity: 3
+	},
+	"大あくびフランスパン将軍": {
+		name: "大あくびの軍帽",
+		part: "頭",
+		rarity: 3
+	},
+	"カニロード": {
+		name: "ロードのハサミ飾り",
+		part: "頭",
+		rarity: 3
+	},
+	"おにぎりロード": {
+		name: "海苔のマント",
+		part: "服",
+		rarity: 5
+	},
+	"マロンライダー": {
+		name: "ライダーベルト",
+		part: "服",
+		rarity: 4
+	},
+	"ダークモンブラン": {
+		name: "黒フリルのドレス",
+		part: "服",
+		rarity: 5
+	},
+	"キーンとひめ": {
+		name: "冷気のティアラ",
+		part: "頭",
+		rarity: 4
+	},
+	"高野豆腐将軍": {
+		name: "高野の陣笠",
+		part: "頭",
+		rarity: 4
+	},
+	"龍のひげ飴の精": {
+		name: "ひげ飴の首飾り",
+		part: "頭",
+		rarity: 5,
+		specialEffect: "nutritionEcho"
+	},
+	"のこりび菌王": {
+		name: "のこりびの王冠",
+		part: "頭",
+		rarity: 5
+	},
+	"カビカビ船長": {
+		name: "船長の三角帽",
+		part: "頭",
+		rarity: 4
+	},
+	"たな卸し大佐": {
+		name: "大佐の軍靴",
+		part: "足",
+		rarity: 4
+	},
+	"ねむたげフランスパン元帥": {
+		name: "元帥の肩章",
+		part: "服",
+		rarity: 4
+	},
+	"冷凍庫の番人": {
+		name: "番人の防寒ブーツ",
+		part: "足",
+		rarity: 4
+	},
+	"ギョロリ大王": {
+		name: "ギョロリの王冠ヒレ",
+		part: "頭",
+		rarity: 4
+	}
+};
+window.BOSS_FIXED_DROP_TABLE = BOSS_FIXED_DROP_TABLE;
+/** ボス報酬の宝箱から、そのステージのボス名を引く。
+*  試練 (EX) の宝箱は id (stage10-ex{N}-boss-reward-chest) から土台ステージを引く。
+*  ステージ11のボス (おにぎりロード) は STAGE_BOSS_TYPE_IDX に無い特別管理なので直接指定する。 */
+function resolveBossNameForRewardChest(chest) {
+	let stageNo = null;
+	const exMatch = /^stage10-ex(\d+)-boss-reward-chest$/.exec(chest.id || "");
+	if (exMatch) {
+		const ex = typeof EX_STAGES !== "undefined" ? EX_STAGES[parseInt(exMatch[1], 10)] : null;
+		if (ex) stageNo = ex.baseStage;
+	} else if (typeof currentStageNo === "number") {
+		stageNo = currentStageNo;
+	}
+	if (stageNo == null) return null;
+	const bossIdx = stageNo === 11 ? 40 : typeof STAGE_BOSS_TYPE_IDX !== "undefined" ? STAGE_BOSS_TYPE_IDX[stageNo] : undefined;
+	if (typeof bossIdx !== "number") return null;
+	const bossType = typeof ENEMY_TYPES !== "undefined" ? ENEMY_TYPES[bossIdx] : null;
+	return bossType && typeof bossType.name === "string" ? bossType.name : null;
+}
+/**
+* 2026/12/06 追加(宝箱見直し Phase 4): 試練 (EX) のボス報酬箱だけの特技変更装備ドロップ。
+* EX の宝箱は土台ボスと同じ固定品が二重に出る作りだったため、縁のあるボスの
+* EX 箱では「まだ持っていない特技変更装備」を優先して出す (持っていれば通常の固定品)。
+* 通常ステージのボス報酬箱は Phase 3 の固定表どおりで変えない。
+* キーは EX_STAGES の baseStage: 1=バースデーケーキ王 (主人公のペンダント) /
+* 5=海の精霊 (タケオの釣り針)。スイートポテトのリボンは EX 対象ボスが無いため目玉プールのみ。
+*/
+const EX_SKILL_CHANGE_DROP_BY_BASE_STAGE = {
+	1: "bravePendant",
+	5: "bigGameHook"
+};
+/** ボス報酬の宝箱の固定ドロップ。表に無い・解決できない場合は null (ランダムにフォールバック) */
+function getBossFixedDropSpec(chest) {
+	const bossName = resolveBossNameForRewardChest(chest);
+	if (!bossName) return null;
+	// 2026/12/06 追加(Phase 4): 試練の報酬箱は、未所持なら特技変更装備を優先する
+	const exMatch = /^stage10-ex(\d+)-boss-reward-chest$/.exec(chest.id || "");
+	if (exMatch) {
+		const ex = typeof EX_STAGES !== "undefined" ? EX_STAGES[parseInt(exMatch[1], 10)] : null;
+		const skillKey = ex ? EX_SKILL_CHANGE_DROP_BY_BASE_STAGE[ex.baseStage] : undefined;
+		if (skillKey) {
+			const def = typeof getSkillChangeEquipDef === "function" ? getSkillChangeEquipDef(skillKey) : null;
+			const alreadyOwned = def && typeof playerEquipInventory !== "undefined" && Array.isArray(playerEquipInventory) && playerEquipInventory.some((it) => it && it.skillChangeKey === def.key);
+			if (def && !alreadyOwned) {
+				return {
+					name: def.name,
+					part: def.part,
+					rarity: def.rarity,
+					skillChangeKey: def.key
+				};
+			}
+		}
+		// 2026/12/06 追加(装備拡充): 試練の報酬箱は、未所持なら効果つき装備も優先する
+		// (特技変更装備の次。船パーツは getBossShipPartDrop がさらに後で判定する)
+		const effectKey = ex && typeof EX_EFFECT_DROP_BY_BASE_STAGE !== "undefined" ? EX_EFFECT_DROP_BY_BASE_STAGE[ex.baseStage] : undefined;
+		if (effectKey) {
+			const effectDef = typeof getEffectEquipDef === "function" ? getEffectEquipDef(effectKey) : null;
+			const effectOwned = effectDef && typeof playerEquipInventory !== "undefined" && Array.isArray(playerEquipInventory) && playerEquipInventory.some((it) => it && it.effectEquipKey === effectDef.key);
+			if (effectDef && !effectOwned) {
+				return {
+					name: effectDef.name,
+					part: effectDef.part,
+					rarity: effectDef.rarity,
+					effectEquipKey: effectDef.key
+				};
+			}
+		}
+	}
+	// 2026/12/08 修正(夜間監査): 固定ドロップを所持判定なしに返していたため、
+	// EX再戦のたびに同じ固定品が出続けていた。所持済みならランダムへ落とす。
+	const fixed = BOSS_FIXED_DROP_TABLE[bossName];
+	return fixed && !ownsEquipNamed(fixed.name) ? fixed : null;
+}
+window.getBossFixedDropSpec = getBossFixedDropSpec;
+window.resolveBossNameForRewardChest = resolveBossNameForRewardChest;
+const BOSS_STAR5_DROP_TABLE = {
+	"バースデーケーキ王": {
+		name: "金色のろうそく冠",
+		part: "頭",
+		rarity: 5
+	},
+	"羊羹将軍": {
+		name: "金箔の陣羽織",
+		part: "服",
+		rarity: 5
+	},
+	"マスクメロン将軍": {
+		name: "完熟の王冠",
+		part: "頭",
+		rarity: 5
+	},
+	"ケガ二マン": {
+		name: "再生のマント",
+		part: "服",
+		rarity: 5
+	},
+	"海の精霊": {
+		name: "うるおいの首飾り",
+		part: "頭",
+		rarity: 5,
+		effectEquipKey: "moistNecklace",
+		plainName: "潮騒のティアラ"
+	},
+	"うに大王": {
+		name: "ウニの黄金冠",
+		part: "頭",
+		rarity: 5
+	},
+	"溶岩ステーキ王": {
+		name: "溶岩の王冠",
+		part: "頭",
+		rarity: 5
+	},
+	"大あくびフランスパン将軍": {
+		name: "大あくびの王冠",
+		part: "頭",
+		rarity: 5
+	},
+	"カニロード": {
+		name: "ねばねばエプロン",
+		part: "服",
+		rarity: 5,
+		effectEquipKey: "stickyApron",
+		plainName: "カニの甲羅マント"
+	},
+	"おにぎりロード": {
+		name: "まんぷくの帽子",
+		part: "頭",
+		rarity: 5,
+		effectEquipKey: "manpukuHat",
+		plainName: "おにぎりの冠"
+	},
+	"マロンライダー": {
+		name: "マロンのライダースーツ",
+		part: "服",
+		rarity: 5
+	},
+	"ダークモンブラン": {
+		name: "はげましのマント",
+		part: "服",
+		rarity: 5,
+		effectEquipKey: "cheerMantle",
+		plainName: "黒フリルのケープ"
+	},
+	"キーンとひめ": {
+		name: "氷結のティアラ",
+		part: "頭",
+		rarity: 5
+	},
+	"高野豆腐将軍": {
+		name: "高野の黄金笠",
+		part: "頭",
+		rarity: 5
+	},
+	"龍のひげ飴の精": {
+		name: "はやてのくつした",
+		part: "足",
+		rarity: 5,
+		effectEquipKey: "windSocks",
+		plainName: "龍のくつ"
+	},
+	"のこりび菌王": {
+		name: "のこりびのマント",
+		part: "服",
+		rarity: 5
+	},
+	"カビカビ船長": {
+		name: "船長の黄金帽",
+		part: "頭",
+		rarity: 5
+	},
+	"たな卸し大佐": {
+		name: "大佐の黄金の長靴",
+		part: "足",
+		rarity: 5
+	},
+	"ねむたげフランスパン元帥": {
+		name: "元帥の黄金肩章",
+		part: "服",
+		rarity: 5
+	},
+	"冷凍庫の番人": {
+		name: "番人の氷結マント",
+		part: "服",
+		rarity: 5
+	},
+	"ギョロリ大王": {
+		name: "ギョロリの黄金ヒレ",
+		part: "頭",
+		rarity: 5
+	}
+};
+window.BOSS_STAR5_DROP_TABLE = BOSS_STAR5_DROP_TABLE;
+/**
+* 2026/12/06 追加(装備拡充): そのボスの星5表の現在の1品を引く。
+* 効果つき装備の割り当てがあるボスは、その効果品を既に持っていれば
+* 同部位の素の星5に振り替える (所持判定は所持リストの effectEquipKey と
+* 装備中の名前の両方を見る)。表に無い場合は null。
+* 2026/12/09 変更(星5の希少化): 再戦の星5抽選プール (getBossRematchStar5Pool) が
+* 全ボス分を引くため、宝箱経由の getBossStar5DropSpec から切り出した。
+*/
+function resolveBossStar5SpecForBoss(bossName) {
+	const spec = BOSS_STAR5_DROP_TABLE[bossName];
+	if (!spec) return null;
+	if (spec.effectEquipKey) {
+		const owned = typeof playerEquipInventory !== "undefined" && Array.isArray(playerEquipInventory) && playerEquipInventory.some((it) => it && it.effectEquipKey === spec.effectEquipKey) || ownsEquipNamed(spec.name);
+		if (owned) {
+			return {
+				name: spec.plainName || spec.name,
+				part: spec.part,
+				rarity: 5
+			};
+		}
+		return {
+			name: spec.name,
+			part: spec.part,
+			rarity: 5,
+			effectEquipKey: spec.effectEquipKey
+		};
+	}
+	return {
+		name: spec.name,
+		part: spec.part,
+		rarity: 5
+	};
+}
+window.resolveBossStar5SpecForBoss = resolveBossStar5SpecForBoss;
+/**
+* 2026/12/06 追加(装備拡充): ボス再戦宝箱の中身 (星5装備) を引く。
+* 通常・試練 (土台解決)・ステージ11のいずれも resolveBossNameForRewardChest で
+* 統一される。表に無い・解決できない場合は null。
+*/
+function getBossStar5DropSpec(chest) {
+	const bossName = resolveBossNameForRewardChest(chest);
+	if (!bossName) return null;
+	return resolveBossStar5SpecForBoss(bossName);
+}
+window.getBossStar5DropSpec = getBossStar5DropSpec;
+/**
+* 2026/12/06 追加(装備拡充): 試練 (EX) のボス報酬箱だけの効果つき装備ドロップ。
+* EX_SKILL_CHANGE_DROP_BY_BASE_STAGE と同じ「予約枠」の考え方で、縁のあるボスの
+* EX 箱では未所持の効果つき装備を出す。優先順位は 特技変更装備 → 効果つき装備 →
+* 船パーツ → 通常の固定ドロップ。キーは EX_STAGES の baseStage:
+* 3=マスクメロン将軍 (はげましのマント) / 6=うに大王 (はやてのくつした) /
+* 8=大あくびフランスパン将軍 (まんぷくの帽子)。
+* うるおいの首飾り・ねばねばエプロンは EX 対象ボスが無いため、目玉プールと
+* ボス再戦宝箱 (海の精霊・カニロード) が入手経路になる。
+*/
+const EX_EFFECT_DROP_BY_BASE_STAGE = {
+	3: "cheerMantle",
+	6: "windSocks",
+	8: "manpukuHat"
+};
+/**
+* 2026/12/06 追加(船移動 Phase 4): 試練 (EX) のボス報酬箱だけの船パーツドロップ。
+* EX_SKILL_CHANGE_DROP_BY_BASE_STAGE と同じ「予約枠」の考え方で、土台ボスに
+* 縁のある船パーツを出す。優先順位は 特技変更装備 (未所持ならそちらが先) →
+* 船パーツ (未所持なら) → 通常の固定ドロップ。通常ステージのボス報酬箱は
+* Phase 3 の固定表どおりで変えない。
+* 海の精霊 (土台5) = 精霊の帆。タケオの釣り針を持っていれば次に帆が出る。
+*/
+const EX_SHIP_PART_DROP_BY_BASE_STAGE = { 5: "sail_spirit" };
+/** ボス報酬の宝箱 (試練のみ) から出す船パーツのキー。対象外・所持済みは null */
+function getBossShipPartDrop(chest) {
+	const exMatch = /^stage10-ex(\d+)-boss-reward-chest$/.exec(chest.id || "");
+	if (!exMatch) return null;
+	const ex = typeof EX_STAGES !== "undefined" ? EX_STAGES[parseInt(exMatch[1], 10)] : null;
+	if (!ex) return null;
+	const partKey = EX_SHIP_PART_DROP_BY_BASE_STAGE[ex.baseStage];
+	if (!partKey) return null;
+	// 特技変更装備が未所持なら、そちらを優先する (getBossFixedDropSpec の既存仕様)
+	const skillKey = EX_SKILL_CHANGE_DROP_BY_BASE_STAGE[ex.baseStage];
+	if (skillKey) {
+		const sdef = typeof getSkillChangeEquipDef === "function" ? getSkillChangeEquipDef(skillKey) : null;
+		const skillOwned = sdef && typeof playerEquipInventory !== "undefined" && Array.isArray(playerEquipInventory) && playerEquipInventory.some((it) => it && it.skillChangeKey === sdef.key);
+		if (sdef && !skillOwned) return null;
+	}
+	// 2026/12/06 追加(装備拡充): 効果つき装備が未所持なら、そちらも優先する
+	const effectKey = typeof EX_EFFECT_DROP_BY_BASE_STAGE !== "undefined" ? EX_EFFECT_DROP_BY_BASE_STAGE[ex.baseStage] : undefined;
+	if (effectKey) {
+		const edef = typeof getEffectEquipDef === "function" ? getEffectEquipDef(effectKey) : null;
+		const effectOwned = edef && typeof playerEquipInventory !== "undefined" && Array.isArray(playerEquipInventory) && playerEquipInventory.some((it) => it && it.effectEquipKey === edef.key);
+		if (edef && !effectOwned) return null;
+	}
+	const g = typeof window !== "undefined" ? window : globalThis;
+	if (typeof g.getShipPartDef !== "function" || !g.getShipPartDef(partKey)) return null;
+	if (typeof g.ownsShipPart === "function" && g.ownsShipPart(partKey)) return null;
+	return partKey;
+}
+window.getBossShipPartDrop = getBossShipPartDrop;
+function openChest(chest) {
+	if (chest.opened) return;
+	chest.opened = true;
+	const chestGeneration = mazeSceneGeneration;
+	if (chest.isMimic) {
+		if (chest.id) {
+			openedChestIds.add(chest.id);
+			if (typeof window.saveGame === "function") window.saveGame(false);
+		}
+		if (chest.isSillyMimic) {
+			// 2026/12/03 追加(db): あほなミミックは戦わない。開けた瞬間に逃げ出す。
+			// (会話モーダルだと読んでいる間に逃げられてしまうので、セリフはトーストで出す)
+			if (typeof window.SFX !== "undefined" && typeof window.SFX.chest === "function") window.SFX.chest();
+			if (typeof window.showToast === "function") window.showToast("あ、バレた！ あほなミミックだ！ 逃げる前に 弁当につめよう！", { duration: 4e3 });
+			if (typeof window.playChestOpenAnimation === "function") window.playChestOpenAnimation(chest, false);
+			if (typeof window.triggerChestOpenAnimation === "function") window.triggerChestOpenAnimation(chest);
+			setTimeout(() => {
+				if (mazeSceneGeneration !== chestGeneration || currentMapMode !== "stage") return;
+				if (window.scene) window.scene.remove(chest.mesh);
+				if (typeof window.spawnSillyMimic === "function") window.spawnSillyMimic(chest.mesh.position.x, chest.mesh.position.z);
+			}, 420);
+			return;
+		}
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.hitBig === "function") window.SFX.hitBig();
+		if (typeof window.showToast === "function") window.showToast("ギギギ……その宝箱、動いた！？ ミミックだ！");
+		if (typeof window.playChestOpenAnimation === "function") window.playChestOpenAnimation(chest, false);
+		if (typeof window.triggerChestOpenAnimation === "function") window.triggerChestOpenAnimation(chest);
+		setTimeout(() => {
+			if (mazeSceneGeneration !== chestGeneration || currentMapMode !== "stage") return;
+			if (window.scene) window.scene.remove(chest.mesh);
+			if (typeof window.spawnMimic === "function") window.spawnMimic(chest.mesh.position.x, chest.mesh.position.z);
+		}, 420);
+		return;
+	}
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.chest === "function") window.SFX.chest();
+	if (typeof window.playChestOpenAnimation === "function") window.playChestOpenAnimation(chest, chest.isGolden || chest.isBossReward);
+	// 2026/12/06 追加: 金の宝箱・ボス報酬箱では、宝箱の上でお宝が光とともにせり上がる3D演出も重ねる
+	if (chest.isGolden || chest.isBossReward) playGoldenChestShowcase(chest);
+	if (typeof window.triggerChestOpenAnimation === "function") window.triggerChestOpenAnimation(chest);
+	// 2026/12/08 修正(夜間監査): 開封記録とセーブを中身の付与より先に行っていたため、
+	// 演出待ち(550/720ms)の間にタブを閉じると「開封済み・中身なし」になっていた。
+	// 開封記録は付与と同一のコールバック内で行い、中断時は未開封のまま残す。
+	setTimeout(() => {
+		const sameScene = mazeSceneGeneration === chestGeneration;
+		// 金の宝箱・ボス報酬箱は、お宝が浮かぶ間も開いた宝箱を見せるため
+		// ショーケースの片付け (cleanupGoldenChestShowcase) で宝箱を消す
+		const keepChestForShowcase = (chest.isGolden || chest.isBossReward) && !!goldenChestShowcase;
+		if (!keepChestForShowcase && window.scene) window.scene.remove(chest.mesh);
+		// 2026/12/06 変更(宝箱レア度): 報酬は「カテゴリを1つだけ引いて1品だけ」(例外なし)。
+		// ブロンズ=コイン/消耗アイテム/装備(★2まで)、銀=回復薬寄り/コイン多め/装備(★3まで)、
+		// 金=家具/装備(進行ティア)/目玉/コイン大。
+		// ボスの金は抽選なし: 初回クリアは証だけ、再戦時は装備1品。試練(EX)の箱は証が
+		// 無いので、初回も再戦も装備1品 (特技変更装備・船パーツの優先は従来どおり)。
+		const chestRarity = chest.rarity || (chest.isBossReward ? "bossGold" : chest.isGolden ? "gold" : "bronze");
+		const isExBossChest = /^stage10-ex\d+-boss-reward-chest$/.test(chest.id || "");
+		const bossProofOnly = chest.isBossReward && !isExBossChest && chest.isFirstClearReward === true;
+		// 2026/12/09 追加(迷宮再設計 Phase 1): ステージ1の隠し宝箱は中身を固定する
+		// (深い隠し=クリームのソファ、浅い隠し=きずぐすり。どちらも1品だけ)
+		const fixedFurnitureKey = chest.id === "stage1-f1-cream-sofa" ? "creamsofa" : null;
+		const fixedConsumableKey = chest.id === "stage1-f1-riverbank-secret" ? "potion" : chest.id === "stage6-f1-shell-secret" ? "potion" : null;
+		// 2026/12/09 追加(迷宮再設計 Phase 2): イベント解放の金箱と隠し部屋の金箱は
+		// 装備★4上限。目玉 (★5の特技変更装備等) も出さない (星5はボス再戦・本線金箱・試練のみ)。
+		const starCappedChest = isStarCappedChestId(chest.id);
+		const rolledCategory = chest.isBossReward ? "equip" : fixedFurnitureKey ? "furniture" : fixedConsumableKey ? "item" : rollChestLootCategory(chestRarity);
+		const lootCategory = starCappedChest && rolledCategory === "special" ? "equip" : rolledCategory;
+		// 2026/12/10 追加(お宝地図): 金の宝箱とボス再戦箱には海のお宝の地図枠がある。
+		// 地図が出るときはその地図が宝箱の1品になる (一宝箱には一景品)。枠の判定は sailing.ts 側。
+		const treasureMapId = !bossProofOnly && !fixedFurnitureKey && !fixedConsumableKey && typeof window.treasureMapForChest === "function" ? window.treasureMapForChest({
+			rarity: chestRarity,
+			stageNo: typeof currentStageNo === "number" ? currentStageNo : null,
+			isBossReward: !!chest.isBossReward,
+			isFirstClearReward: chest.isFirstClearReward === true,
+			starCapped: starCappedChest,
+			chestId: chest.id || null
+		}) : null;
+		let gotCoins = 0;
+		const lootItems = [];
+		let showcaseIcon = "🪙";
+		let showcaseName = "";
+		let showcaseIconHtml = "<span class=\"icon-coin\"></span>";
+		const popupEntries = [];
+		// 2026/11/16 修正: 開封ダイアログ(下の chestDialogueLines)でも使うので、ブロックの外で宣言する
+		// (以前はブロック内の const を外から参照しており、宝箱を開けるとエラーで止まっていた)
+		let newEquip = null;
+		let star5LotteryHit = false;
+		let gotItem = null;
+		let gotConsumableDef = null;
+		let gotFurnitureDef = null;
+		let gotShipPartDef = null;
+		let treasureMapGranted = false;
+		const applyCoinReward = () => {
+			// コイン額はレア度で段階化 (ブロンズ10〜30 / 銀40〜80 / 金80〜140)
+			gotCoins = chestRarity === "gold" || chestRarity === "bossGold" ? 80 + Math.floor(Math.random() * 61) : chestRarity === "silver" ? 40 + Math.floor(Math.random() * 41) : 10 + Math.floor(Math.random() * 21);
+			if (typeof window.foodPoisonRewardMult === "number") gotCoins = Math.round(gotCoins * window.foodPoisonRewardMult);
+			gotCoins = typeof window.scaleCoinReward === "function" ? window.scaleCoinReward(gotCoins) : gotCoins;
+			gotCoins = typeof calcMimicFestivalCoins === "function" ? calcMimicFestivalCoins(gotCoins) : gotCoins;
+			if (typeof window.coins === "number") window.coins += gotCoins;
+			// 2026/12/11 追加(獲得台帳): 宝箱のコインを入場中の獲得として記録する
+			if (typeof window !== "undefined" && typeof window.recordStageRunCoins === "function") window.recordStageRunCoins(gotCoins);
+			lootItems.push({
+				icon: "金",
+				iconHtml: "<span class=\"icon-coin\"></span>",
+				label: `コイン +${gotCoins}`
+			});
+			popupEntries.push({
+				type: "coin",
+				icon: "🪙",
+				name: `コイン +${gotCoins}`,
+				badgeClass: "badge-coin",
+				subText: `所持コイン： ${window.coins}`
+			});
+			showcaseIcon = "🪙";
+			showcaseName = `コイン +${gotCoins}`;
+			showcaseIconHtml = "<span class=\"icon-coin\"></span>";
+		};
+		// 2026/12/06 追加(宝箱レア度): ボスの金の初回クリアは証だけを出す (1品)。
+		// 証を既に持っている等の理由で渡せなかったときだけ、装備1品に振り替える。
+		let bossProofGranted = false;
+		if (bossProofOnly && typeof collectStoryItem === "function") {
+			gotItem = collectStoryItem(currentStageNo ?? 1);
+			if (gotItem) {
+				bossProofGranted = true;
+				lootItems.push({
+					icon: "証",
+					iconHtml: "<span class=\"icon-proof\"></span>",
+					label: gotItem.name
+				});
+				popupEntries.push({
+					type: "story",
+					icon: "💎",
+					name: gotItem.name,
+					badgeClass: "badge-story",
+					subText: "大事なアイテム"
+				});
+				showcaseIcon = "💎";
+				showcaseName = gotItem.name;
+				showcaseIconHtml = "<span class=\"icon-proof\"></span>";
+			}
+		}
+		if (bossProofGranted) {} else if (treasureMapId && typeof window.grantTreasureMap === "function" && window.grantTreasureMap(treasureMapId, { silent: true })) {
+			// 2026/12/10 追加(お宝地図): 地図がこの宝箱の1品
+			treasureMapGranted = true;
+			lootItems.push({
+				icon: "🗺️",
+				iconHtml: "<span>🗺️</span>",
+				label: "お宝地図"
+			});
+			const mapAreaName = typeof window.treasureMapAreaName === "function" ? window.treasureMapAreaName(treasureMapId) : null;
+			popupEntries.push({
+				type: "story",
+				icon: "🗺️",
+				name: "お宝地図",
+				badgeClass: "badge-story",
+				subText: mapAreaName ? `${mapAreaName}の お宝の印が 海図に ついたよ` : "海図に お宝の印が ついたよ"
+			});
+			showcaseIcon = "🗺️";
+			showcaseName = "お宝地図";
+			showcaseIconHtml = "<span>🗺️</span>";
+		} else if (lootCategory === "coin") {
+			applyCoinReward();
+		} else if (lootCategory === "furniture") {
+			// 2026/12/06 追加(宝箱レア度): 金の宝箱の家具。全18種から未所持優先で1つ出す
+			// 2026/12/09 追加: 隠しの固定家具の宝箱は指定の家具を出す
+			const furniture = fixedFurnitureKey ? grantSpecificFurniture(fixedFurnitureKey) : grantChestFurniture();
+			if (furniture) {
+				gotFurnitureDef = furniture;
+				lootItems.push({
+					icon: furniture.icon,
+					iconHtml: `<span>${furniture.icon}</span>`,
+					label: furniture.label
+				});
+				popupEntries.push({
+					type: "decoration",
+					icon: furniture.icon,
+					name: furniture.label,
+					badgeClass: "badge-item",
+					subText: "家具"
+				});
+				showcaseIcon = furniture.icon;
+				showcaseName = furniture.label;
+				showcaseIconHtml = `<span>${furniture.icon}</span>`;
+			} else {
+				// 家具を渡せない環境では、報酬ゼロにせずコインに振り替える
+				applyCoinReward();
+			}
+		} else if (lootCategory === "item") {
+			// 2026/12/09 追加: 隠しの固定消耗品の宝箱は指定の消耗品を出す
+			const rolledItem = fixedConsumableKey ? CHEST_CONSUMABLE_POOL.find((it) => it.key === fixedConsumableKey) || rollChestConsumable(currentStageNo, chestRarity) : rollChestConsumable(currentStageNo, chestRarity);
+			if (rolledItem && grantChestConsumable(rolledItem.key)) {
+				gotConsumableDef = rolledItem;
+				lootItems.push({
+					icon: rolledItem.icon,
+					label: rolledItem.name
+				});
+				popupEntries.push({
+					type: "item",
+					icon: rolledItem.icon,
+					name: rolledItem.name,
+					badgeClass: "badge-item",
+					subText: "どうぐ"
+				});
+				showcaseIcon = rolledItem.icon;
+				showcaseName = rolledItem.name;
+				showcaseIconHtml = `<span>${rolledItem.icon}</span>`;
+			} else {
+				// 消耗アイテムを渡せない環境では、報酬ゼロにせずコインに振り替える
+				applyCoinReward();
+			}
+		}
+		// 2026/12/06 追加(船移動 Phase 4): 試練のボス報酬箱は、条件が合えば装備の代わりに
+		// 船パーツを出す (1品の枠はそのまま。パーツが戦利品1品になる)。
+		let bossShipPartGranted = false;
+		if (!bossProofGranted && !treasureMapGranted && lootCategory === "equip" && chest.isBossReward && typeof getBossShipPartDrop === "function") {
+			const partKey = getBossShipPartDrop(chest);
+			const partDef = partKey && typeof window.getShipPartDef === "function" ? window.getShipPartDef(partKey) : null;
+			if (partKey && partDef && typeof window.grantShipPart === "function" && window.grantShipPart(partKey)) {
+				bossShipPartGranted = true;
+				gotShipPartDef = partDef;
+				lootItems.push({
+					icon: "⛵",
+					iconHtml: "<span>⛵</span>",
+					label: partDef.name
+				});
+				popupEntries.push({
+					type: "story",
+					icon: "⛵",
+					name: partDef.name,
+					badgeClass: "badge-story",
+					subText: partDef.effectLabel ? `船パーツ：${partDef.effectLabel}` : "船パーツ"
+				});
+				showcaseIcon = "⛵";
+				showcaseName = partDef.name;
+				showcaseIconHtml = "<span>⛵</span>";
+			}
+		}
+		if (!bossProofGranted && !treasureMapGranted && lootCategory === "equip" && !bossShipPartGranted) {
+			// 2026/12/06 変更(宝箱レア度): ボスの金の装備1品の選び方。
+			// 試練(EX)は従来の優先 (特技変更装備→船パーツ→固定ドロップ) のまま。
+			// 通常ボスの再戦は、星5抽選(確率BOSS_REMATCH_STAR5_CHANCE)→再戦表→ボス固定ドロップ(未所持なら)→ランダムの順。
+			const fixedDropSpec = !chest.isBossReward ? null : isExBossChest ? typeof getBossFixedDropSpec === "function" ? getBossFixedDropSpec(chest) : null : resolveBossRematchEquipSpec(chest);
+			// 2026/12/09 追加(星5の希少化): 再戦の星5抽選に当たった品は発表で分かるようにする
+			star5LotteryHit = !!(fixedDropSpec && fixedDropSpec.fromStar5Lottery);
+			if (fixedDropSpec && typeof window.createFixedEquipItem === "function") {
+				newEquip = window.createFixedEquipItem(fixedDropSpec);
+			}
+			if (!newEquip) {
+				// 装備のレア度は宝箱レア度で段階化する: ブロンズ★2まで / 銀★3まで /
+				// 金・ボスの金はステージ進行ティア (★5は後半ステージで出る)。
+				// 2026/12/09 変更(装備レア度の段階分け): 銀も序盤 (ステージ1〜4) は★2までにし、
+				// ステージ5以降で★3まで開く (イベントステージは後半扱い)。
+				const silverCap = typeof currentStageNo === "number" && (currentStageNo >= 100 || currentStageNo >= 5) ? 3 : 2;
+				const rolledRarityRaw = chestRarity === "gold" || chestRarity === "bossGold" ? typeof window.rollGoldenChestRarity === "function" ? window.rollGoldenChestRarity(currentStageNo) : typeof window.rollRarity === "function" ? window.rollRarity() : 3 : typeof window.rollRarityCapped === "function" ? window.rollRarityCapped(chestRarity === "silver" ? silverCap : 2) : 2;
+				// 隠し宝箱など星上限つきの宝箱は★4まで (capChestEquipRarity)
+				const rolledRarity = capChestEquipRarity(chest.id, rolledRarityRaw);
+				newEquip = typeof window.createEquipItem === "function" ? window.createEquipItem(rolledRarity) : null;
+			}
+			if (newEquip) {
+				if (Array.isArray(window.playerEquipInventory)) window.playerEquipInventory.push(newEquip);
+				const EQUIP_PART_ICON = {
+					"頭": "👑",
+					"服": "🛡️",
+					"足": "👢"
+				};
+				const partIcon = EQUIP_PART_ICON[newEquip.part] || "⚔️";
+				const displayRarity = newEquip.rarity || 3;
+				const rarityStars = "★".repeat(displayRarity) + "☆".repeat(Math.max(0, 5 - displayRarity));
+				// 2026/10/08 修正: 装備の実際の項目名は atkBonus / hpBonus(def・speedは存在しない)。
+				// 以前は存在しない atk/def/speed/hp を見ていたため、宝箱ポップアップの数値表示が常に空になっていた。
+				const statLabel = [newEquip.atkBonus ? `こうげきりょく+${newEquip.atkBonus}` : "", newEquip.hpBonus ? `HP+${newEquip.hpBonus}` : ""].filter(Boolean).join(" ");
+				// 2026/12/06 追加(宝箱見直し Phase 3): 特殊効果つき (固定ドロップ等) は効果名も出す
+				// 2026/12/06 追加(Phase 4): 特技変更装備 (試練の固定ドロップ) は変更先の技名も出す
+				// 2026/12/09 変更(装備レア度の段階分け): 星4・星5固有効果も含めて出す
+				const effectLabel = [...typeof getEquipEffectLabels === "function" ? getEquipEffectLabels(newEquip) : [], typeof getEquipSkillChangeLabel === "function" ? getEquipSkillChangeLabel(newEquip) : ""].filter(Boolean).join(" / ");
+				// 2026-12-02 修正: コイン・証は iconHtml (SVGアイコン) があるのに、装備だけ
+				// icon が部位の漢字1文字 ('頭'/'服'/'足') のままで、入手演出とクリア一覧に
+				// 文字だけ出ていた。宝箱ポップアップと同じ部位アイコン (👑/🛡️/👢) を
+				// iconHtml にして、見た目をそろえる。
+				lootItems.push({
+					icon: newEquip.part || "装",
+					iconHtml: `<span>${partIcon}</span>`,
+					label: newEquip.name
+				});
+				popupEntries.push({
+					type: "equip",
+					icon: partIcon,
+					name: newEquip.name,
+					badgeClass: `badge-equip-r${Math.min(5, Math.max(1, displayRarity))}`,
+					stars: rarityStars,
+					statTag: [statLabel, effectLabel].filter(Boolean).join(" / ") || undefined,
+					// 2026/12/09 追加(星5の希少化): 星5抽選の当たりはポップアップでも分かるようにする
+					subText: [newEquip.part ? `[${newEquip.part === "頭" ? "あたま" : newEquip.part === "服" ? "からだ" : "あし"}そうび]` : "", star5LotteryHit ? "★5そうび" : ""].filter(Boolean).join("・") || undefined
+				});
+				showcaseIcon = partIcon;
+				showcaseName = newEquip.name;
+				showcaseIconHtml = `<span>${partIcon}</span>`;
+			}
+			if (!newEquip) {
+				// 装備を生成できない環境では、報酬ゼロにせずコインに振り替える
+				applyCoinReward();
+			}
+		}
+		if (lootCategory === "special" && !treasureMapGranted) {
+			// 2026/12/06 追加(宝箱見直し Phase 4): 金の宝箱の目玉 = 特技変更装備。
+			// 出せる項目 (未所持・加入後ステージ) から1つ引いて渡す。
+			// 2026/12/06 追加(船移動 Phase 4): 目玉には船パーツも混ざる (kind: 'shipPart')。
+			const available = getAvailableChestSpecialEntries(currentStageNo);
+			const entry = pickChestSpecialEntry(available);
+			let specialShipPartGranted = false;
+			if (entry && entry.kind === "shipPart") {
+				const partDef = typeof window.getShipPartDef === "function" ? window.getShipPartDef(entry.key) : null;
+				if (partDef && typeof window.grantShipPart === "function" && window.grantShipPart(entry.key)) {
+					specialShipPartGranted = true;
+					gotShipPartDef = partDef;
+					lootItems.push({
+						icon: "⛵",
+						iconHtml: "<span>⛵</span>",
+						label: partDef.name
+					});
+					popupEntries.push({
+						type: "story",
+						icon: "⛵",
+						name: partDef.name,
+						badgeClass: "badge-story",
+						subText: partDef.effectLabel ? `船パーツ：${partDef.effectLabel}` : "船パーツ"
+					});
+					showcaseIcon = "⛵";
+					showcaseName = partDef.name;
+					showcaseIconHtml = "<span>⛵</span>";
+				}
+			}
+			const specialEquip = !specialShipPartGranted && entry && entry.kind !== "shipPart" && typeof window.createSkillChangeEquipItem === "function" ? window.createSkillChangeEquipItem(entry.key) : null;
+			// 2026/12/06 追加(装備拡充): 目玉には効果つき装備も混ざる (kind: 'effectEquip')。
+			const effectEquip = !specialShipPartGranted && entry && entry.kind === "effectEquip" && typeof window.createEffectEquipItem === "function" ? window.createEffectEquipItem(entry.key) : null;
+			if (specialShipPartGranted) {} else if (effectEquip) {
+				if (Array.isArray(window.playerEquipInventory)) window.playerEquipInventory.push(effectEquip);
+				const EFFECT_PART_ICON = {
+					"頭": "👑",
+					"服": "🛡️",
+					"足": "👢"
+				};
+				const effectPartIcon = EFFECT_PART_ICON[effectEquip.part] || "⚔️";
+				const effectRarity = effectEquip.rarity || 4;
+				const effectStars = "★".repeat(effectRarity) + "☆".repeat(Math.max(0, 5 - effectRarity));
+				const effectStatLabel = [effectEquip.atkBonus ? `こうげきりょく+${effectEquip.atkBonus}` : "", effectEquip.hpBonus ? `HP+${effectEquip.hpBonus}` : ""].filter(Boolean).join(" ");
+				const effectLabel = typeof getEquipEffectLabels === "function" ? getEquipEffectLabels(effectEquip).join(" / ") : typeof getEquipSpecialEffectLabel === "function" ? getEquipSpecialEffectLabel(effectEquip.specialEffect) : "";
+				lootItems.push({
+					icon: effectEquip.part || "装",
+					iconHtml: `<span>${effectPartIcon}</span>`,
+					label: effectEquip.name
+				});
+				popupEntries.push({
+					type: "equip",
+					icon: effectPartIcon,
+					name: effectEquip.name,
+					badgeClass: `badge-equip-r${Math.min(5, Math.max(1, effectRarity))}`,
+					stars: effectStars,
+					statTag: [effectStatLabel, effectLabel].filter(Boolean).join(" / ") || undefined,
+					subText: effectEquip.part ? `[${effectEquip.part === "頭" ? "あたま" : effectEquip.part === "服" ? "からだ" : "あし"}そうび]` : undefined
+				});
+				showcaseIcon = effectPartIcon;
+				showcaseName = effectEquip.name;
+				showcaseIconHtml = `<span>${effectPartIcon}</span>`;
+			} else if (specialEquip) {
+				if (Array.isArray(window.playerEquipInventory)) window.playerEquipInventory.push(specialEquip);
+				const EQUIP_PART_ICON = {
+					"頭": "👑",
+					"服": "🛡️",
+					"足": "👢"
+				};
+				const partIcon = EQUIP_PART_ICON[specialEquip.part] || "⚔️";
+				const displayRarity = specialEquip.rarity || 4;
+				const rarityStars = "★".repeat(displayRarity) + "☆".repeat(Math.max(0, 5 - displayRarity));
+				const statLabel = [specialEquip.atkBonus ? `こうげきりょく+${specialEquip.atkBonus}` : "", specialEquip.hpBonus ? `HP+${specialEquip.hpBonus}` : ""].filter(Boolean).join(" ");
+				const skillLabel = typeof getEquipSkillChangeLabel === "function" ? getEquipSkillChangeLabel(specialEquip) : "";
+				lootItems.push({
+					icon: specialEquip.part || "装",
+					iconHtml: `<span>${partIcon}</span>`,
+					label: specialEquip.name
+				});
+				popupEntries.push({
+					type: "equip",
+					icon: partIcon,
+					name: specialEquip.name,
+					badgeClass: `badge-equip-r${Math.min(5, Math.max(1, displayRarity))}`,
+					stars: rarityStars,
+					statTag: [statLabel, skillLabel].filter(Boolean).join(" / ") || undefined,
+					subText: specialEquip.part ? `[${specialEquip.part === "頭" ? "あたま" : specialEquip.part === "服" ? "からだ" : "あし"}そうび]` : undefined
+				});
+				showcaseIcon = partIcon;
+				showcaseName = specialEquip.name;
+				showcaseIconHtml = `<span>${partIcon}</span>`;
+			} else {
+				// 目玉を渡せない環境では、報酬ゼロにせずコインに振り替える
+				applyCoinReward();
+			}
+		}
+		// 2026/12/06 変更(宝箱レア度): 証の付与は上の bossProofOnly 分岐へ移した。
+		// 以前あった「証＋装備1品」の二重付与は廃止し、どの宝箱も1品だけを出す。
+		if (chest.isGolden || chest.isBossReward) {
+			if (typeof window.setChestRewardShowcase === "function") window.setChestRewardShowcase(showcaseIcon, showcaseName);
+		}
+		// 2026/12/03 追加: 金の宝箱だけの特別演出。報酬が確定したこのタイミングで、専用効果音
+		// 「ピコーン」(SFX.goldChest)と、中身のアイコンが中央にポップする演出を出す。
+		// シーンが既に切り替わっている場合は出さない。通常の宝箱・ミミックでは呼ばれない。
+		let goldenFxPlayed = false;
+		if (sameScene && (chest.isGolden || chest.isBossReward)) {
+			if (typeof window.SFX !== "undefined" && typeof window.SFX.goldChest === "function") {
+				window.SFX.goldChest();
+				goldenFxPlayed = true;
+			}
+			if (typeof window.showGoldenChestFx === "function") window.showGoldenChestFx(showcaseIcon, showcaseName, showcaseIconHtml);
+		}
+		if (typeof window.updateCurrencyUI === "function") window.updateCurrencyUI();
+		// 2026/12/08 修正(夜間監査・検証の残留リスク対応): 開封記録は中身の付与が
+		// 終わってから付ける。付与の途中で例外が出ても「開封済み・中身なし」にならない。
+		if (chest.id) openedChestIds.add(chest.id);
+		if (typeof window.saveGame === "function") window.saveGame(false);
+		const exBossReturnPending = window.exBossReturnPending === true;
+		// 2026/12/06 変更(クリア演出): ボスアリーナの報酬箱は、その場でクリア画面を出さず、
+		// 島へ戻ったあとの「仲間全員で喜ぶ一幕→リザルト」に集約する (電波人間の動画が手本)。
+		// ここでは戦利品を保留ペイロードへ渡し、通常の宝箱と同じ会話表示の流れに合流させる。
+		// 試練 (exBossReturnPending) の宝箱は従来どおり祭壇帰還の流れのまま。
+		const isStageClearChest = sameScene && chest.isBossReward && currentMapMode === "bossArena" && !exBossReturnPending;
+		if (isStageClearChest) {
+			const pendingClear = window.pendingStageClearCelebration;
+			// 2026/12/11 変更(獲得台帳): 宝箱の中身で上書きせず、入場中の獲得全部を台帳から集計し直す
+			if (pendingClear) {
+				pendingClear.loot = typeof window !== "undefined" && typeof window.buildStageRunLootEntries === "function" ? window.buildStageRunLootEntries() : lootItems;
+				pendingClear.hadChest = true;
+			}
+			// 保険: 会話を閉じ忘れても帰還できるよう長めのタイマーを張っておく
+			// (会話を閉じれば onChestClosed が 1600ms に張り替える)
+			if (typeof window.scheduleBossReturn === "function") window.scheduleBossReturn(12e4);
+		}
+		if (sameScene) {
+			// 2026/11/16 変更: 宝箱の開封メッセージを中央モーダルではなく、いつもの会話ダイアログ(下部)でテンポよく表示する
+			// 2026/12/06 変更(宝箱レア度): 表示は「宝箱をあけた！」＋獲得1行の2行。
+			// どの宝箱も1品だけなので、獲得行は最大1行 (一宝箱には一景品)。
+			const chestDialogueLines = [{
+				name: "宝箱",
+				text: "宝箱をあけた！"
+			}];
+			if (gotCoins > 0) {
+				chestDialogueLines.push({
+					name: "宝箱",
+					text: `コイン +${gotCoins} を手に入れた！\n(所持コイン： ${window.coins})`
+				});
+			}
+			if (gotConsumableDef) {
+				chestDialogueLines.push({
+					name: "宝箱",
+					text: `どうぐ「${gotConsumableDef.name}」を手に入れた！`
+				});
+			}
+			if (gotFurnitureDef) {
+				chestDialogueLines.push({
+					name: "宝箱",
+					text: `家具「${gotFurnitureDef.label}」を手に入れた！\n島をデコるときに使えるよ`
+				});
+			}
+			if (newEquip) {
+				const stars = "★".repeat(newEquip.rarity || 1);
+				const partName = newEquip.part ? `[${newEquip.part === "頭" ? "あたま" : newEquip.part === "服" ? "からだ" : "あし"}] ` : "";
+				const statLabel = [newEquip.atkBonus ? `こうげきりょく+${newEquip.atkBonus}` : "", newEquip.hpBonus ? `HP+${newEquip.hpBonus}` : ""].filter(Boolean).join(" ");
+				chestDialogueLines.push({
+					name: "宝箱",
+					// 2026/12/09 追加(星5の希少化): 星5抽選の当たりは獲得行でも分かるようにする
+					text: `そうび品 ${partName}「${newEquip.name}」（${stars}） を手に入れた！${statLabel ? "\n" + statLabel : ""}${star5LotteryHit ? "\nごくまれな ★5そうびだ！" : ""}`
+				});
+			}
+			if (gotItem) {
+				chestDialogueLines.push({
+					name: "宝箱",
+					text: `だいじなもの「${gotItem.name}」を手に入れた！`
+				});
+			}
+			if (treasureMapGranted) {
+				const mapAreaName = typeof window.treasureMapAreaName === "function" && treasureMapId ? window.treasureMapAreaName(treasureMapId) : null;
+				chestDialogueLines.push({
+					name: "宝箱",
+					text: mapAreaName ? `${mapAreaName}の お宝地図を手に入れた！\n海図に お宝の印が ついたよ` : "お宝地図を手に入れた！\n海図に お宝の印が ついたよ"
+				});
+			}
+			if (gotShipPartDef) {
+				chestDialogueLines.push({
+					name: "宝箱",
+					text: `船パーツ「${gotShipPartDef.name}」を手に入れた！${gotShipPartDef.effectLabel ? "\n" + gotShipPartDef.effectLabel : ""}\nムキムキマンのところで付け替えできるよ`
+				});
+			}
+			// 2026/12/10 削除(ユーザーの実機指摘): 金の宝箱の返事3択はテンポを止めるため外した。獲得行はそのまま。
+			// 2026/12/03: 金の宝箱は専用効果音(goldChest)が鳴った直後なので、コイン音は重ねない
+			if (!goldenFxPlayed && typeof window.SFX !== "undefined" && typeof window.SFX.coin === "function") {
+				window.SFX.coin();
+			}
+			const onChestClosed = () => {
+				// 2026/12/03 追加(cn): 初めて装備を手に入れたときの案内。宝箱を閉じた直後に出す。
+				// ボス報酬の宝箱は閉じた直後に帰還するため出さない(島に戻ったときに改めて出る)。
+				if (!chest.isBossReward && typeof window.maybeShowEquipGuide === "function") window.maybeShowEquipGuide();
+				if (chest.isBossReward && !exBossReturnPending && typeof window.scheduleBossReturn === "function") {
+					window.scheduleBossReturn(1600);
+				} else if (chest.isBossReward && exBossReturnPending && typeof window.scheduleAltarReturn === "function") {
+					// 2026/10/23 追加: EXボスの宝箱は、ポップアップを閉じたら祭壇へ戻す(以前は撃破から15秒の固定タイマーだけで、
+					// 宝箱を開けても戻る合図が無かった)
+					window.scheduleAltarReturn(1200);
+				}
+			};
+			if (typeof window.showDialogue === "function") {
+				window.showDialogue(chestDialogueLines, onChestClosed);
+			} else {
+				showChestLootPopup(popupEntries, onChestClosed);
+			}
+		} else if (typeof window.showToast === "function") {
+			// ステージを離れた後も報酬は確定させるが、古い画面のモーダルは持ち越さない。
+			window.showToast("宝箱の報酬を 手に入れた！");
+		}
+	}, chest.isGolden || chest.isBossReward ? 720 : 550);
+}
+function spawnMimic(x, z) {
+	// 2026/10/23 変更: ステージに合わせた強さにする(ステージ12では従来どおり HP210・こうげき32)
+	const mimicStats = typeof getMimicStatsForStage === "function" ? getMimicStatsForStage(currentStageNo) : {
+		hp: 210,
+		atk: 32
+	};
+	const mimicType = {
+		name: "ミミック",
+		color: 6109224,
+		build: window.buildStage12Mimic || (() => new THREE.Group()),
+		baseHp: mimicStats.hp,
+		atk: mimicStats.atk,
+		catchMod: 0,
+		element: "dark",
+		uncatchable: true,
+		fleeResistance: 1,
+		moveName: "かみつき",
+		skillProfile: {
+			role: "attack",
+			name: "かみつき",
+			dmgMult: 1.25,
+			mpCost: 0,
+			effectElement: "dark",
+			motion: "smash",
+			desc: "宝箱の口でかみつく"
+		}
+	};
+	const mesh = mimicType.build();
+	const mimicAccent = typeof window.getCharacterAccentColor === "function" ? window.getCharacterAccentColor("dark", 0xff617a) : 0xff617a;
+	if (typeof window.enhanceCharacterModel === "function") window.enhanceCharacterModel(mesh, {
+		outlineColor: 2957360,
+		accentColor: mimicAccent,
+		accentIntensity: .55
+	});
+	// 2026/12/03 追加(dg): フィールドでも戦闘と同じ手足の方針を適用する。
+	applyFieldLimbPolicy(mesh, "ミミック");
+	// 2026/12/09 変更: 守りボスなのでボス級の大きさへ正規化する(従来は1.25倍指定)。
+	const mimicNormalized = normalizeFieldBossMesh(mesh, typeof window.FIELD_GUARD_TARGET_HEIGHT === "number" ? window.FIELD_GUARD_TARGET_HEIGHT : 3.1, typeof window.FIELD_GUARD_MAX_SPAN === "number" ? window.FIELD_GUARD_MAX_SPAN : 3.5);
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = buildEnemyAlertMarker(true);
+	marker.visible = true;
+	mesh.add(marker);
+	placeFieldBossMarker(marker, mimicNormalized.topY, mimicNormalized.scale, 2);
+	enemies.push({
+		mesh,
+		type: mimicType,
+		hp: mimicType.baseHp,
+		maxHp: mimicType.baseHp,
+		alive: true,
+		isGuardBoss: true,
+		isMimic: true,
+		wasChasing: false,
+		visionRange: 8.5,
+		visionAngle: Math.cos(Math.PI * .34),
+		wanderTarget: new THREE.Vector3(x, 0, z),
+		wanderTimer: 0,
+		isDiscountSticker: false,
+		chaseSpeedMult: .85,
+		// 宝箱を開けた瞬間に現れるので、正体は判明済みとして扱う
+		mimicRevealed: true,
+		alertMarkerOn: true,
+		displayLevel: rollDisplayLevelForStage(currentStageNo, false),
+		labelHeight: mimicNormalized.height + .5
+	});
+}
+/**
+* 2026/12/03 追加(dq): 壁に化けた板チョコをフィールドに出現させる。
+* ミミックと同じくらいの強さ(getMimicStatsForStage)。ミミックと違い捕獲できる。
+* 捕獲しても removeEnemyFromBattle が alive=false にするので、抜け道の判定
+* (updateSurpriseElements の !m.enemy.alive) は倒したときと同じく動く。
+* 見た目は ENEMY_TYPES の板チョコ(buildChocoBar)。見つからないときの
+* 予備として、その場で同じ中身の型を作る。
+*/
+function spawnChocoBar(x, z) {
+	const mimicStats = typeof getMimicStatsForStage === "function" ? getMimicStatsForStage(currentStageNo) : {
+		hp: 210,
+		atk: 32
+	};
+	const baseType = typeof ENEMY_TYPES !== "undefined" ? ENEMY_TYPES.find((t) => t && t.name === "板チョコ") : null;
+	const chocoType = baseType ? Object.assign({}, baseType, {
+		baseHp: mimicStats.hp,
+		atk: mimicStats.atk
+	}) : {
+		name: "板チョコ",
+		color: 7027231,
+		build: window.buildChocoBar || (() => new THREE.Group()),
+		baseHp: mimicStats.hp,
+		atk: mimicStats.atk,
+		catchMod: 1,
+		element: "dark",
+		fleeResistance: .3,
+		moveName: "チョコパンチ"
+	};
+	const mesh = chocoType.build();
+	const chocoAccent = typeof window.getCharacterAccentColor === "function" ? window.getCharacterAccentColor("dark", 0xff617a) : 0xff617a;
+	if (typeof window.enhanceCharacterModel === "function") window.enhanceCharacterModel(mesh, {
+		outlineColor: 2957360,
+		accentColor: chocoAccent,
+		accentIntensity: .55
+	});
+	// 2026/12/03 追加(dg): フィールドでも戦闘と同じ手足の方針を適用する(板チョコは手足なし)。
+	applyFieldLimbPolicy(mesh, "板チョコ");
+	// 2026/12/09 変更: 守りボスなのでボス級の大きさへ正規化する(従来は1.25倍指定)。
+	const chocoNormalized = normalizeFieldBossMesh(mesh, typeof window.FIELD_GUARD_TARGET_HEIGHT === "number" ? window.FIELD_GUARD_TARGET_HEIGHT : 3.1, typeof window.FIELD_GUARD_MAX_SPAN === "number" ? window.FIELD_GUARD_MAX_SPAN : 3.5);
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = buildEnemyAlertMarker(true);
+	marker.visible = true;
+	mesh.add(marker);
+	placeFieldBossMarker(marker, chocoNormalized.topY, chocoNormalized.scale, 2);
+	enemies.push({
+		mesh,
+		type: chocoType,
+		hp: chocoType.baseHp,
+		maxHp: chocoType.baseHp,
+		alive: true,
+		isGuardBoss: true,
+		isChocoBar: true,
+		wasChasing: false,
+		visionRange: 8.5,
+		visionAngle: Math.cos(Math.PI * .34),
+		wanderTarget: new THREE.Vector3(x, 0, z),
+		wanderTimer: 0,
+		isDiscountSticker: false,
+		chaseSpeedMult: .85,
+		alertMarkerOn: true,
+		displayLevel: rollDisplayLevelForStage(currentStageNo, false),
+		labelHeight: chocoNormalized.height + .5
+	});
+}
+/**
+* 2026/12/03 追加(db): あほなミミックをフィールドに出現させる。
+* 普通のミミックと違いガードボスではなく、見つけると逃げる敵(fleeWhenSpotted)。
+* プレイヤーより遅いので追いつけば戦闘になる。HP・こうげきは普通のミミックより
+* ずっと低く、倒すとコイン 3 倍。一定時間(9秒)つかまえられなければ、自分で
+* コインをばらまいて逃げていく(逃走タイマーは scheduleSillyMimicEscape)。
+*/
+function spawnSillyMimic(x, z) {
+	const mimicStats = typeof getMimicStatsForStage === "function" ? getMimicStatsForStage(currentStageNo) : {
+		hp: 210,
+		atk: 32
+	};
+	const hpRatio = typeof SILLY_MIMIC_HP_RATIO === "number" ? SILLY_MIMIC_HP_RATIO : .4;
+	const atkRatio = typeof SILLY_MIMIC_ATK_RATIO === "number" ? SILLY_MIMIC_ATK_RATIO : .3;
+	const coinMult = typeof SILLY_MIMIC_COIN_MULT === "number" ? SILLY_MIMIC_COIN_MULT : 3;
+	const sillyType = {
+		name: "あほなミミック",
+		color: 6109224,
+		build: window.buildSillyMimic || window.buildStage12Mimic || (() => new THREE.Group()),
+		baseHp: Math.max(30, Math.round(mimicStats.hp * hpRatio)),
+		atk: Math.max(1, Math.round(mimicStats.atk * atkRatio)),
+		catchMod: 0,
+		element: "dark",
+		uncatchable: true,
+		fleeResistance: 1,
+		moveName: "あわててかみつく",
+		skillProfile: {
+			role: "attack",
+			name: "あわててかみつく",
+			dmgMult: .5,
+			mpCost: 0,
+			effectElement: "dark",
+			motion: "smash",
+			desc: "あわててかみつく。あんまりいたくない"
+		}
+	};
+	const mesh = sillyType.build();
+	const mimicAccent = typeof window.getCharacterAccentColor === "function" ? window.getCharacterAccentColor("dark", 0xff617a) : 0xff617a;
+	if (typeof window.enhanceCharacterModel === "function") window.enhanceCharacterModel(mesh, {
+		outlineColor: 2957360,
+		accentColor: mimicAccent,
+		accentIntensity: .55
+	});
+	// 2026/12/03 追加(dg): フィールドでも戦闘と同じ手足の方針を適用する。
+	applyFieldLimbPolicy(mesh, "あほなミミック");
+	mesh.scale.set(1.25, 1.25, 1.25);
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = buildEnemyAlertMarker(true, "?", 8247295);
+	marker.visible = true;
+	mesh.add(marker);
+	const sillyEnemy = {
+		mesh,
+		type: sillyType,
+		hp: sillyType.baseHp,
+		maxHp: sillyType.baseHp,
+		alive: true,
+		isGuardBoss: false,
+		isMimic: true,
+		isSillyMimic: true,
+		wasChasing: false,
+		visionRange: 8.5,
+		visionAngle: Math.cos(Math.PI * .34),
+		wanderTarget: new THREE.Vector3(x, 0, z),
+		wanderTimer: 0,
+		isDiscountSticker: false,
+		chaseSpeedMult: .85,
+		fleeWhenSpotted: true,
+		fleeSpeedMult: 1.15,
+		rewardCoinMult: coinMult,
+		mimicRevealed: true,
+		alertMarkerOn: true,
+		displayLevel: rollDisplayLevelForStage(currentStageNo, false)
+	};
+	enemies.push(sillyEnemy);
+	scheduleSillyMimicEscape(sillyEnemy, mazeSceneGeneration);
+}
+/**
+* 2026/12/03 追加(db): あほなミミックの逃走タイマー。出現から 9 秒たっても
+* つかまえられなければ、コインをばらまいて逃げていく。戦闘中は逃げない
+* (戦っている最中に消えたらおかしいので、戦闘が終わるまで 2 秒ごとに確認し直す)。
+* ステージを離れた・倒された場合は何もしない。
+*/
+function scheduleSillyMimicEscape(e, generation, waitMs, attemptsLeft = 40) {
+	const delay = typeof waitMs === "number" ? waitMs : typeof SILLY_MIMIC_ESCAPE_MS === "number" ? SILLY_MIMIC_ESCAPE_MS : 9e3;
+	setTimeout(() => {
+		if (typeof mazeSceneGeneration === "number" && mazeSceneGeneration !== generation) return;
+		if (currentMapMode !== "stage") return;
+		if (!e || !e.alive) return;
+		if (typeof window.battleState !== "undefined" && window.battleState) {
+			if (attemptsLeft > 0) scheduleSillyMimicEscape(e, generation, 2e3, attemptsLeft - 1);
+			return;
+		}
+		e.alive = false;
+		if (e.mesh && window.scene) window.scene.remove(e.mesh);
+		const coins = typeof getSillyMimicEscapeCoins === "function" ? getSillyMimicEscapeCoins(currentStageNo) : 30 + 5 * (currentStageNo || 1);
+		if (typeof window.coins === "number") window.coins += coins;
+		if (typeof window !== "undefined" && typeof window.recordStageRunCoins === "function") window.recordStageRunCoins(coins);
+		if (typeof window.updateCurrencyUI === "function") window.updateCurrencyUI();
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.coin === "function") window.SFX.coin();
+		if (typeof window.showToast === "function") window.showToast(`あほなミミックは コインを ばらまいて 逃げていった！ コイン +${coins}`);
+	}, delay);
+}
+/* ---------------------------------------------------------
+ステージクリア演出 (2026/08/13 追加)
+--------------------------------------------------------- */
+function showLootRevealQueueThen(lootQueue, onDone) {
+	const box = document.getElementById("loot-reveal-modal");
+	const iconEl = document.getElementById("loot-reveal-icon");
+	const nameEl = document.getElementById("loot-reveal-name");
+	const btn = document.getElementById("btn-loot-reveal-next");
+	if (!box || !lootQueue || !lootQueue.length) {
+		onDone();
+		return;
+	}
+	const queue = lootQueue.slice();
+	const showNext = () => {
+		if (!queue.length) {
+			box.style.display = "none";
+			if (btn) btn.onclick = null;
+			onDone();
+			return;
+		}
+		const item = queue.shift();
+		if (iconEl) {
+			if (item.iconHtml) iconEl.innerHTML = item.iconHtml;
+			else iconEl.textContent = item.icon;
+		}
+		if (nameEl) nameEl.textContent = item.label;
+		box.style.display = "flex";
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.fanfare === "function") window.SFX.fanfare();
+	};
+	if (btn) {
+		btn.onclick = showNext;
+	}
+	showNext();
+}
+/**
+* クリアのリザルト表示 (手に入れたもの一覧) だけを出す。
+* 2026/12/06: 島でのお祝い一幕のあとにも同じ表示を使い回すため切り出した。
+* closeLabel を変えられる (島では帰還済みなので「とじる」)。閉じると既定の文言に戻す。
+* 戦利品が空のときは「なかった」旨の1行を出す (宝箱を開けずに帰った場合など)。
+*/
+function showStageClearResultModal(lootQueue, stageName, onClose, closeLabel) {
+	const modal = document.getElementById("stage-clear-modal");
+	const listEl = document.getElementById("stage-clear-loot-list");
+	const stageNameEl = document.getElementById("stage-clear-stagename");
+	if (!modal) {
+		if (onClose) onClose();
+		return;
+	}
+	if (stageNameEl) stageNameEl.textContent = stageName || "";
+	// 2026/12/11 追加(獲得台帳): 一覧が入場中の獲得全部であることと件数を出す
+	const headingEl = document.getElementById("stage-clear-loot-heading");
+	if (headingEl) headingEl.textContent = `この入場で手に入れたもの（${lootQueue ? lootQueue.length : 0}件）`;
+	if (listEl) {
+		listEl.innerHTML = lootQueue && lootQueue.length ? lootQueue.map((item) => `<div class="stage-clear-loot-row"><span class="stage-clear-loot-icon">${item.iconHtml || item.icon}</span><span>${item.label}</span></div>`).join("") : "<div class=\"stage-clear-loot-row\"><span>（この入場で手に入れたものは なかった）</span></div>";
+		listEl.scrollTop = 0;
+	}
+	modal.style.display = "flex";
+	const btn = document.getElementById("btn-stage-clear-close");
+	if (btn) {
+		btn.textContent = closeLabel || "しまへ もどる";
+		btn.onclick = () => {
+			modal.style.display = "none";
+			btn.textContent = "しまへ もどる";
+			if (onClose) onClose();
+		};
+	}
+}
+if (typeof window !== "undefined") window.showStageClearResultModal = showStageClearResultModal;
+function showStageClearScreen(lootQueue, onClose) {
+	showLootRevealQueueThen(lootQueue, () => {
+		const stages = window.STAGES || [];
+		const stage = typeof currentStageNo === "number" ? stages.find((s) => s.no === currentStageNo) : null;
+		showStageClearResultModal(lootQueue, stage ? stage.name : "", onClose);
+	});
+}
+/* ---------------------------------------------------------
+宝箱を開けるモーション (2026/07/26 追加)
+--------------------------------------------------------- */
+let openingChestAnims = [];
+function triggerChestOpenAnimation(chest) {
+	const hinge = chest.mesh.userData.lidHinge;
+	// 金の宝箱・ボス報酬箱の蓋はショーケース側で開ける (二重に回さない)
+	if (hinge && !chest.mesh.userData.goldenShowcaseOwnsLid) {
+		openingChestAnims.push({
+			hinge,
+			start: performance.now(),
+			duration: 550
+		});
+	}
+	const sparkle = new THREE.Mesh(new THREE.SphereGeometry(.16, 8, 8), new THREE.MeshBasicMaterial({
+		color: 0xffffff,
+		transparent: true,
+		opacity: 1
+	}));
+	sparkle.position.copy(chest.mesh.position);
+	sparkle.position.y += 1.3;
+	if (window.scene) window.scene.add(sparkle);
+	const sparkleStart = performance.now();
+	(function animateSparkle() {
+		const t = (performance.now() - sparkleStart) / 500;
+		if (t >= 1) {
+			if (window.scene) window.scene.remove(sparkle);
+			if (typeof window.disposeModel === "function") window.disposeModel(sparkle);
+			return;
+		}
+		sparkle.scale.setScalar(1 + t * 3.2);
+		sparkle.material.opacity = 1 - t;
+		requestAnimationFrame(animateSparkle);
+	})();
+}
+/** 毎フレーム呼び出して、開封中の宝箱のふたアニメを進める */
+function updateChestAnimations() {
+	if (openingChestAnims.length === 0) return;
+	const now = performance.now();
+	openingChestAnims = openingChestAnims.filter((a) => {
+		const t = Math.min(1, (now - a.start) / a.duration);
+		const eased = 1 - Math.pow(1 - t, 3);
+		a.hinge.rotation.x = -eased * 2.05;
+		return t < 1;
+	});
+}
+/**
+* 2026/12/03 追加(dc): 2かいへの階段(kind: 'stairs')の3Dモデル。
+* ボス用の門(柱2本+梁+扉)ではなく、段差のある階段+手すり+上向きの矢印。
+* 幅2.2・奥行き2.0・高さ2.5で、門と同じ場所に置ける(近づいたときの確認ダイアログの
+* 判定は位置ベースなのでそのまま使える)。向きは門と同じ(手前が+Z・奥が-Zで上がる)。
+* 2026/12/04 修正: 最上段は地面から天面まで丸ごと青い箱だったため、正面からは
+* 青い面が階段の上部を横切って見え、側面にも青い板がはみ出して見えた
+* (ユーザー報告「階段とゲートが重なっている」)。最上段も他の段と同じ色にし、
+* 青は天面に乗せる薄い板(踊り場の目印)だけに残した。
+*/
+function buildStairsGate() {
+	const gate = new THREE.Group();
+	const stone = new THREE.MeshStandardMaterial({
+		color: 4861992,
+		flatShading: true
+	});
+	const stepMat = new THREE.MeshStandardMaterial({
+		color: 7031349,
+		flatShading: true
+	});
+	// 段: 5段、手前が低く奥が高い。1段の高さ0.5・奥行き0.4。
+	const stepCount = 5;
+	const stepDepth = .4;
+	const stepHeight = .5;
+	for (let i = 0; i < stepCount; i++) {
+		const h = stepHeight * (i + 1);
+		const step = new THREE.Mesh(new THREE.BoxGeometry(2.2, h, stepDepth), stepMat);
+		step.position.set(0, h / 2, .8 - i * stepDepth);
+		step.castShadow = true;
+		gate.add(step);
+	}
+	// 踊り場(2026/12/08 変更): 階段とゲートを分ける。最上段の奥に木の踊り場を
+	// 延ばし、その先に独立したゲート(柱+梁+光る面)を置く。青はゲート側だけ。
+	const landingMat = new THREE.MeshStandardMaterial({
+		color: 8017468,
+		flatShading: true
+	});
+	const landing = new THREE.Mesh(new THREE.BoxGeometry(2.2, stepHeight * stepCount, .5), landingMat);
+	landing.position.set(0, stepHeight * stepCount / 2, -1.25);
+	landing.castShadow = true;
+	gate.add(landing);
+	// ゲート: 踊り場の奥に立つ門。柱2本+梁+光る面で、階段とは別の物として見せる
+	const gateZ = -1.6;
+	const gateBaseY = stepHeight * stepCount;
+	[-1, 1].forEach((x) => {
+		const post = new THREE.Mesh(new THREE.BoxGeometry(.22, 2.2, .22), stone);
+		post.position.set(x, gateBaseY + 1.1, gateZ);
+		post.castShadow = true;
+		gate.add(post);
+	});
+	const lintel = new THREE.Mesh(new THREE.BoxGeometry(2.5, .28, .26), stone);
+	lintel.position.set(0, gateBaseY + 2.35, gateZ);
+	lintel.castShadow = true;
+	gate.add(lintel);
+	const portal = new THREE.Mesh(new THREE.PlaneGeometry(1.8, 2.2), new THREE.MeshBasicMaterial({
+		color: 7327999,
+		transparent: true,
+		opacity: .3,
+		side: THREE.DoubleSide,
+		depthWrite: false
+	}));
+	portal.position.set(0, gateBaseY + 1.1, gateZ);
+	gate.add(portal);
+	// 2026/12/08 追加: 内側の明るい面を重ねて「窓」ではなく光る入口に見せる
+	const portalCore = new THREE.Mesh(new THREE.PlaneGeometry(1.15, 1.7), new THREE.MeshBasicMaterial({
+		color: 0xcfefff,
+		transparent: true,
+		opacity: .55,
+		side: THREE.DoubleSide,
+		depthWrite: false
+	}));
+	portalCore.position.set(0, gateBaseY + 1.05, gateZ + .02);
+	gate.add(portalCore);
+	// 手すり: 両側に斜めの板(手前が低く奥が高い)。角度は段の鼻先の線と同じ
+	// (1段目上面0.5→5段目上面2.5、奥行き2.0で上がり幅2.0なので45°)。
+	const railRise = stepHeight * (stepCount - 1);
+	const railRun = stepDepth * stepCount;
+	const railAngle = Math.atan2(railRise, railRun);
+	const railLen = Math.hypot(railRise, railRun) + .2;
+	const railCenterY = (stepHeight + stepHeight * stepCount) / 2 + .9;
+	[-1.15, 1.15].forEach((x) => {
+		const rail = new THREE.Mesh(new THREE.BoxGeometry(.12, .1, railLen), stone);
+		rail.position.set(x, railCenterY, 0);
+		rail.rotation.x = railAngle;
+		rail.castShadow = true;
+		gate.add(rail);
+		// 手すりを支える柱(手前側・奥側)。手すりの線まで届く高さにする。
+		const postFront = new THREE.Mesh(new THREE.BoxGeometry(.16, 1.5, .16), stone);
+		postFront.position.set(x, .75, .9);
+		postFront.castShadow = true;
+		gate.add(postFront);
+		const postBack = new THREE.Mesh(new THREE.BoxGeometry(.16, 3.3, .16), stone);
+		postBack.position.set(x, 1.65, -.9);
+		postBack.castShadow = true;
+		gate.add(postBack);
+	});
+	// 上向きの矢印(青く光る円錐): ゲートの上に浮かぶ目印。門の丸い看板の代わり。
+	const arrow = new THREE.Mesh(new THREE.ConeGeometry(.3, .6, 4), new THREE.MeshBasicMaterial({ color: 7327999 }));
+	arrow.position.set(0, gateBaseY + 3, gateZ);
+	arrow.rotation.y = Math.PI / 4;
+	gate.add(arrow);
+	return gate;
+}
+function buildBossGate(kind = "boss") {
+	if (kind === "stairs") return buildStairsGate();
+	const gate = new THREE.Group();
+	const stone = new THREE.MeshStandardMaterial({
+		color: 4861992,
+		flatShading: true
+	});
+	const accentColor = kind === "stairs" ? 4169928 : 0xd49b38;
+	const gold = new THREE.MeshStandardMaterial({
+		color: accentColor,
+		emissive: 1059386,
+		emissiveIntensity: .2,
+		flatShading: true
+	});
+	[-1.25, 1.25].forEach((x) => {
+		const pillar = new THREE.Mesh(new THREE.BoxGeometry(.7, 3.3, .7), stone);
+		pillar.position.set(x, 1.65, 0);
+		pillar.castShadow = true;
+		gate.add(pillar);
+	});
+	const top = new THREE.Mesh(new THREE.BoxGeometry(3.2, .65, .75), stone);
+	top.position.y = 3.15;
+	top.castShadow = true;
+	gate.add(top);
+	const door = new THREE.Mesh(new THREE.BoxGeometry(1.8, 2.5, .18), gold);
+	door.position.set(0, 1.25, .12);
+	door.castShadow = true;
+	gate.add(door);
+	const sign = new THREE.Mesh(new THREE.SphereGeometry(.18, 10, 10), new THREE.MeshBasicMaterial({ color: kind === "stairs" ? 7327999 : 0xffe45e }));
+	sign.position.set(0, 3.55, 0);
+	gate.add(sign);
+	return gate;
+}
+function spawnBossGate(x, z, opts = {}) {
+	const kind = opts.kind || "boss";
+	const mesh = buildBossGate(kind);
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	stageDecorations.push(mesh);
+	// 2026/12/08 修正: ゲートの面に当たり判定を置き、確認を断ったあとに
+	// すり抜けて裏側へ行けないようにする (階段の裏に挟まる実機報告)
+	if (typeof mazeWallColliders !== "undefined") {
+		if (kind === "stairs") {
+			mazeWallColliders.push({
+				minX: x - 1.3,
+				maxX: x + 1.3,
+				minZ: z - 1.8,
+				maxZ: z - 1.45
+			});
+		} else {
+			mazeWallColliders.push({
+				minX: x - 1.1,
+				maxX: x + 1.1,
+				minZ: z - .05,
+				maxZ: z + .3
+			});
+		}
+	}
+	bossGate = {
+		mesh,
+		x,
+		z,
+		triggered: false,
+		promptOpen: false,
+		promptAnswered: false,
+		kind,
+		label: opts.label || "ボスの間へ すすみますか？",
+		desc: opts.desc || "この先に入ると、たおすまで もどれません",
+		nextAction: opts.nextAction || (() => {
+			if (typeof setupBossArena === "function") setupBossArena();
+		})
+	};
+}
+function setupStageVillage(stageNo, opts) {
+	currentStageNo = stageNo;
+	currentMapMode = "stage";
+	if (typeof window.playBgm === "function" && opts.bgm) window.playBgm(opts.bgm);
+	withSeededRandom(opts.seed, () => {
+		clearStageObjects();
+		isCurrentVillage = true;
+		if (typeof window !== "undefined") window.isCurrentVillage = true;
+		setupMazeFloor();
+		if (typeof opts.atmosphereFn === "function") opts.atmosphereFn();
+		if (opts.wallColor != null) wallMat.color.setHex(opts.wallColor);
+		if (opts.floorColor != null) mazeFloorMat.color.setHex(opts.floorColor);
+		if (minimapWrapEl) minimapWrapEl.style.display = "none";
+		// 2026/10/01 変更: 村を刷新(village-town.ts)。広場+建物4軒を置くため 6.5→14 に拡大。
+		// ただし作るのは「特別なステージ」だけ(isVillageTownStage)。それ以外のステージと、
+		// village-town.tsが未ロードの環境では、従来どおりの小さな入口(6.5)のまま。
+		const useTown = typeof buildVillageTown === "function" && (typeof isVillageTownStage !== "function" || isVillageTownStage(stageNo));
+		const half = useTown ? 14 : 6.5;
+		const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+		// 丸い村(2026/12/02 追加): 壁を四角ではなく、小さい壁ブロックを円に並べる。
+		// ブロックは1.6の大きさで、円周に沿って1.375ずつ並べるので、すき間なくつながる。
+		// 当たり判定はそのまま(ブロックのAABB)。村の外の壁は木の柵に置き換える(見た目だけ)。
+		const vtShape = typeof window.villageShapeFor === "function" ? window.villageShapeFor(stageNo) : "square";
+		if (useTown && vtShape === "round") {
+			const ringN = 64;
+			for (let i = 0; i < ringN; i++) {
+				const a = i / ringN * Math.PI * 2;
+				addWallSegment(Math.cos(a) * half, Math.sin(a) * half, 1.6, 1.6);
+			}
+		} else {
+			addWallSegment(0, -half, half * 2, wallThick);
+			addWallSegment(0, half, half * 2, wallThick);
+			addWallSegment(-half, 0, wallThick, half * 2);
+			addWallSegment(half, 0, wallThick, half * 2);
+		}
+		const startX = 0, startZ = half - 2;
+		const player = window.player;
+		if (player) {
+			player.position.set(startX, 0, startZ);
+			player.rotation.y = Math.PI;
+		}
+		const fieldPartyModels = window.fieldPartyModels || [];
+		// 2026/12/03 修正(第1周QA): 追従2体目が南の壁の外に出ていた
+		// (町の村: z=14.6/壁14、小さな村: z=7.1/壁6.5)。壁の内側 0.9 で止める。
+		fieldPartyModels.forEach((m, i) => {
+			m.position.set(startX, 0, Math.min(startZ + 1.3 * (i + 1), half - .9));
+		});
+		decorateVillageVariation(stageNo, half);
+		if (typeof opts.decorateFn === "function") opts.decorateFn(startX, startZ, half);
+		if (useTown) buildVillageTown(stageNo, half);
+		// 2026/12/10 修正(ステージ5から進めない実機報告): 丸い村では外周の壁
+		// ブロック(1.6角)が北側でゲート中心から0.7しか離れず、階段の踊り場に
+		// 立てる場所が無かった。丸い村ではゲートを少し南へ移して踊り場を確保する。
+		// 村の壁メッシュは非表示で柵もゲート前は切れているため見た目の食い込みはない。
+		const villageGateZ = useTown && vtShape === "round" ? -(half - 2.4) : -(half - 1.5);
+		spawnBossGate(0, villageGateZ, {
+			kind: "stairs",
+			label: "ダンジョンへ すすみますか？",
+			desc: "この先が本来の探索エリアです",
+			nextAction: opts.enterDungeon
+		});
+		// 2026/12/12 追加: 壁や丸障害物との細い隙間(くぼみポケット)を作る当たり判定を外す
+		pruneVillageSlitObstacles();
+		// 2026/12/09 追加: 飾りが入口・宝箱・村人・ゲートへの道を塞いでいないか最終確認する
+		if (useTown) ensureVillageDecorReachability(half);
+	});
+}
+/** 村の飾り(当たり判定つき)の一覧。到達確認で塞いでいたら取り除くために保持する */
+let villageVariationDecors = [];
+/**
+* 2026/12/09 追加(実機報告: おばばの家を出た直後に詰まる/宝箱に届かない):
+* 村の飾りが入口や宝箱への道を塞いでいないかを、実際の当たり判定で経路探索して確認する。
+* 塞いでいる飾りがあれば後ろから取り除く(飾りは見た目だけなので、無くなっても進行に影響しない)。
+* 判定は test_village_reach.js と同じ条件(障害物0.5/壁0.4、格子0.3)。
+*/
+function ensureVillageDecorReachability(half) {
+	if (!window.scene) return;
+	if (typeof checkCollision !== "function" || typeof collidesWithWalls !== "function") return;
+	const blocked = (x, z) => collidesWithWalls(x, z, .4) || checkCollision(x, z, .5);
+	const step = .3, lim = half + .2, N = Math.round(lim * 2 / step) + 1;
+	const idx = (x, z) => [Math.round((x + lim) / step), Math.round((z + lim) / step)];
+	const computeSeen = () => {
+		const seen = new Uint8Array(N * N);
+		const [i0, j0] = idx(0, half - 2);
+		if (i0 < 0 || j0 < 0 || i0 >= N || j0 >= N) return seen;
+		seen[i0 * N + j0] = 1;
+		const q = [[i0, j0]];
+		while (q.length) {
+			const [i, j] = q.pop();
+			for (const [di, dj] of [
+				[1, 0],
+				[-1, 0],
+				[0, 1],
+				[0, -1]
+			]) {
+				const a = i + di, b = j + dj;
+				if (a < 0 || b < 0 || a >= N || b >= N || seen[a * N + b]) continue;
+				if (blocked(a * step - lim, b * step - lim)) continue;
+				seen[a * N + b] = 1;
+				q.push([a, b]);
+			}
+		}
+		return seen;
+	};
+	const reach = (seen, x, z, r) => {
+		for (let a = 0; a < N; a++) for (let b = 0; b < N; b++) {
+			if (seen[a * N + b] && Math.hypot(a * step - lim - x, b * step - lim - z) <= r) return true;
+		}
+		return false;
+	};
+	const allReachable = (seen) => {
+		const targets = typeof vtTargets !== "undefined" && Array.isArray(vtTargets) ? vtTargets : [];
+		for (const t of targets) if (t.x < 30 && !reach(seen, t.x, t.z, t.r - .1)) return false;
+		const chestList = typeof chests !== "undefined" && Array.isArray(chests) ? chests : [];
+		for (const c of chestList) if (c.mesh && c.mesh.position.x < 30 && !reach(seen, c.mesh.position.x, c.mesh.position.z, 1.3)) return false;
+		const npcs = typeof villagerNPCs !== "undefined" && Array.isArray(villagerNPCs) ? villagerNPCs : [];
+		for (const v of npcs) if (v.mesh && v.mesh.position.x < 30 && !reach(seen, v.mesh.position.x, v.mesh.position.z, 1.6)) return false;
+		if (typeof bossGate !== "undefined" && bossGate && bossGate.x !== null && bossGate.z !== null && !reach(seen, bossGate.x, bossGate.z, 1.9)) return false;
+		// 2026/12/10 追加: 階段ゲートは「近くまで歩ける」だけでは足りず、確認
+		// ダイアログの出る上段(高さ2.0以上)まで実際に立てることが必要。
+		// ゲート中心から1.9以内だけを見ていたため、丸い村の踊り場に届かない
+		// 詰みを見逃していた。飾りが階段の上段を塞いでいたら取り除く。
+		if (typeof bossGate !== "undefined" && bossGate && bossGate.kind === "stairs") {
+			let topReachable = false;
+			for (let a = 0; a < N && !topReachable; a++) for (let b = 0; b < N; b++) {
+				if (seen[a * N + b] && stairsGateAtTop(a * step - lim, b * step - lim)) {
+					topReachable = true;
+					break;
+				}
+			}
+			if (!topReachable) return false;
+		}
+		return true;
+	};
+	const removeDecor = (d) => {
+		window.scene.remove(d.group);
+		const gi = stageDecorations.indexOf(d.group);
+		if (gi >= 0) stageDecorations.splice(gi, 1);
+		const oi = obstacles.indexOf(d.obstacle);
+		if (oi >= 0) obstacles.splice(oi, 1);
+	};
+	while (villageVariationDecors.length > 0 && !allReachable(computeSeen())) {
+		removeDecor(villageVariationDecors.pop());
+	}
+}
+/**
+* 2026/12/12 追加(実プレイ検証で確定: 村の柵角ポケットで脱出不能):
+* 壁や他の丸障害物との間に細い隙間(通行幅0以上0.5未満)を作る当たり判定を外す。
+* 隙間先のくぼみに入り込んで出られなくなるポケット防止。村の飾り(variation)は
+* 見た目ごと取り除き、それ以外(街灯・花だん・たる・掲示板・家の中の小物など)は
+* 当たり判定だけ外す(見た目は残る)。水たまり(r2.4)は歩けると不自然なので対象外
+* (配置側で通行幅を確保済み)。建物は飾り配置後に建つため、村の組み立て完了後に
+* setupStageVillage から呼ぶ(町の村・小さい村の両方)。
+*/
+function pruneVillageSlitObstacles() {
+	if (!window.scene) return;
+	const createsSlit = (ob) => {
+		for (const w of mazeWallColliders) {
+			const dx = ob.x - Math.max(w.minX, Math.min(ob.x, w.maxX));
+			const dz = ob.z - Math.max(w.minZ, Math.min(ob.z, w.maxZ));
+			const passage = Math.hypot(dx, dz) - (ob.r + .5) - .4;
+			if (passage >= 0 && passage < .5) return true;
+		}
+		for (const o of obstacles) {
+			if (o === ob) continue;
+			const passage = Math.hypot(ob.x - o.x, ob.z - o.z) - (ob.r + .5) - (o.r + .5);
+			if (passage >= 0 && passage < .5) return true;
+		}
+		return false;
+	};
+	for (let i = villageVariationDecors.length - 1; i >= 0; i--) {
+		if (createsSlit(villageVariationDecors[i].obstacle)) {
+			const d = villageVariationDecors.splice(i, 1)[0];
+			window.scene.remove(d.group);
+			const gi = stageDecorations.indexOf(d.group);
+			if (gi >= 0) stageDecorations.splice(gi, 1);
+			const oi = obstacles.indexOf(d.obstacle);
+			if (oi >= 0) obstacles.splice(oi, 1);
+		}
+	}
+	for (let guard = 0; guard < 1e3; guard++) {
+		const idx = obstacles.findIndex((o) => o.r < 2 && createsSlit(o));
+		if (idx < 0) break;
+		obstacles.splice(idx, 1);
+	}
+}
+/** 村の導線・施設は固定したまま、周囲の飾りだけをステージ固有シードで変える。 */
+function decorateVillageVariation(stageNo, half) {
+	if (!window.scene) return;
+	const palette = {
+		1: {
+			main: 0xf1b16d,
+			accent: 0xffe7a4
+		},
+		2: {
+			main: 8235356,
+			accent: 0xf5d17e
+		},
+		3: {
+			main: 0xe95d76,
+			accent: 0xffd15c
+		},
+		4: {
+			main: 5218229,
+			accent: 0xd7f4ff
+		},
+		5: {
+			main: 6539481,
+			accent: 0xc3fbff
+		},
+		6: {
+			main: 9067321,
+			accent: 6207431
+		},
+		7: {
+			main: 0xc44e29,
+			accent: 0xffa23e
+		},
+		8: {
+			main: 0xd69a47,
+			accent: 0xffd78c
+		},
+		9: {
+			main: 7754604,
+			accent: 0xe5a55b
+		},
+		10: {
+			main: 7956661,
+			accent: 0xf4d88b
+		},
+		11: {
+			main: 4863591,
+			accent: 9096191
+		},
+		12: {
+			main: 5011804,
+			accent: 0xb8e783
+		},
+		13: {
+			main: 9852779,
+			accent: 0xffbb7a
+		}
+	};
+	const colors = palette[stageNo] ?? {
+		main: 0xf1b16d,
+		accent: 0xffe7a4
+	};
+	const makeMat = (color, emissive = 0) => new THREE.MeshStandardMaterial({
+		color,
+		emissive,
+		emissiveIntensity: emissive ? .35 : 0,
+		flatShading: true,
+		roughness: .86
+	});
+	const addGroup = (group, x, z, rotation) => {
+		group.position.set(x, 0, z);
+		group.rotation.y = rotation;
+		window.scene.add(group);
+		stageDecorations.push(group);
+	};
+	const count = 3 + stageNo % 3;
+	// 村の飾りが建物・入口・ゲートなどに重ならないよう、置き場所が塞がっていたら角度をずらして置く(2026/12/03 追加)。
+	// ずらしは決め打ちの角度だけで行い、乱数の消費量は今まで通り(他の飾りや村の配置が変わらないように)。
+	const vtLayout = typeof window.villageLayoutFor === "function" && typeof window.isVillageTownStage === "function" && window.isVillageTownStage(stageNo) ? window.villageLayoutFor(stageNo) : null;
+	const vtShapeStr = typeof window.villageShapeFor === "function" ? window.villageShapeFor(stageNo) : "square";
+	// 2026/12/09 修正(実機報告: おばばの家を出た直後に詰まる): 飾りの当たり判定半径と
+	// プレイヤー半径(0.5)を余白に含める。従来は飾りの中心だけ見ていたため、屋台(r0.85)が
+	// 入口の脇1.92に置かれて入口前のポケットを塞いだり、隠し宝箱の脇2.24で宝箱への道を
+	// 塞いだりした。最終保証は setupStageVillage 末尾の到達確認(ensureVillageDecorReachability)。
+	const decorBlocked = (x, z, decorR) => {
+		// 2026/12/12 追加: 壁との間に細い隙間(通行幅0以上0.5未満)を作る位置は避ける
+		// (くぼみポケット防止。建物との隙間は pruneVillageSlitObstacles で最終確認)
+		for (const w of mazeWallColliders) {
+			const dx = x - Math.max(w.minX, Math.min(x, w.maxX));
+			const dz = z - Math.max(w.minZ, Math.min(z, w.maxZ));
+			const passage = Math.hypot(dx, dz) - (decorR + .5) - .4;
+			if (passage >= 0 && passage < .5) return true;
+		}
+		if (Math.abs(x) < 2.2 + decorR && z > -half - .5 && z < -half + 3.4 + decorR) return true;
+		if (Math.hypot(x, z - (half - 2)) < 2.2 + decorR) return true;
+		for (const p of placedDecors) if (Math.hypot(x - p.x, z - p.z) < 1.6 + decorR) return true;
+		if (!vtLayout) return false;
+		for (const b of vtLayout.buildings) {
+			if (Math.abs(x - b.x) < b.w / 2 + 1.15 + decorR && Math.abs(z - b.z) < b.d / 2 + 1.15 + decorR) return true;
+			const fz = b.z + b.d / 2;
+			if (Math.abs(x - b.x) < 1.9 + decorR + .5 && z > fz - .3 - decorR && z < fz + 3.2 + decorR) return true;
+		}
+		const pts = [
+			vtLayout.barrel,
+			vtLayout.hiddenChest,
+			vtLayout.board,
+			vtLayout.child
+		];
+		// たる・隠し宝箱・かんばん・子ども: 宝箱の到達半径1.3+プレイヤー0.5+余白0.3 を確保する
+		for (const p of pts) if (Math.hypot(x - p[0], z - p[1]) < decorR + 2.1) return true;
+		if (vtShapeStr === "L" && Math.hypot(x - 11, z + 2) < 3.4) return true;
+		return false;
+	};
+	const placedDecors = [];
+	villageVariationDecors = [];
+	for (let i = 0; i < count; i++) {
+		const decorR = (i + stageNo) % 3 === 0 ? .85 : (i + stageNo) % 3 === 1 ? .5 : .45;
+		const angle = (i + .5) / count * Math.PI * 2 + (Math.random() - .5) * .32;
+		const radius = Math.max(5.2, half - 1.5 - Math.random() * 1.4);
+		let placed = null;
+		for (const off of [
+			0,
+			.9,
+			-.9,
+			1.8,
+			-1.8,
+			2.7,
+			-2.7
+		]) {
+			const a = angle + off;
+			const px = Math.cos(a) * radius, pz = Math.sin(a) * radius;
+			if (!decorBlocked(px, pz, decorR)) {
+				placed = {
+					x: px,
+					z: pz,
+					a
+				};
+				break;
+			}
+		}
+		if (!placed) continue;
+		const x = placed.x, z = placed.z, ang = placed.a;
+		placedDecors.push({
+			x,
+			z
+		});
+		const group = new THREE.Group();
+		if ((i + stageNo) % 3 === 0) {
+			// 食材の屋台。ステージごとに天幕と看板の色を変える。
+			const body = new THREE.Mesh(new THREE.BoxGeometry(1.35, .72, .62), makeMat(colors.main));
+			body.position.y = .36;
+			group.add(body);
+			const roof = new THREE.Mesh(new THREE.ConeGeometry(.95, .35, 4), makeMat(colors.accent));
+			roof.rotation.y = Math.PI / 4;
+			roof.position.y = .95;
+			group.add(roof);
+			addGroup(group, x, z, ang + Math.PI / 2);
+			const ob85 = {
+				x,
+				z,
+				r: .85
+			};
+			obstacles.push(ob85);
+			villageVariationDecors.push({
+				group,
+				obstacle: ob85
+			});
+		} else if ((i + stageNo) % 3 === 1) {
+			// 村の目印になる木箱/植木。小さくして歩行ルートから外す。
+			const box = new THREE.Mesh(new THREE.BoxGeometry(.58, .58, .58), makeMat(colors.main));
+			box.position.y = .29;
+			group.add(box);
+			const leaf = new THREE.Mesh(new THREE.SphereGeometry(.45, 8, 6), makeMat(colors.accent, colors.accent));
+			leaf.position.y = .88;
+			group.add(leaf);
+			addGroup(group, x, z, ang);
+			const ob50 = {
+				x,
+				z,
+				r: .5
+			};
+			obstacles.push(ob50);
+			villageVariationDecors.push({
+				group,
+				obstacle: ob50
+			});
+		} else {
+			// 小さな食材バスケット。村に「何かを探しに来た」感じを足す。
+			const basket = new THREE.Mesh(new THREE.TorusGeometry(.35, .1, 8, 16), makeMat(colors.main));
+			basket.rotation.x = Math.PI / 2;
+			basket.position.y = .22;
+			group.add(basket);
+			[-.18, .18].forEach((px) => {
+				const food = new THREE.Mesh(new THREE.SphereGeometry(.12, 8, 6), makeMat(colors.accent, colors.accent));
+				food.position.set(px, .4, 0);
+				group.add(food);
+			});
+			addGroup(group, x, z, ang);
+			const ob45 = {
+				x,
+				z,
+				r: .45
+			};
+			obstacles.push(ob45);
+			villageVariationDecors.push({
+				group,
+				obstacle: ob45
+			});
+		}
+	}
+}
+/**
+* 迷路に入った直後に、そのステージらしさを視覚で伝えるランドマーク。
+* 既存の床・壁・敵配置とは独立した「見せ場」なので、迷路生成や攻略難度を変更しない。
+* ステージごとに形を変え、単なる色違いの使い回しにならないようにする。
+*/
+function spawnStageThemeLandmark(cols, rows) {
+	if (typeof currentStageNo !== "number" || currentMapMode !== "stage" || !window.scene) return;
+	const stageNo = currentStageNo;
+	if (stageNo === 10) return;
+	// 2026/12/11 修正(実機報告): ステージ9は手作りアリーナで迷路グリッド座標が
+	// アリーナの実座標と対応しないため、ランドマークが壁の外(15,-15)に置かれていた。
+	// 紋章がステージの目印を兼ねるので、ランドマークは置かない。
+	if (stageNo === 9) return;
+	const cell = typeof window.CELL === "number" ? window.CELL : 4;
+	// 2026/12/09 変更(Phase 0): 固定座標が配置台帳で確保済み・歩行不可なら、近くの空きセルへずらす
+	let landmarkR = Math.max(1, Math.floor(rows * .2));
+	let landmarkC = Math.max(1, cols - 2);
+	if (typeof currentPlacementLedger !== "undefined" && currentPlacementLedger) {
+		const picked = currentPlacementLedger.pickNear("landmark", landmarkR, landmarkC);
+		if (picked) {
+			landmarkR = picked.r;
+			landmarkC = picked.c;
+		}
+	}
+	const x = cellToWorldX(landmarkC);
+	const z = cellToWorldZ(landmarkR);
+	const group = new THREE.Group();
+	group.userData.isStageLandmark = true;
+	group.position.set(x, 0, z);
+	const baseColors = {
+		1: 0xffb36b,
+		2: 0xe8c58a,
+		3: 0xf05c74,
+		4: 5220541,
+		5: 0x9be8ff,
+		6: 4890292,
+		7: 0xe35b2d,
+		8: 0xd99a45,
+		9: 0xb34d5a,
+		11: 9331409,
+		12: 7325083,
+		13: 0xe77d70
+	};
+	const accent = baseColors[stageNo] || 0xd6a447;
+	const baseMat = new THREE.MeshStandardMaterial({
+		color: 3353392,
+		roughness: .9,
+		flatShading: true
+	});
+	const accentMat = new THREE.MeshStandardMaterial({
+		color: accent,
+		emissive: accent,
+		emissiveIntensity: .16,
+		roughness: .7,
+		flatShading: true
+	});
+	const base = new THREE.Mesh(new THREE.CylinderGeometry(.85, 1, .18, 10), baseMat);
+	base.position.y = .09;
+	base.castShadow = true;
+	group.add(base);
+	const addMesh = (source, y = .8, scale = 1, material = accentMat) => {
+		// Geometryを直接渡しても、必ず表示可能なMeshへ変換する。
+		// 以前はGeometryにposition/scaleを設定していたため、実ブラウザでも
+		// ステージ固有ランドマーク生成時に停止する状態になっていた。
+		const mesh = source && source.isBufferGeometry ? new THREE.Mesh(source, material) : source;
+		if (!mesh || !mesh.position || !mesh.scale) return;
+		mesh.position.y = y;
+		mesh.scale.setScalar(scale);
+		mesh.castShadow = true;
+		group.add(mesh);
+	};
+	switch (stageNo) {
+		case 1: {
+			addMesh(new THREE.CylinderGeometry(.58, .68, .42, 10), .38);
+			addMesh(new THREE.CylinderGeometry(.42, .5, .25, 10), .7);
+			const cherry = new THREE.Mesh(new THREE.SphereGeometry(.13, 10, 8), new THREE.MeshStandardMaterial({
+				color: 0xd93358,
+				emissive: 3802896
+			}));
+			cherry.position.set(0, 1, 0);
+			cherry.castShadow = true;
+			group.add(cherry);
+			break;
+		}
+		case 2: {
+			addMesh(new THREE.TorusGeometry(.42, .16, 10, 20), .48);
+			const stick = new THREE.Mesh(new THREE.CylinderGeometry(.035, .035, 1.25, 8), new THREE.MeshStandardMaterial({ color: 9395501 }));
+			stick.rotation.z = .42;
+			stick.position.set(.28, .72, 0);
+			group.add(stick);
+			break;
+		}
+		case 3: {
+			[
+				0xe84f5b,
+				0xf6bd3d,
+				6473578
+			].forEach((color, i) => {
+				const fruit = new THREE.Mesh(new THREE.SphereGeometry(.25, 10, 8), new THREE.MeshStandardMaterial({
+					color,
+					emissive: color,
+					emissiveIntensity: .12
+				}));
+				fruit.position.set((i - 1) * .34, .55 + (i === 1 ? .18 : 0), 0);
+				fruit.castShadow = true;
+				group.add(fruit);
+			});
+			break;
+		}
+		case 4: {
+			addMesh(new THREE.SphereGeometry(.55, 10, 6), .55, 1);
+			[-1, 1].forEach((side) => {
+				const claw = new THREE.Mesh(new THREE.TorusGeometry(.2, .07, 8, 12, Math.PI * 1.35), accentMat);
+				claw.rotation.z = side * .4;
+				claw.position.set(side * .65, .62, 0);
+				group.add(claw);
+			});
+			break;
+		}
+		case 5:
+		case 11: {
+			const crystal = new THREE.Mesh(new THREE.OctahedronGeometry(.48, 0), accentMat);
+			crystal.rotation.set(.2, .4, .1);
+			crystal.position.y = .92;
+			crystal.castShadow = true;
+			group.add(crystal);
+			break;
+		}
+		case 6: {
+			addMesh(new THREE.TorusGeometry(.48, .12, 10, 20), .55);
+			const pole = new THREE.Mesh(new THREE.CylinderGeometry(.08, .1, 1.3, 8), new THREE.MeshStandardMaterial({ color: 9132597 }));
+			pole.position.set(0, .7, 0);
+			group.add(pole);
+			break;
+		}
+		case 7: {
+			addMesh(new THREE.BoxGeometry(1, .18, .72), .42);
+			[
+				-.25,
+				0,
+				.25
+			].forEach((px) => {
+				const coal = new THREE.Mesh(new THREE.SphereGeometry(.09, 8, 6), new THREE.MeshStandardMaterial({
+					color: 0xff6a2d,
+					emissive: 0xff2400,
+					emissiveIntensity: .8
+				}));
+				coal.position.set(px, .62, 0);
+				group.add(coal);
+			});
+			break;
+		}
+		case 8: {
+			addMesh(new THREE.SphereGeometry(.48, 10, 8), .56, 1.05);
+			const cut = new THREE.Mesh(new THREE.BoxGeometry(.06, .32, .55), new THREE.MeshStandardMaterial({ color: 0xffd88a }));
+			cut.rotation.z = -.25;
+			cut.position.set(0, .74, 0);
+			group.add(cut);
+			break;
+		}
+		case 9: {
+			const crown = new THREE.Mesh(new THREE.ConeGeometry(.55, .72, 5), accentMat);
+			crown.position.y = .75;
+			crown.rotation.y = Math.PI / 5;
+			crown.castShadow = true;
+			group.add(crown);
+			break;
+		}
+		case 12: {
+			const stem = new THREE.Mesh(new THREE.CylinderGeometry(.12, .18, .55, 8), new THREE.MeshStandardMaterial({ color: 0xd8c7a1 }));
+			stem.position.set(0, .4, 0);
+			group.add(stem);
+			const cap = new THREE.Mesh(new THREE.SphereGeometry(.38, 10, 6), accentMat);
+			cap.scale.y = .48;
+			cap.position.set(0, .76, 0);
+			group.add(cap);
+			break;
+		}
+		case 13: {
+			// Three.js r128にはCapsuleGeometryがないため、球体を伸ばして代用する。
+			const potato = new THREE.Mesh(new THREE.SphereGeometry(.42, 10, 8), new THREE.MeshStandardMaterial({
+				color: 0xa84b3a,
+				flatShading: true
+			}));
+			potato.rotation.z = Math.PI / 2.3;
+			potato.scale.set(1.5, .72, .72);
+			potato.position.y = .55;
+			potato.castShadow = true;
+			group.add(potato);
+			const glow = new THREE.Mesh(new THREE.SphereGeometry(.16, 8, 6), new THREE.MeshStandardMaterial({
+				color: 0xffc36c,
+				emissive: 0xff6a2d,
+				emissiveIntensity: .4
+			}));
+			glow.position.set(0, .58, .2);
+			group.add(glow);
+			break;
+		}
+		default:
+			addMesh(new THREE.OctahedronGeometry(.4, 0), .8, 1, accentMat);
+			break;
+	}
+	// 中央のシンボルだけでは遠目に似て見えるため、入口付近にだけ置く
+	// 「そのステージらしい小物の組み合わせ」も追加する。通路を塞がない位置に
+	// まとめ、当たり判定は持たせず、探索の視認性と雰囲気だけを変える。
+	const propMat = (color, emissive = 0) => new THREE.MeshStandardMaterial({
+		color,
+		emissive,
+		emissiveIntensity: emissive ? .35 : 0,
+		roughness: .82,
+		flatShading: true
+	});
+	const addSideProp = (mesh, px, pz, py = .35) => {
+		// geometryをそのまま渡した小物は、ステージの基調色でMesh化する。
+		const object = mesh && mesh.isBufferGeometry ? new THREE.Mesh(mesh, propMat(accent)) : mesh;
+		object.position.set(px, py, pz);
+		object.castShadow = true;
+		group.add(object);
+	};
+	switch (stageNo) {
+		case 1: {
+			[-.95, .95].forEach((px) => addSideProp(new THREE.CylinderGeometry(.11, .16, .7, 8), px, 0, .35));
+			[-.95, .95].forEach((px) => addSideProp(new THREE.SphereGeometry(.12, 8, 6), px, 0, .78));
+			break;
+		}
+		case 2: {
+			[-.9, .9].forEach((px) => addSideProp(new THREE.CylinderGeometry(.08, .1, 1.2, 8), px, 0, .6));
+			addSideProp(new THREE.BoxGeometry(1.8, .08, .1), 0, 0, 1.08);
+			break;
+		}
+		case 3: {
+			[
+				0xe84f5b,
+				0xf6bd3d,
+				6473578
+			].forEach((color, i) => {
+				addSideProp(new THREE.CylinderGeometry(.14, .18, .65, 8), (i - 1) * .48, .65, .33);
+				const orb = new THREE.Mesh(new THREE.SphereGeometry(.13, 8, 6), propMat(color, color));
+				addSideProp(orb, (i - 1) * .48, .65, .76);
+			});
+			break;
+		}
+		case 4: {
+			[-.95, .95].forEach((px) => addSideProp(new THREE.CylinderGeometry(.09, .12, 1.25, 8), px, 0, .62));
+			const ring = new THREE.Mesh(new THREE.TorusGeometry(.36, .09, 8, 18), propMat(0xffd35a));
+			addSideProp(ring, 0, .15, .62);
+			break;
+		}
+		case 5: {
+			const pool = new THREE.Mesh(new THREE.TorusGeometry(.72, .08, 8, 24), propMat(8317183, 2857911));
+			addSideProp(pool, 0, 0, .22);
+			[-.58, .58].forEach((px) => {
+				const orb = new THREE.Mesh(new THREE.SphereGeometry(.1, 8, 6), propMat(0xd9fbff, 7593983));
+				addSideProp(orb, px, .08, 1.35);
+			});
+			break;
+		}
+		case 6: {
+			[-.85, .85].forEach((px) => addSideProp(new THREE.BoxGeometry(.38, .38, .38), px, .05, .2));
+			addSideProp(new THREE.CylinderGeometry(.06, .08, 1.1, 8), 0, 0, .55);
+			break;
+		}
+		case 7: {
+			addSideProp(new THREE.BoxGeometry(1.35, .16, .65), 0, 0, .38);
+			[
+				-.35,
+				0,
+				.35
+			].forEach((px) => addSideProp(new THREE.SphereGeometry(.1, 8, 6), px, 0, .55));
+			addSideProp(new THREE.CylinderGeometry(.12, .18, .9, 8), 0, 0, 1.05);
+			break;
+		}
+		case 8: {
+			[-.72, .72].forEach((px) => addSideProp(new THREE.SphereGeometry(.3, 8, 6), px, 0, .3));
+			addSideProp(new THREE.CylinderGeometry(.16, .2, .75, 8), 0, 0, .7);
+			break;
+		}
+		case 9: {
+			[-.92, .92].forEach((px) => addSideProp(new THREE.CylinderGeometry(.16, .22, 1.5, 8), px, 0, .75));
+			addSideProp(new THREE.BoxGeometry(1.9, .16, .16), 0, 0, 1.35);
+			break;
+		}
+		case 11: {
+			[-.72, .72].forEach((px) => {
+				addSideProp(new THREE.CylinderGeometry(.13, .18, .7, 8), px, 0, .35);
+				const lamp = new THREE.Mesh(new THREE.SphereGeometry(.14, 8, 6), propMat(0xb9d8ff, 4877823));
+				addSideProp(lamp, px, 0, .82);
+			});
+			break;
+		}
+		case 12: {
+			[-.75, .65].forEach((px, i) => {
+				addSideProp(new THREE.CylinderGeometry(.08, .13, .45 + i * .12, 8), px, .1, .25);
+				const cap = new THREE.Mesh(new THREE.SphereGeometry(.24 + i * .04, 8, 6), propMat(i ? 7526064 : 5149137, i ? 1588525 : 1057854));
+				cap.scale.y = .45;
+				addSideProp(cap, px, .1, .62 + i * .12);
+			});
+			break;
+		}
+		case 13: {
+			[-.78, .78].forEach((px) => addSideProp(new THREE.DodecahedronGeometry(.25, 0), px, 0, .25));
+			const ribbon = new THREE.Mesh(new THREE.TorusGeometry(.45, .035, 6, 18), propMat(0xd98bc8, 7023734));
+			ribbon.rotation.x = Math.PI / 2;
+			addSideProp(ribbon, 0, 0, .95);
+			break;
+		}
+		default: break;
+	}
+	window.scene.add(group);
+	stageDecorations.push(group);
+	maybeSpawnMysteryElder(cols, rows);
+}
+window.spawnStageThemeLandmark = spawnStageThemeLandmark;
+function setupBossArena() {
+	currentMapMode = "bossArena";
+	if (typeof window.playBgm === "function" && typeof window.getBossBgm === "function" && typeof currentStageNo === "number") {
+		window.playBgm(window.getBossBgm(currentStageNo));
+	}
+	clearStageObjects();
+	setupMazeFloor();
+	const scene = window.scene;
+	const hemi = window.hemi;
+	const sun = window.sun;
+	if (currentStageNo === 4) {
+		setSeaAtmosphere();
+		wallMat.color.setHex(1718858);
+		mazeFloorMat.color.setHex(2058890);
+	} else if (currentStageNo === 6) {
+		if (typeof window.setHarborAtmosphere === "function") window.setHarborAtmosphere();
+		if (scene && scene.fog) {
+			scene.fog.color.setHex(1190446);
+			scene.fog.near = 6;
+			scene.fog.far = 26;
+			scene.background.setHex(925732);
+		}
+		// 2026/09/08 修正: 全ボスの間の中で最も暗かったため引き上げ(hemi 0.3→0.45, sun 0.12→0.22)
+		if (hemi) hemi.intensity = .59;
+		if (sun) sun.intensity = .28;
+		wallMat.color.setHex(1715754);
+		mazeFloorMat.color.setHex(1323064);
+	} else if (currentStageNo === 7) {
+		if (typeof window.setGrillAtmosphere === "function") window.setGrillAtmosphere();
+		if (scene && scene.fog) {
+			scene.fog.color.setHex(3805704);
+			scene.fog.near = 5;
+			scene.fog.far = 26;
+			scene.background.setHex(2361860);
+		}
+		if (hemi) hemi.intensity = .69;
+		if (sun) sun.intensity = .52;
+		wallMat.color.setHex(2756616);
+		mazeFloorMat.color.setHex(1837574);
+	} else if (currentStageNo === 8) {
+		if (typeof window.setBakeryAtmosphere === "function") window.setBakeryAtmosphere();
+		if (scene && scene.fog) {
+			scene.fog.color.setHex(4861976);
+			scene.fog.near = 7;
+			scene.fog.far = 26;
+			scene.background.setHex(3810320);
+		}
+		if (hemi) hemi.intensity = .75;
+		if (sun) sun.intensity = .49;
+		wallMat.color.setHex(5914144);
+		mazeFloorMat.color.setHex(3811348);
+	} else if (currentStageNo === 9) {
+		if (typeof window.setCastleAtmosphere === "function") window.setCastleAtmosphere();
+		if (scene && scene.fog) {
+			scene.fog.color.setHex(2103336);
+			scene.fog.near = 6;
+			scene.fog.far = 24;
+			scene.background.setHex(1314328);
+		}
+		// 2026/09/08 修正: 他のボスの間と揃える形で少し引き上げ(hemi 0.45→0.55, sun 0.25→0.3)
+		if (hemi) hemi.intensity = .69;
+		if (sun) sun.intensity = .35;
+		wallMat.color.setHex(4868180);
+		mazeFloorMat.color.setHex(3806240);
+	} else {
+		setDungeonAtmosphere();
+		wallMat.color.setHex(2365988);
+	}
+	if (minimapWrapEl) minimapWrapEl.style.display = "none";
+	const arenaHalf = 14;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	addWallSegment(0, -arenaHalf, arenaHalf * 2, wallThick);
+	addWallSegment(0, arenaHalf, arenaHalf * 2, wallThick);
+	addWallSegment(-arenaHalf, 0, wallThick, arenaHalf * 2);
+	addWallSegment(arenaHalf, 0, wallThick, arenaHalf * 2);
+	const player = window.player;
+	if (player) {
+		player.position.set(0, 0, 8);
+		player.rotation.y = Math.PI;
+	}
+	const fieldPartyModels = window.fieldPartyModels || [];
+	fieldPartyModels.forEach((m, i) => m.position.set(0, 0, 8 + 1.3 * (i + 1)));
+	for (let i = 0; i < 8; i++) {
+		const angle = i / 8 * Math.PI * 2;
+		spawnTorch(Math.cos(angle) * 10, Math.sin(angle) * 10);
+	}
+	spawnHealSpot(0, 5);
+	const bossIdxMap = window.STAGE_BOSS_TYPE_IDX || {};
+	spawnBoss(0, -6, bossIdxMap[currentStageNo || 1] || 1);
+	// 時間帯のライティングは weather-time.ts 側の経路で効いている。
+	// (旧 window.applyFieldMood 呼び出しは定義が無く無動作だったため 2026/12/04 判断バッチで削除)
+}
+/* ---------------------------------------------------------
+回復地点 (いやしのいずみ)
+--------------------------------------------------------- */
+function spawnHealSpot(x, z) {
+	const mesh = typeof window.buildHealSpring === "function" ? window.buildHealSpring() : new THREE.Group();
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	healSpots.push({
+		mesh,
+		promptOpen: false,
+		promptAnswered: false
+	});
+}
+let puddingFloors = [];
+let puddingBounce = null;
+let puddingPrevPlayerPos = null;
+function spawnPuddingFloor(x, z, r, c) {
+	const mesh = typeof window.buildPuddingFloor === "function" ? window.buildPuddingFloor() : new THREE.Group();
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	puddingFloors.push({
+		x,
+		z,
+		r,
+		c,
+		mesh,
+		armed: true,
+		squashT: 0,
+		phase: Math.random() * Math.PI * 2,
+		hintShown: false
+	});
+}
+/** その座標に主人公が立てるか(壁・丸障害物・立入禁止のいずれにも重ならない) */
+function isStandableFieldPoint(x, z) {
+	if (typeof collidesWithWalls === "function" && collidesWithWalls(x, z, .4)) return false;
+	if (typeof checkCollision === "function" && checkCollision(x, z, .5)) return false;
+	if (typeof isFieldPositionAllowed === "function" && !isFieldPositionAllowed(x, z)) return false;
+	return true;
+}
+/** 近くで立てる場所を探す(跳躍・ワープの着地用。見つからなければ null) */
+function findStandablePointNear(x, z, maxR) {
+	for (let r = .2; r <= maxR; r += .2) {
+		for (let k = 0; k < 16; k++) {
+			const ang = k / 16 * Math.PI * 2;
+			const tx = x + Math.cos(ang) * r, tz = z + Math.sin(ang) * r;
+			if (isStandableFieldPoint(tx, tz)) return {
+				x: tx,
+				z: tz
+			};
+		}
+	}
+	return null;
+}
+/** 渦ワープの安全な着地点(中心が立てる場所でなければ近くの立てる場所。無ければ null=飛ばない) */
+function findSafeWarpLanding(x, z) {
+	if (isStandableFieldPoint(x, z)) return {
+		x,
+		z
+	};
+	return findStandablePointNear(x, z, 1.6);
+}
+/** 跳ねた先のセルが安全な着地点かどうか(川・範囲外・開口なしは不可) */
+function puddingLandingOk(r, c) {
+	const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 0;
+	const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 0;
+	if (r < 0 || r >= rows || c < 0 || c >= cols) return false;
+	for (const river of chocoRivers) {
+		if (river.cells.some((cell) => cell.r === r && cell.c === c)) return false;
+	}
+	const grid = typeof currentMazeGrid !== "undefined" ? currentMazeGrid : null;
+	if (!mazeGridCellHasOpening(grid, r, c)) return false;
+	return true;
+}
+function startPuddingBounce(pf, dirX, dirZ) {
+	const player = window.player;
+	if (!player || puddingBounce) return false;
+	const cell = typeof window.CELL === "number" ? window.CELL : 4;
+	const dirC = Math.abs(dirX) >= Math.abs(dirZ) ? Math.sign(dirX) : 0;
+	const dirR = dirC === 0 ? Math.sign(dirZ) : 0;
+	pf.squashT = .35;
+	pf.armed = false;
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.surprisePop === "function") window.SFX.surprisePop();
+	const landR = pf.r + dirR;
+	const landC = pf.c + dirC;
+	// 着地点は隣セルの中心より手前(プリン側へ1.2戻した位置)。中心に宝箱などが
+	// あっても重ならず、壁の向こうへ確実に入る。
+	// 2026/12/12 修正(詰み防止): 着地点そのものが壁・障害物にめり込む場合は
+	// 近くの立てる場所へずらす。見つからなければその場の小さな跳ねにする。
+	let bounceTo = null;
+	if ((dirR !== 0 || dirC !== 0) && puddingLandingOk(landR, landC)) {
+		const lx = pf.x + dirC * (cell - 1.2), lz = pf.z + dirR * (cell - 1.2);
+		bounceTo = isStandableFieldPoint(lx, lz) ? {
+			x: lx,
+			z: lz
+		} : findStandablePointNear(lx, lz, 1.4);
+	}
+	if (bounceTo) {
+		puddingBounce = {
+			t: 0,
+			dur: .5,
+			fromX: player.position.x,
+			fromZ: player.position.z,
+			toX: bounceTo.x,
+			toZ: bounceTo.z,
+			peak: 2.6,
+			pf
+		};
+	} else {
+		// 着地点が危険な向きは、その場で小さく跳ねるだけ(川や壁の外へ出ない)
+		puddingBounce = {
+			t: 0,
+			dur: .32,
+			fromX: player.position.x,
+			fromZ: player.position.z,
+			toX: player.position.x,
+			toZ: player.position.z,
+			peak: 1.1,
+			pf
+		};
+	}
+	return true;
+}
+if (typeof window !== "undefined") {
+	window.triggerPuddingBounce = (dirX, dirZ) => {
+		const player = window.player;
+		if (!player) return false;
+		let best = null;
+		let bestDist = Infinity;
+		for (const pf of puddingFloors) {
+			const d = Math.hypot(player.position.x - pf.x, player.position.z - pf.z);
+			if (d < bestDist) {
+				bestDist = d;
+				best = pf;
+			}
+		}
+		if (!best || bestDist > 2.2) return false;
+		return startPuddingBounce(best, dirX, dirZ);
+	};
+}
+/** プリンの床の毎フレーム更新。main.ts のフィールド探索分岐から呼ぶ */
+function updatePuddingFloors(dt) {
+	if (puddingFloors.length === 0 && !puddingBounce) {
+		puddingPrevPlayerPos = null;
+		return;
+	}
+	const player = window.player;
+	const now = performance.now();
+	for (const pf of puddingFloors) {
+		if (pf.mesh) {
+			let sy = 1 + Math.sin(now * .004 + pf.phase) * .05;
+			if (pf.squashT > 0) {
+				pf.squashT = Math.max(0, pf.squashT - dt);
+				sy = .55 + (1 - pf.squashT / .35) * .5;
+			}
+			pf.mesh.scale.set(2 - sy > 1.15 ? 1.15 : 2 - sy, sy, 2 - sy > 1.15 ? 1.15 : 2 - sy);
+		}
+	}
+	if (!player) return;
+	if (puddingBounce) {
+		const b = puddingBounce;
+		// 跳んでいる最中に戦闘が始まったら着地を確定させてから戦闘へ渡す
+		b.t += window.battleState ? 1 : dt / b.dur;
+		const t = Math.min(1, b.t);
+		player.position.x = b.fromX + (b.toX - b.fromX) * t;
+		player.position.z = b.fromZ + (b.toZ - b.fromZ) * t;
+		player.position.y = Math.sin(Math.PI * t) * b.peak;
+		if (t >= 1) {
+			player.position.y = 0;
+			puddingBounce = null;
+		}
+		puddingPrevPlayerPos = {
+			x: player.position.x,
+			z: player.position.z
+		};
+		return;
+	}
+	const prev = puddingPrevPlayerPos;
+	puddingPrevPlayerPos = {
+		x: player.position.x,
+		z: player.position.z
+	};
+	if (currentMapMode !== "stage") return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (window.battleState) return;
+	if (!prev || dt <= 0) return;
+	const vx = (player.position.x - prev.x) / dt;
+	const vz = (player.position.z - prev.z) / dt;
+	const speed = Math.hypot(vx, vz);
+	for (const pf of puddingFloors) {
+		const dist = Math.hypot(player.position.x - pf.x, player.position.z - pf.z);
+		if (dist > 1.7) pf.armed = true;
+		if (!pf.hintShown && dist < 3.5) {
+			pf.hintShown = true;
+			if (typeof window.showToast === "function") window.showToast("プリンの床だ！ 乗ると 跳ねるよ");
+		}
+		if (pf.armed && dist < 1.15 && speed > 1.2) {
+			startPuddingBounce(pf, vx, vz);
+			break;
+		}
+	}
+}
+if (typeof window !== "undefined") window.updatePuddingFloors = updatePuddingFloors;
+/**
+* 指定セルの近くで、まだ使われていない空きセルを1つ探して返す。
+*/
+// 2026/12/02 追加: グリッドのセルに開口があるか(歩けるセルか)。
+// グリッドが無い・範囲外・壁情報が無いセルは、歩けるものとして扱う
+// (今まで通り動かすためのフォールバック。ステージ4などグリッドが無い場合)。
+function mazeGridCellHasOpening(grid, r, c) {
+	if (!grid) return true;
+	const row = grid[r];
+	if (!row) return true;
+	const cell = row[c];
+	if (!cell || !cell.walls) return true;
+	return !cell.walls.N || !cell.walls.S || !cell.walls.E || !cell.walls.W;
+}
+// 2026/12/02 変更: 歩けるセルだけを返すようにした。以前は歩行可否を見なかったため、
+// ステージ2の池や庭の壁の上に、お菓子の家や謎の老人が置かれることがあった。
+// currentMazeGrid(今の階のグリッド)があれば、開口が1つも無いセルは候補から外す。
+// グリッドが無いときは今まで通り動く。
+function findNearbyFreeCell(centerR, centerC, usedSet) {
+	const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 15;
+	const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 15;
+	const grid = typeof currentMazeGrid !== "undefined" ? currentMazeGrid : null;
+	for (let radius = 1; radius <= Math.max(rows, cols); radius++) {
+		const candidates = [];
+		for (let dr = -radius; dr <= radius; dr++) {
+			for (let dc = -radius; dc <= radius; dc++) {
+				if (Math.max(Math.abs(dr), Math.abs(dc)) !== radius) continue;
+				const r = centerR + dr, c = centerC + dc;
+				if (r < 0 || r >= rows || c < 0 || c >= cols) continue;
+				const key = `${r},${c}`;
+				if (usedSet.has(key)) continue;
+				if (!mazeGridCellHasOpening(grid, r, c)) continue;
+				// 2026/12/09 追加(Phase 0): 配置台帳で確保済みのセルは空き扱いにしない
+				if (typeof currentPlacementLedger !== "undefined" && currentPlacementLedger && currentPlacementLedger.isClaimed(r, c)) continue;
+				candidates.push({
+					r,
+					c
+				});
+			}
+		}
+		if (candidates.length > 0) {
+			return candidates[Math.floor(Math.random() * candidates.length)];
+		}
+	}
+	return null;
+}
+/** 回復地点のふわふわアニメーション(毎フレーム呼び出す) */
+function updateHealSpots() {
+	if (healSpots.length === 0) return;
+	const t0 = performance.now() / 1e3;
+	for (const spot of healSpots) {
+		const g = spot.mesh;
+		if (!g || !g.userData) continue;
+		const phase = g.userData.phase || 0;
+		if (g.userData.crystal) g.userData.crystal.rotation.y = t0 * .8 + phase;
+		if (g.userData.light) g.userData.light.intensity = .85 + Math.sin(t0 * 2 + phase) * .25;
+		(g.userData.motes || []).forEach((mote, i) => {
+			const a = t0 * .6 + phase + i / 5 * Math.PI * 2;
+			mote.position.x = Math.cos(a) * .55;
+			mote.position.z = Math.sin(a) * .55;
+			mote.position.y = .35 + Math.sin(t0 * 2 + i) * .12;
+		});
+	}
+}
+/** プレイヤーが回復地点に近づいたときの判定・発動(毎フレーム呼び出す) */
+function updateHealSpotTrigger() {
+	// 2026/09/01 修正: 回復スポット確認は汎用ConfirmDialogに移行したので window.confirmDialogOpen を見る。
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	const player = window.player;
+	if (!player) return;
+	const triggerDist = typeof window.HEAL_SPOT_TRIGGER_DIST === "number" ? window.HEAL_SPOT_TRIGGER_DIST : 1.8;
+	const resetDist = typeof window.HEAL_SPOT_RESET_DIST === "number" ? window.HEAL_SPOT_RESET_DIST : 2.5;
+	for (const spot of healSpots) {
+		// 2026/12/09 追加: このループはダイアログ表示中は先に return しているため、
+		// promptOpen が残っていれば古い待ち状態(戦闘割り込み等)として戻す
+		if (spot.promptOpen) spot.promptOpen = false;
+		if (!spot.mesh) continue;
+		const dist = Math.hypot(player.position.x - spot.mesh.position.x, player.position.z - spot.mesh.position.z);
+		if (dist < triggerDist && !spot.promptAnswered) {
+			if (typeof window.showHealSpotConfirm === "function") window.showHealSpotConfirm(spot);
+			break;
+		} else if (dist > resetDist && spot.promptAnswered) {
+			spot.promptAnswered = false;
+		}
+	}
+}
+/* ---------------------------------------------------------
+探索中ランダムイベント: ピエロのポップコーン (ルーレット運試し)
+2026/12/09 大刷新: 謎の老人(ダブルアップ)を食べ物テーマのピエロに置き換えた。
+近づくとドラムロールとスポットライト、挑むとルーレットが回って結果が出る。
+結果: 大当たり40%(コイン倍増・上限500、従来の計算式) /
+中当たり30%(きずぐすり1こ) / ハズレ30%(強い魔物戦・従来の倍率)。
+登場確率65%と出現条件(ステージ2以降、村・ボスアリーナ除外)は従来どおり。
+関数名・変数名は既存テストと呼び出し側の互換のため従来のままにしている。
+--------------------------------------------------------- */
+let mysteryElders = [];
+function spawnMysteryElder(x, z) {
+	const mesh = typeof window.buildPopcornClown === "function" ? window.buildPopcornClown() : typeof window.buildVillagerNPC === "function" ? window.buildVillagerNPC({ name: "ピエロのポップコーン" }) : new THREE.Group();
+	mesh.position.set(x, 0, z);
+	const ringGeo = new THREE.RingGeometry(.5, .72, 24);
+	const ringMat = new THREE.MeshBasicMaterial({
+		color: 0xffd700,
+		side: THREE.DoubleSide,
+		transparent: true,
+		opacity: .75
+	});
+	const ring = new THREE.Mesh(ringGeo, ringMat);
+	ring.rotation.x = -Math.PI / 2;
+	ring.position.y = .04;
+	mesh.add(ring);
+	if (window.scene) window.scene.add(mesh);
+	mysteryElders.push({
+		mesh,
+		ring,
+		balls: mesh.userData && mesh.userData.balls || [],
+		promptOpen: false,
+		promptAnswered: false,
+		completed: false
+	});
+}
+/** ピエロのルーレット結果を決める (大当たり0.4 / 中当たり0.3 / ハズレ0.3) */
+function rollClownRoulette() {
+	const r = Math.random();
+	if (r < .4) return "jackpot";
+	if (r < .7) return "prize";
+	return "miss";
+}
+/** ルーレット演出(結果の文字が回って止まる)を見せてから結果を適用する */
+function runClownRoulette(elder) {
+	const result = rollClownRoulette();
+	const labels = {
+		jackpot: "🎉 大当たり！",
+		prize: "🎁 中当たり！",
+		miss: "💥 ハズレ……"
+	};
+	const keys = [
+		"jackpot",
+		"prize",
+		"miss"
+	];
+	let step = 0;
+	const totalSteps = 12;
+	const tick = () => {
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.rouletteTick === "function") window.SFX.rouletteTick();
+		const key = step >= totalSteps - 1 ? result : keys[step % keys.length];
+		if (typeof window.showToast === "function") window.showToast(`ピエロのルーレット…… ${labels[key]}`);
+		step++;
+		if (step < totalSteps) {
+			setTimeout(tick, 70 + step * 22);
+		} else {
+			applyClownRouletteResult(elder, result);
+		}
+	};
+	tick();
+}
+function applyClownRouletteResult(elder, result) {
+	if (result === "jackpot") {
+		const curCoins = typeof window.coins === "number" ? window.coins : 0;
+		const reward = Math.max(40, Math.min(500, curCoins));
+		if (typeof window.coins === "number") window.coins += reward;
+		if (typeof window !== "undefined" && typeof window.recordStageRunCoins === "function") window.recordStageRunCoins(reward);
+		if (typeof window.updateCurrencyUI === "function") window.updateCurrencyUI();
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.fanfare === "function") window.SFX.fanfare();
+		if (typeof window.showToast === "function") {
+			window.showToast(`🎉 大当たり！ ピエロのポップコーンから コイン +${reward} をもらった！`);
+		}
+		if (typeof window.saveGame === "function") window.saveGame(false);
+	} else if (result === "prize") {
+		const cons = window.consumables;
+		if (cons && typeof cons.potion === "number") cons.potion += 1;
+		if (typeof window !== "undefined" && typeof window.recordStageRunItem === "function") window.recordStageRunItem("consumable:potion", "きずぐすり", 1, "🧪");
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.chest === "function") window.SFX.chest();
+		if (typeof window.showToast === "function") {
+			window.showToast("🎁 中当たり！ きずぐすりを 1こ もらった！");
+		}
+		if (typeof window.saveGame === "function") window.saveGame(false);
+	} else {
+		// 2026/12/10 追加(ユーザー決定): ハズレのうちまれに「悪夢のポップコーンピエロ」が出る。
+		// 赤い幕の登場演出→仲間の警告→フィールドで追ってくる。捕まると戦闘(逃走可能で、
+		// 逃げれば追跡が再開する)。ボスの間のゲートまで逃げ切れば終わる
+		const nightmareChance = typeof NIGHTMARE_CLOWN_CHANCE === "number" ? NIGHTMARE_CLOWN_CHANCE : .25;
+		if (Math.random() < nightmareChance) {
+			startNightmareClownStaging(elder);
+			return;
+		}
+		if (typeof window.showToast === "function") {
+			window.showToast("ピエロ「あちゃー！ ハズレだよ！ 強い魔物と勝負だ！」");
+		}
+		const enemyTypes = window.ENEMY_TYPES || [];
+		const baseEnemy = enemies.find((e) => e && e.alive && !e.isBoss)?.type || enemyTypes[Math.min(enemyTypes.length - 1, Math.max(0, (currentStageNo || 2) * 3 - 1))];
+		if (baseEnemy && typeof window.triggerEncounter === "function") {
+			const strongType = {
+				...baseEnemy,
+				name: `凶暴な${baseEnemy.name}`,
+				baseHp: Math.round(baseEnemy.baseHp * 1.35),
+				atk: Math.round(baseEnemy.atk * 1.15)
+			};
+			const specialEnemy = {
+				mesh: null,
+				type: strongType,
+				hp: strongType.baseHp,
+				maxHp: strongType.baseHp,
+				alive: true,
+				rewardCoinMult: 2.2,
+				rewardExpMult: 1.5
+			};
+			setTimeout(() => {
+				window.triggerEncounter(specialEnemy);
+			}, 450);
+		}
+	}
+}
+/* ---------------------------------------------------------
+悪夢のポップコーンピエロの登場演出と追跡 (2026/12/10 追加)
+赤い幕とタイトル→仲間の警告→フィールドで追ってくる。
+捕まると戦闘(逃走可能。逃げれば追跡再開)。ボスの間のゲートまで
+逃げ切るか、75秒逃げ続ければ消える。倒せば豪華な報酬。
+--------------------------------------------------------- */
+let nightmareChaseActive = false;
+let nightmareChaseEnemy = null;
+let nightmareChaseElapsed = 0;
+const NIGHTMARE_CHASE_TIME_LIMIT = 75;
+function nightmareChaseSetVignette(on) {
+	const el = document.getElementById("chase-vignette");
+	if (el) el.style.display = on ? "block" : "none";
+}
+function startNightmareClownStaging(elder) {
+	const curtain = document.getElementById("nightmare-curtain");
+	window.nightmareStagingActive = true;
+	if (typeof SFX !== "undefined" && SFX.bossAppear) SFX.bossAppear();
+	if (curtain) curtain.classList.add("open");
+	const spawnAt = elder && elder.mesh ? {
+		x: elder.mesh.position.x,
+		z: elder.mesh.position.z
+	} : {
+		x: player.position.x + 3,
+		z: player.position.z
+	};
+	setTimeout(() => {
+		if (curtain) curtain.classList.remove("open");
+		setTimeout(() => {
+			window.nightmareStagingActive = false;
+			const allyName = (() => {
+				const fighters = typeof getAllFighters === "function" ? getAllFighters() : [];
+				const named = fighters.find((f) => f && f.name && !f.isTrainer);
+				return named ? named.name : "スイートポテト";
+			})();
+			const lines = [
+				{
+					name: allyName,
+					text: "ヤバそうなヤツに出会ったよ！ あれは…サーカスの悪夢だ！"
+				},
+				{
+					name: "悪夢のポップコーンピエロ",
+					text: "ヒャハハ！ ボクと遊ぼうよ！ 逃げてもいいんだよ？"
+				},
+				{
+					name: allyName,
+					text: "かなり強いよ！ ボスの間のゲートまで逃げ切れば大丈夫！"
+				}
+			];
+			const begin = () => spawnNightmareClownChaser(spawnAt.x, spawnAt.z);
+			if (typeof window.showDialogue === "function") window.showDialogue(lines, begin);
+			else begin();
+		}, 600);
+	}, 2100);
+}
+function spawnNightmareClownChaser(x, z) {
+	if (nightmareChaseActive) return;
+	const stats = typeof getNightmareClownStatsForStage === "function" ? getNightmareClownStatsForStage(currentStageNo) : {
+		hp: 900,
+		atk: 40
+	};
+	const type = {
+		name: "悪夢のポップコーンピエロ",
+		color: 9376800,
+		build: window.buildNightmareClown || window.buildPopcornClown || (() => new THREE.Group()),
+		baseHp: stats.hp,
+		atk: stats.atk,
+		catchMod: 0,
+		element: "dark",
+		uncatchable: true,
+		fleeResistance: .1,
+		moveName: "悪夢ジャグリング",
+		skillProfile: {
+			role: "attack",
+			name: "悪夢ジャグリング",
+			dmgMult: .9,
+			aoe: true,
+			mpCost: 0,
+			effectElement: "dark",
+			motion: "smash",
+			desc: "爆ぜるボールを全員に投げつける"
+		}
+	};
+	const mesh = type.build();
+	if (typeof window.enhanceCharacterModel === "function") {
+		window.enhanceCharacterModel(mesh, {
+			outlineColor: 2957360,
+			accentColor: 0xff617a,
+			accentIntensity: .62
+		});
+	}
+	let labelHeight;
+	let markerPlace = null;
+	if (typeof normalizeFieldBossMesh === "function") {
+		const normalized = normalizeFieldBossMesh(mesh, typeof window.FIELD_GUARD_TARGET_HEIGHT === "number" ? window.FIELD_GUARD_TARGET_HEIGHT : 3.1, typeof window.FIELD_GUARD_MAX_SPAN === "number" ? window.FIELD_GUARD_MAX_SPAN : 3.5);
+		labelHeight = normalized.height + .5;
+		markerPlace = {
+			topY: normalized.topY,
+			scale: normalized.scale
+		};
+	} else {
+		mesh.scale.set(1.6, 1.6, 1.6);
+		mesh.userData.baseScale = 1.6;
+	}
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = buildEnemyAlertMarker(true);
+	mesh.add(marker);
+	mesh.userData.chaseMarker = marker;
+	marker.visible = true;
+	marker.material.color.setHex(0xff2020);
+	if (markerPlace && typeof placeFieldBossMarker === "function") {
+		placeFieldBossMarker(marker, markerPlace.topY, markerPlace.scale, 2);
+	}
+	nightmareChaseEnemy = {
+		mesh,
+		type,
+		hp: stats.hp,
+		maxHp: stats.hp,
+		alive: true,
+		isNightmareClown: true,
+		isGuardBoss: false,
+		wasChasing: true,
+		visionRange: 999,
+		visionAngle: -1,
+		wanderTarget: new THREE.Vector3(x, 0, z),
+		wanderTimer: 0,
+		isDiscountSticker: false,
+		fleeWhenSpotted: false,
+		chaseEvent: true,
+		fleeableEvent: true,
+		chasePath: [],
+		chasePathTimer: 0,
+		eventGroupSize: 1,
+		alertMarkerOn: true,
+		rewardCoinMult: 6,
+		rewardExpMult: 3,
+		displayLevel: rollDisplayLevelForStage(currentStageNo || 2, true),
+		labelHeight
+	};
+	enemies.push(nightmareChaseEnemy);
+	nightmareChaseActive = true;
+	nightmareChaseElapsed = 0;
+	nightmareChaseSetVignette(true);
+	if (typeof window.showToast === "function") {
+		window.showToast("悪夢のポップコーンピエロが追ってくる！ ボスの間のゲートまで逃げて！", { duration: 4200 });
+	}
+}
+function finishNightmareChase(clearedBy) {
+	nightmareChaseActive = false;
+	nightmareChaseSetVignette(false);
+	if (nightmareChaseEnemy) {
+		if (clearedBy !== "defeat") {
+			nightmareChaseEnemy.alive = false;
+			if (window.scene && nightmareChaseEnemy.mesh) window.scene.remove(nightmareChaseEnemy.mesh);
+			const idx = enemies.indexOf(nightmareChaseEnemy);
+			if (idx >= 0) enemies.splice(idx, 1);
+		}
+		nightmareChaseEnemy = null;
+	}
+	if (typeof window.showToast === "function") {
+		window.showToast(clearedBy === "escape" ? "逃げ切った！ 悪夢のピエロは幕の向こうへ消えた……" : clearedBy === "timeout" ? "ピエロはあきらめて、幕の向こうへ消えた……" : "悪夢のピエロを倒した！", { duration: 4200 });
+	}
+}
+/** 悪夢ピエロ追跡の進行(毎フレーム)。ゴール到達・時間切れ・撃破を判定する。 */
+function updateNightmareClownChase(dt) {
+	if (!nightmareChaseActive) return;
+	if (currentMapMode !== "stage") {
+		finishNightmareChase("timeout");
+		return;
+	}
+	if (typeof dialogueOpen !== "undefined" && dialogueOpen) return;
+	if (battleState) return;
+	if (!nightmareChaseEnemy || !nightmareChaseEnemy.alive) {
+		finishNightmareChase("defeat");
+		return;
+	}
+	nightmareChaseElapsed += dt;
+	if (nightmareChaseElapsed >= NIGHTMARE_CHASE_TIME_LIMIT) {
+		finishNightmareChase("timeout");
+		return;
+	}
+	if (bossGate && bossGate.x !== null && bossGate.z !== null) {
+		const gateDist = Math.hypot(player.position.x - bossGate.x, player.position.z - bossGate.z);
+		if (gateDist < 3.4) finishNightmareChase("escape");
+	}
+}
+window.updateNightmareClownChase = updateNightmareClownChase;
+window.nightmareClownChaseState = () => ({
+	active: nightmareChaseActive,
+	enemyAlive: !!(nightmareChaseEnemy && nightmareChaseEnemy.alive),
+	elapsed: nightmareChaseElapsed
+});
+function maybeSpawnMysteryElder(cols, rows) {
+	if (mysteryElders.length > 0) return;
+	if (typeof currentStageNo === "number" && (currentStageNo <= 1 || currentStageNo >= 99)) return;
+	if (currentMapMode === "bossArena" || isCurrentVillage) return;
+	if (cols < 7 || rows < 7) return;
+	if (Math.random() > .65) return;
+	const used = new Set(["0,0", `${rows - 1},${cols - 1}`]);
+	const candR = Math.max(1, Math.min(rows - 2, Math.floor(rows * (.3 + Math.random() * .4))));
+	const candC = Math.max(1, Math.min(cols - 2, Math.floor(cols * (.3 + Math.random() * .4))));
+	const cell = findNearbyFreeCell(candR, candC, used);
+	if (!cell) return;
+	// 2026/12/09 追加(Phase 0): 老人のセルを配置台帳に記録する
+	if (typeof currentPlacementLedger !== "undefined" && currentPlacementLedger) currentPlacementLedger.claim(cell.r, cell.c, "elder");
+	spawnMysteryElder(cellToWorldX(cell.c), cellToWorldZ(cell.r));
+}
+function updateMysteryElderTrigger() {
+	if (mysteryElders.length === 0) return;
+	const t0 = performance.now() / 1e3;
+	for (const elder of mysteryElders) {
+		if (elder.ring) elder.ring.rotation.z = t0 * .7;
+		// お手玉のボールが体の周りを回る
+		if (elder.balls && elder.balls.length) {
+			elder.balls.forEach((ball, i) => {
+				const a = t0 * 2.4 + i * Math.PI * 2 / elder.balls.length;
+				ball.position.set(Math.cos(a) * .55, 1.05 + Math.sin(t0 * 3 + i * 2.1) * .16, Math.sin(a) * .55);
+			});
+		}
+		if (elder.mesh) elder.mesh.position.y = Math.abs(Math.sin(t0 * 2.2)) * .06;
+	}
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	if (typeof window.battleLocked !== "undefined" && window.battleLocked) return;
+	const player = window.player;
+	if (!player) return;
+	for (const elder of mysteryElders) {
+		// 2026/12/09 追加: ダイアログ表示中は先に return しているため、残った promptOpen は古い待ち状態として戻す
+		if (elder.promptOpen) elder.promptOpen = false;
+		if (elder.completed || !elder.mesh) continue;
+		const dist = Math.hypot(player.position.x - elder.mesh.position.x, player.position.z - elder.mesh.position.z);
+		if (dist < 1.9 && !elder.promptAnswered) {
+			// 2026/12/03 修正(バグ修正の弾・M3): 開けたときだけ promptOpen を立てる。
+			// (この更新ループは window.confirmDialogOpen で先に return しているが、順番だけは直しておく)
+			if (typeof window.openConfirmDialog === "function") {
+				const opened = window.openConfirmDialog({
+					message: "ピエロのポップコーン「やっほー！ ルーレット運試し、やってくかい？ 大当たりはコイン倍増、中当たりはきずぐすり、ハズレは強い魔物と勝負だよ！ たまに、とんでもないのが出るから気をつけてね！」",
+					yesLabel: "ルーレットを回す",
+					noLabel: "やめておく",
+					initialFocus: "no",
+					keyboardFollowsFocus: true,
+					onYes: () => {
+						elder.promptOpen = false;
+						elder.completed = true;
+						if (typeof window.SFX !== "undefined" && typeof window.SFX.drumroll === "function") window.SFX.drumroll();
+						runClownRoulette(elder);
+						setTimeout(() => {
+							if (window.scene && elder.mesh) window.scene.remove(elder.mesh);
+						}, 1600);
+					},
+					onNo: () => {
+						elder.promptOpen = false;
+						elder.promptAnswered = true;
+					}
+				});
+				if (opened) elder.promptOpen = true;
+				if (opened && typeof window.SFX !== "undefined" && typeof window.SFX.drumroll === "function") window.SFX.drumroll();
+			}
+			break;
+		} else if (dist > 2.8 && elder.promptAnswered) {
+			elder.promptAnswered = false;
+		}
+	}
+}
+window.updateMysteryElderTrigger = updateMysteryElderTrigger;
+window.spawnMysteryElder = spawnMysteryElder;
+/* ---------------------------------------------------------
+学びの回廊 入口 (2026/08/04 追加)
+--------------------------------------------------------- */
+const CORRIDOR_TRIGGER_DIST = 1.9;
+let corridorUsedForStage = {};
+function buildCorridorEntranceMarker() {
+	const canvas = document.createElement("canvas");
+	canvas.width = 128;
+	canvas.height = 128;
+	const ctx = canvas.getContext("2d");
+	if (ctx) {
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+		// 2026/09 変更: 絵文字(⛩️)をやめ、鳥居の形をシンプルな図形として直接描く
+		ctx.strokeStyle = "#c8362a";
+		ctx.fillStyle = "#c8362a";
+		ctx.lineWidth = 7;
+		ctx.lineCap = "round";
+		// 2本の柱
+		ctx.beginPath();
+		ctx.moveTo(38, 30);
+		ctx.lineTo(38, 100);
+		ctx.moveTo(90, 30);
+		ctx.lineTo(90, 100);
+		ctx.stroke();
+		// 上の笠木(かさぎ)
+		ctx.fillRect(24, 26, 80, 10);
+		// その下の島木(しまぎ)
+		ctx.fillRect(30, 42, 68, 7);
+	}
+	const texture = new THREE.CanvasTexture(canvas);
+	texture.needsUpdate = true;
+	const marker = new THREE.Sprite(new THREE.SpriteMaterial({
+		map: texture,
+		transparent: true,
+		depthTest: false
+	}));
+	marker.scale.set(1.15, 1.15, 1);
+	marker.position.y = 1.3;
+	return marker;
+}
+/** 迷路内に「学びの回廊」の入口を1つ設置する */
+function spawnCorridorEntrance(x, z, stageNo) {
+	if (corridorUsedForStage[stageNo]) return;
+	const torii = typeof buildShrineTorii === "function" ? buildShrineTorii(0xe74c3c) : buildCorridorEntranceMarker();
+	torii.position.x = x;
+	torii.position.z = z;
+	if (typeof buildShrineTorii === "function") {
+		torii.position.y = 0;
+		torii.scale.set(.6, .6, .6);
+	} else {
+		torii.position.y = 1.3;
+	}
+	if (window.scene) window.scene.add(torii);
+	corridorEntrances.push({
+		mesh: torii,
+		stageNo,
+		spawnY: torii.position.y
+	});
+}
+/** 入口のふわふわアニメーション(毎フレーム呼び出す) */
+function updateCorridorEntrances() {
+	if (corridorEntrances.length === 0) return;
+}
+let corridorReturnState = null;
+function showCorridorGateConfirm(c) {
+	// 2026/12/03 修正(バグ修正の弾・M3): 開けたときだけ promptOpen を立てる。
+	const opened = openConfirmDialog({
+		message: "学びの回廊に 入場しますか？\n鳥居をくぐって 3つの クイズに 挑戦しよう",
+		onYes: () => {
+			c.promptOpen = false;
+			// 2026/10/07 追加: 入場の確認で出していた体験型ガイドの指を消す(次は最初のクイズで出る)
+			if (typeof window.corridorGuideHide === "function") window.corridorGuideHide();
+			if (typeof setupShrineArena !== "function") return;
+			const player = window.player;
+			corridorReturnState = {
+				stageNo: c.stageNo,
+				x: player ? player.position.x : 0,
+				y: player ? player.position.y : 0,
+				z: player ? player.position.z : 0,
+				rotY: player ? player.rotation.y : 0,
+				exploredCells: typeof exploredCells !== "undefined" ? exploredCells.map((row) => row.slice()) : null
+			};
+			corridorUsedForStage[c.stageNo] = true;
+			setupShrineArena(c.stageNo);
+		},
+		onNo: () => {
+			c.promptAnswered = true;
+			c.promptOpen = false;
+			if (typeof window.corridorGuideHide === "function") window.corridorGuideHide();
+		}
+	});
+	if (opened) c.promptOpen = true;
+	// 2026/10/07 追加: 初めて入るときだけ、「はい」を指で示す体験型ガイド(island-corridor.ts)
+	if (typeof window.corridorGuideShow === "function") window.corridorGuideShow("enter");
+}
+/** 入口への近接判定(毎フレーム呼び出す) */
+function updateCorridorEntranceProximity() {
+	if (corridorEntrances.length === 0) return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	const player = window.player;
+	if (!player) return;
+	for (const c of corridorEntrances) {
+		if (!c.mesh) continue;
+		const dist = Math.hypot(player.position.x - c.mesh.position.x, player.position.z - c.mesh.position.z);
+		const near = dist < CORRIDOR_TRIGGER_DIST;
+		if (near && typeof window.updateCorridorHint === "function") window.updateCorridorHint(true);
+		if (near && !c.promptAnswered) {
+			showCorridorGateConfirm(c);
+			return;
+		}
+		if (!near && c.promptAnswered && dist > CORRIDOR_TRIGGER_DIST + 1.3) {
+			c.promptAnswered = false;
+		}
+		if (near) return;
+	}
+	if (typeof window.updateCorridorHint === "function") window.updateCorridorHint(false);
+}
+/* ---------------------------------------------------------
+村人NPC (2026/08/05 追加、試作)
+--------------------------------------------------------- */
+const VILLAGER_TRIGGER_DIST = 1.9;
+let villagerInteractKeyWasDown = false;
+/**
+* 迷路内に村人NPCを1体配置する。
+*/
+function spawnVillagerNPC(x, z, dialogueLines, speakerHint) {
+	const lines = Array.isArray(dialogueLines) ? dialogueLines : [dialogueLines];
+	const names = Array.from(new Set(lines.filter((line) => line && typeof line === "object" && typeof line.name === "string").map((line) => line.name)));
+	// 2026/11/04 変更: 話し手の名前で見た目を変える(以前は全員同じ老人モデルだった)。
+	// セリフが関数で名前が取れない場面(ステージ2のスイートポテト等)は、4つ目の引数で話し手を教える。
+	const lookName = speakerHint || names[0] || "";
+	let mesh;
+	if (lookName === "スイートポテト" && typeof window.buildSweetPotatoNPC === "function") {
+		mesh = window.buildSweetPotatoNPC();
+		const sp = typeof VILLAGER_HEIGHT_BY_KIND !== "undefined" ? VILLAGER_HEIGHT_BY_KIND.man : 1;
+		const spBox = new THREE.Box3().setFromObject(mesh);
+		const spH = Math.max(.1, spBox.max.y - Math.min(0, spBox.min.y));
+		mesh.scale.setScalar(sp / spH);
+	} else {
+		mesh = typeof window.buildVillagerNPC === "function" ? window.buildVillagerNPC({ name: lookName }) : typeof window.buildTrainerModel === "function" ? window.buildTrainerModel() : new THREE.Group();
+	}
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	mesh.userData.dialogueSpeakerNames = names;
+	const registry = window.dialogueSpeakerRegistry ||= [];
+	registry.push({
+		mesh,
+		names
+	});
+	villagerNPCs.push({
+		mesh,
+		dialogueLines,
+		cooldownUntil: 0
+	});
+}
+/** 村人の待機アニメーション(毎フレーム呼び出す) */
+function updateVillagerIdle(dt) {
+	if (villagerNPCs.length === 0) return;
+	const t0 = performance.now() / 1e3;
+	villagerNPCs.forEach((v) => {
+		// 2026/11/19 追加: ブロックキャラの村人は、待機の動き(idle)を進める。ゆらゆらの傾きは従来モデルだけ
+		if (v.mesh && v.mesh.userData.blockyMixer && typeof window.updateBlockyHeroMixer === "function") {
+			window.updateBlockyHeroMixer(v.mesh, performance.now());
+		} else if (v.mesh && !v.mesh.userData.dialogueTalkAnim) {
+			v.mesh.rotation.z = Math.sin(t0 * 1.1) * .03;
+		}
+	});
+}
+/** 村人への近接判定+入力処理(毎フレーム呼び出す) */
+function updateVillagerProximity() {
+	if (villagerNPCs.length === 0) return;
+	const keys = window.keys || {};
+	const keyDown = !!(keys["z"] || keys["enter"] || keys[" "]);
+	const justPressed = keyDown && !villagerInteractKeyWasDown;
+	villagerInteractKeyWasDown = keyDown;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	const player = window.player;
+	if (!player) return;
+	for (const v of villagerNPCs) {
+		if (!v.mesh) continue;
+		const dist = Math.hypot(player.position.x - v.mesh.position.x, player.position.z - v.mesh.position.z);
+		const near = dist < VILLAGER_TRIGGER_DIST;
+		if (near && typeof updateVillagerHint === "function") updateVillagerHint(true);
+		if (near && justPressed && performance.now() >= v.cooldownUntil) {
+			v.cooldownUntil = performance.now() + 800;
+			const lines = typeof v.dialogueLines === "function" ? v.dialogueLines() : v.dialogueLines;
+			// 2026/12/03 追加(de): 仲良し2人組は会話のあとに返事の選択肢を出すため、
+			// onDialogueComplete があれば showDialogue に渡す(村人には無いので従来通り)。
+			const onComplete = v.onDialogueComplete;
+			if (typeof window.showDialogue === "function" && lines) {
+				if (typeof onComplete === "function") window.showDialogue(lines, onComplete);
+				else window.showDialogue(lines);
+			}
+			return;
+		}
+		if (near) return;
+	}
+	if (typeof updateVillagerHint === "function") updateVillagerHint(false);
+}
+function updateVillagerHint(visible) {
+	const el = document.getElementById("villager-talk-hint");
+	if (!el) return;
+	// 2026/12/09 追加(実機指摘): 会話・モーダル中は「話す」ヒントを出さない
+	if (visible && (typeof dialogueOpen !== "undefined" && dialogueOpen || typeof isAnyModalOpen === "function" && isAnyModalOpen())) visible = false;
+	// 2026/12/05 追加(FTUE監査): 静的文面のキー表記を端末に合わせる(島NPCのヒントと同対応)
+	if (visible && typeof interactKeyLabel === "function") {
+		const label = `${interactKeyLabel()} で 話す`;
+		if (el.textContent !== label) el.textContent = label;
+	}
+	el.style.display = visible ? "block" : "none";
+}
+window.updateVillagerHint = updateVillagerHint;
+/* ---------------------------------------------------------
+迷宮内のモンスター会話イベント (2026/11/09 追加)
+ステージ内の行き止まりや部屋にモンスターNPCペアを配置し、
+話しかけるとモンスター同士の掛け合い／主人公とのやりとりが発生する。
+バトルにはならない「友好的なモンスター」として出現し、
+会話後に小さな回復アイテム(HP回復トースト)を贈る。
+--------------------------------------------------------- */
+/**
+* 会話ペアの位置が壁・扉のメッシュに食い込まないか (2026/12/09 追加: イベント刷新)。
+* 壁コライダー(取り外し可能な扉の壁を含む)を半径ぶん広げて判定し、
+* 栄養の扉のパネル中心からも距離を取る。モデル半径の目安は0.7。
+*/
+function pairPositionClearOfWalls(px, pz, radius) {
+	if (typeof mazeWallColliders !== "undefined") {
+		for (const col of mazeWallColliders) {
+			if (px > col.minX - radius && px < col.maxX + radius && pz > col.minZ - radius && pz < col.maxZ + radius) return false;
+		}
+	}
+	if (typeof nutritionDoors !== "undefined") {
+		for (const door of nutritionDoors) {
+			if (Math.hypot(px - door.x, pz - door.z) < radius + .6) return false;
+		}
+	}
+	return true;
+}
+window.pairPositionClearOfWalls = pairPositionClearOfWalls;
+/** 仲良し2人組の相方を置く位置の上限距離 (2026/12/11 追加: 実機報告「どのステージでも離れ離れ」)。
+*  モデル半径0.7×2体が並んで見える距離に収める。 */
+const FRIENDLY_PAIR_MAX_DISTANCE = 1.6;
+/**
+* 仲良し2人組の相方(pairB)の置き場所を選ぶ (2026/12/11 追加)。
+* 以前は開いた隣セルの中心寄り(共有辺から1.4)に置いていたため、pairA がセル中心でも
+* 3.9離れ、固定座標のステージでは前ステージのグリッドを引いて5.0まで開いていた。
+* pairA の周り半径1.2〜1.5の輪から、壁・扉に食い込まず、同じセルか開いた辺の先の
+* セルに収まる位置を選ぶ。候補が無ければ半径を広げ、最後の保険として隣セル候補を使う。
+* grid は寸法が cols/rows と合うときだけ使う(手作りステージで古いグリッドを引かない)。
+*/
+function chooseFriendlyPairPartnerPosition(x, z, grid, cols, rows, cellConst, clearOfWalls, canUseCell) {
+	const usableGrid = grid && grid.length === rows && grid[0] && grid[0].length === cols ? grid : null;
+	const cellOf = (px, pz) => ({
+		c: Math.round(px / cellConst + (cols - 1) / 2),
+		r: Math.round(pz / cellConst + (rows - 1) / 2)
+	});
+	const here = cellOf(x, z);
+	const cellReachable = (cell) => {
+		if (!usableGrid) return true;
+		if (cell.r === here.r && cell.c === here.c) return true;
+		const dr = cell.r - here.r, dc = cell.c - here.c;
+		if (Math.abs(dr) + Math.abs(dc) !== 1) return false;
+		const a = usableGrid[here.r]?.[here.c];
+		const b = usableGrid[cell.r]?.[cell.c];
+		if (!a || !b || !a.walls || !b.walls) return false;
+		if (dr === -1) return !a.walls.N && !b.walls.S;
+		if (dr === 1) return !a.walls.S && !b.walls.N;
+		if (dc === 1) return !a.walls.E && !b.walls.W;
+		return !a.walls.W && !b.walls.E;
+	};
+	const accept = (px, pz) => {
+		if (!clearOfWalls(px, pz)) return null;
+		const cell = cellOf(px, pz);
+		if (!cellReachable(cell)) return null;
+		const sameCell = cell.r === here.r && cell.c === here.c;
+		if (!sameCell && !canUseCell(cell.r, cell.c)) return null;
+		return {
+			x: px,
+			z: pz,
+			distance: Math.hypot(px - x, pz - z),
+			claimCell: sameCell ? null : cell
+		};
+	};
+	// 開いた方向を優先する(行き止まりでは出口側へ寄る)
+	const openDirs = [];
+	if (usableGrid) {
+		const cell = usableGrid[here.r]?.[here.c];
+		if (cell && cell.walls) {
+			if (!cell.walls.E) openDirs.push([1, 0]);
+			if (!cell.walls.S) openDirs.push([0, 1]);
+			if (!cell.walls.W) openDirs.push([-1, 0]);
+			if (!cell.walls.N) openDirs.push([0, -1]);
+		}
+	}
+	if (!openDirs.length) openDirs.push([1, 0]);
+	const score = (dx, dz) => {
+		let best = -Infinity;
+		for (const [ox, oz] of openDirs) best = Math.max(best, dx * ox + dz * oz);
+		return best;
+	};
+	for (const radii of [[
+		1.2,
+		1.35,
+		1.5
+	], [
+		1.8,
+		2.1,
+		2.4
+	]]) {
+		const candidates = [];
+		for (const radius of radii) {
+			for (let k = 0; k < 16; k++) {
+				const ang = k / 16 * Math.PI * 2;
+				const dx = Math.cos(ang), dz = Math.sin(ang);
+				candidates.push({
+					px: x + dx * radius,
+					pz: z + dz * radius,
+					radius,
+					s: score(dx, dz)
+				});
+			}
+		}
+		candidates.sort((a, b) => a.radius - b.radius || b.s - a.s);
+		for (const cand of candidates) {
+			const got = accept(cand.px, cand.pz);
+			if (got) return got;
+		}
+	}
+	// 最後の保険: 開いた隣セルの中心寄り(従来方式)。壁・扉チェックと台帳の空きを通ったものだけ。
+	if (usableGrid) {
+		const cell = usableGrid[here.r]?.[here.c];
+		if (cell && cell.walls) {
+			const dirs = [
+				{
+					open: !cell.walls.E,
+					dr: 0,
+					dc: 1
+				},
+				{
+					open: !cell.walls.W,
+					dr: 0,
+					dc: -1
+				},
+				{
+					open: !cell.walls.S,
+					dr: 1,
+					dc: 0
+				},
+				{
+					open: !cell.walls.N,
+					dr: -1,
+					dc: 0
+				}
+			];
+			for (const d of dirs) {
+				if (!d.open) continue;
+				const nr = here.r + d.dr, nc = here.c + d.dc;
+				const neighbor = usableGrid[nr]?.[nc];
+				if (!neighbor || !neighbor.walls) continue;
+				const candX = (nc - (cols - 1) / 2) * cellConst - d.dc * (cellConst / 2 - 1.4);
+				const candZ = (nr - (rows - 1) / 2) * cellConst - d.dr * (cellConst / 2 - 1.4);
+				const got = accept(candX, candZ);
+				if (got) return got;
+			}
+		}
+	}
+	return {
+		x,
+		z,
+		distance: 0,
+		claimCell: null
+	};
+}
+window.chooseFriendlyPairPartnerPosition = chooseFriendlyPairPartnerPosition;
+window.FRIENDLY_PAIR_MAX_DISTANCE = FRIENDLY_PAIR_MAX_DISTANCE;
+/** 友好的モンスターNPCペアを迷路内の指定地点に配置する。
+*  pairA / pairB それぞれにモンスター名とモデルビルダーが要る。
+*  会話は pairA が話しかけられた時に開始し、ペアのやりとりを順に表示する。 */
+function spawnMonsterConvoNPCs(x, z, pairA, pairB, def, stageNo, pairIdx) {
+	if (typeof spawnVillagerNPC !== "function") return;
+	// 2026/12/03 変更(de): イベントの種類で頭上マーカーを変える(会話♪/勝負！/クイズ？/頼みごと★/ヒント◆)。
+	const kind = def && def.kind || "talk";
+	const marker = PAIR_EVENT_MARKERS[kind] || PAIR_EVENT_MARKERS.talk;
+	// pairA を中心(x, z)に配置
+	const makeMesh = (buildFn, pairName) => {
+		if (buildFn) {
+			try {
+				const m = buildFn();
+				if (typeof window.enhanceCharacterModel === "function") {
+					window.enhanceCharacterModel(m, { outlineColor: 2957360 });
+				}
+				// 2026/12/03 追加(dg): フィールドでも戦闘と同じ手足の方針を適用する。
+				applyFieldLimbPolicy(m, pairName);
+				m.scale.set(1.1, 1.1, 1.1);
+				// 友好的モンスターはイベントの種類ごとのマーカーを頭上に表示
+				const canvas = document.createElement("canvas");
+				canvas.width = 64;
+				canvas.height = 64;
+				const ctx2d = canvas.getContext("2d");
+				if (ctx2d) {
+					ctx2d.font = "bold 48px Arial";
+					ctx2d.textAlign = "center";
+					ctx2d.textBaseline = "middle";
+					ctx2d.fillStyle = marker.color;
+					ctx2d.fillText(marker.glyph, 32, 34);
+				}
+				const tex = new THREE.CanvasTexture(canvas);
+				tex.needsUpdate = true;
+				const sp = new THREE.Sprite(new THREE.SpriteMaterial({
+					map: tex,
+					transparent: true,
+					depthTest: false
+				}));
+				sp.scale.set(.9, .9, 1);
+				sp.position.y = 2;
+				m.add(sp);
+				return m;
+			} catch (_) {}
+		}
+		// フォールバック: 丸い緑の豆粒キャラ
+		const g = new THREE.Group();
+		const body = new THREE.Mesh(new THREE.SphereGeometry(.3, 8, 7), new THREE.MeshStandardMaterial({
+			color: 6016378,
+			roughness: .7
+		}));
+		body.position.y = .35;
+		g.add(body);
+		return g;
+	};
+	const meshA = makeMesh(pairA.buildFn, pairA.name);
+	// 2026/12/09 追加(イベント刷新): pairA も壁・扉に食い込まない位置へ寄せる
+	// (固定座標で置くステージの保険。セル中心なら通常はそのまま通る)。
+	if (!pairPositionClearOfWalls(x, z, .7)) {
+		const offsets = [
+			[.8, 0],
+			[-.8, 0],
+			[0, .8],
+			[0, -.8],
+			[.6, .6],
+			[-.6, .6],
+			[.6, -.6],
+			[-.6, -.6],
+			[1.2, 0],
+			[-1.2, 0],
+			[0, 1.2],
+			[0, -1.2]
+		];
+		for (const [ox, oz] of offsets) {
+			if (pairPositionClearOfWalls(x + ox, z + oz, .7)) {
+				x += ox;
+				z += oz;
+				break;
+			}
+		}
+	}
+	meshA.position.set(x, 0, z);
+	if (window.scene) window.scene.add(meshA);
+	if (pairB) {
+		const meshB = makeMesh(pairB.buildFn, pairB.name);
+		// 2026/12/11 修正(実機報告「どのステージでも離れ離れ」): 相方は隣セル中心寄りではなく、
+		// pairA のすぐ隣(距離1.6以内)に置く。壁・扉に食い込まないことと、台帳で確保済みの
+		// セルへ入らないことは chooseFriendlyPairPartnerPosition が保証する。
+		const grid = typeof currentMazeGrid !== "undefined" ? currentMazeGrid : null;
+		const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 15;
+		const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 15;
+		const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+		const ledger = typeof currentPlacementLedger !== "undefined" ? currentPlacementLedger : null;
+		const spot = chooseFriendlyPairPartnerPosition(x, z, grid, cols, rows, cellConst, (px, pz) => pairPositionClearOfWalls(px, pz, .7), (r, c) => !ledger || ledger.walkable(r, c) && !ledger.isClaimed(r, c));
+		if (ledger && spot.claimCell) ledger.claim(spot.claimCell.r, spot.claimCell.c, "dialogue-pair");
+		meshB.position.set(spot.x, 0, spot.z);
+		// 2人組として向き合う(見た目だけ。会話は pairA への話しかけで始まる)
+		meshB.rotation.y = Math.atan2(x - spot.x, z - spot.z);
+		meshA.rotation.y = Math.atan2(spot.x - x, spot.z - z);
+		meshA.userData.friendlyPairPartner = meshB;
+		meshB.userData.friendlyPairPartner = meshA;
+		meshB.userData.isFriendlyPairPartner = true;
+		// pairBはセリフなし(姿だけ配置)、pairAに話しかけると両者の掛け合いが始まる
+		if (window.scene) window.scene.add(meshB);
+		stageDecorations.push(meshB);
+	}
+	meshA.userData.friendlyPairStageNo = stageNo;
+	meshA.userData.friendlyPairIdx = pairIdx;
+	const flagKey = getPairFlagKey(stageNo, pairIdx);
+	// 2026/12/03 変更(de): 返事を選べるようにする。初回は intro の会話だけを返し、会話が
+	// 終わったら onDialogueComplete で選択肢モーダルを開く。2回目以降は短いセリフ。
+	// 2026/12/03 変更(バグ修正の弾・M1): 2回目以降のHP回復4%は1回だけ(kani決定)。
+	// 毎回回復すると無限回復になる。回復した記録は storyFlags に残す(セーブされる)。
+	const linesFn = () => {
+		const flags = getPairStoryFlags();
+		if (flags[flagKey]) {
+			const healKey = `${flagKey}_healed`;
+			if (!flags[healKey]) {
+				flags[healKey] = true;
+				if (typeof saveGame === "function") saveGame(false);
+				healPartyByPct(.04);
+				return [...def.repeat || [], {
+					name: "",
+					text: "（パーティ全員のHPが少し回復した！）"
+				}];
+			}
+			return [...def.repeat || []];
+		}
+		return def.intro || [];
+	};
+	const onComplete = () => {
+		const flags = getPairStoryFlags();
+		if (flags[flagKey]) return;
+		openPairReplyChoice(stageNo, pairIdx, def);
+	};
+	const registry = window.dialogueSpeakerRegistry ||= [];
+	const introNames = Array.from(new Set((def.intro || []).map((l) => l.name).filter(Boolean)));
+	const reactionNames = Array.from(new Set((def.options || []).flatMap((o) => (o.reaction || []).map((l) => l.name)).filter(Boolean)));
+	const names = Array.from(new Set([...introNames, ...reactionNames]));
+	meshA.userData.dialogueSpeakerNames = names;
+	registry.push({
+		mesh: meshA,
+		names
+	});
+	villagerNPCs.push({
+		mesh: meshA,
+		dialogueLines: linesFn,
+		cooldownUntil: 0,
+		onDialogueComplete: onComplete
+	});
+	stageDecorations.push(meshA);
+}
+window.spawnMonsterConvoNPCs = spawnMonsterConvoNPCs;
+/** MONSTER_DIALOGUES のペアをワールド座標(x, z)に直接置く(グリッド迷路でないステージ用) */
+function spawnFriendlyPairAt(stageNo, pairIdx, x, z) {
+	const defs = MONSTER_DIALOGUES[stageNo];
+	const def = defs && defs[pairIdx];
+	if (!def) return;
+	const getBuildFn = (key) => {
+		const fn = window[key];
+		return typeof fn === "function" ? fn : null;
+	};
+	spawnMonsterConvoNPCs(x, z, {
+		name: def.pairA.name,
+		buildFn: getBuildFn(def.pairA.buildKey)
+	}, def.pairB ? {
+		name: def.pairB.name,
+		buildFn: getBuildFn(def.pairB.buildKey)
+	} : null, def, stageNo, pairIdx);
+}
+window.spawnFriendlyPairAt = spawnFriendlyPairAt;
+/** 仲良し2人組の返事の選択肢を shrine-quiz-modal を流用して出す (2026/12/03 追加 de)。
+*  新しいDOMは作らない。会話の途中で呼ぶ(選択肢の間は入力をブロックする)。 */
+function openPairReplyChoice(stageNo, pairIdx, def) {
+	const modal = document.getElementById("shrine-quiz-modal");
+	const titleEl = document.getElementById("shrine-quiz-title");
+	const qEl = document.getElementById("shrine-quiz-question");
+	const optsEl = document.getElementById("shrine-quiz-options");
+	const resultEl = document.getElementById("shrine-quiz-result");
+	const nextBtn = document.getElementById("btn-shrine-quiz-next");
+	const gateNoEl = document.getElementById("shrine-quiz-gate-no");
+	if (!modal || !titleEl || !qEl || !optsEl) return;
+	if (typeof dialogueOpen !== "undefined") dialogueOpen = true;
+	window.dialogueOpen = true;
+	if (gateNoEl) gateNoEl.innerHTML = "";
+	titleEl.textContent = "へんじを えらんでね";
+	qEl.textContent = def && def.prompt || "";
+	if (resultEl) resultEl.style.display = "none";
+	if (nextBtn) nextBtn.style.display = "none";
+	optsEl.style.display = "grid";
+	const escape = typeof escapeHtml === "function" ? escapeHtml : (s) => String(s).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;");
+	optsEl.innerHTML = (def && def.options || []).map((opt, i) => `<button class="btn quiz-option-btn" data-idx="${i}">${escape(opt.label)}</button>`).join("");
+	modal.style.display = "flex";
+	optsEl.querySelectorAll("button[data-idx]").forEach((btn) => {
+		btn.addEventListener("click", () => {
+			const idx = Number(btn.dataset.idx);
+			modal.style.display = "none";
+			if (typeof dialogueOpen !== "undefined") dialogueOpen = false;
+			window.dialogueOpen = false;
+			try {
+				choosePairReply(stageNo, pairIdx, def, idx);
+			} catch (_) {}
+		}, { once: true });
+	});
+}
+window.openPairReplyChoice = openPairReplyChoice;
+/** 返事の選択を確定する。フラグを立ててから反応のセリフを出し、終わったらごほうびを渡す */
+function choosePairReply(stageNo, pairIdx, def, optIdx) {
+	const opt = (def && def.options || [])[optIdx];
+	if (!opt) return;
+	const flags = getPairStoryFlags();
+	flags[getPairFlagKey(stageNo, pairIdx)] = true;
+	if (typeof saveGame === "function") saveGame(false);
+	const reaction = opt.reaction || [];
+	const reward = opt.reward || null;
+	const afterReaction = () => {
+		applyPairReward(reward);
+	};
+	if (typeof window.showDialogue === "function" && reaction.length) {
+		window.showDialogue(reaction, afterReaction);
+	} else {
+		afterReaction();
+	}
+}
+window.choosePairReply = choosePairReply;
+/** 返事でもらえるごほうびを渡す。勝負の場合は1対1の戦闘を始める */
+function applyPairReward(reward) {
+	if (!reward) return;
+	const toast = (msg) => {
+		if (typeof window.showToast === "function") window.showToast(msg);
+	};
+	if (reward.kind === "hp") {
+		const pct = typeof reward.pct === "number" ? reward.pct : .08;
+		healPartyByPct(pct);
+		toast(`パーティ全員のHPが ${Math.round(pct * 100)}% 回復した！`);
+	} else if (reward.kind === "coins") {
+		const min = reward.min || 50;
+		const max = Math.max(min, reward.max || 100);
+		const n = min + Math.floor(Math.random() * (max - min + 1));
+		if (typeof window.coins === "number") window.coins += n;
+		if (typeof window.recordStageRunCoins === "function") window.recordStageRunCoins(n);
+		toast(`コイン +${n} をもらった！`);
+	} else if (reward.kind === "bait") {
+		const n = reward.n || 2;
+		if (typeof window.addFishingBait === "function") window.addFishingBait(n);
+		toast(`魚のえさを ${n}こ もらった！`);
+	} else if (reward.kind === "berries") {
+		const n = reward.n || 2;
+		if (typeof window.addCompostBerries === "function") window.addCompostBerries(n);
+		toast(`野いちごを ${n}こ もらった！`);
+	} else if (reward.kind === "nuts") {
+		const n = reward.n || 2;
+		if (typeof window.grantFieldHarvest === "function") window.grantFieldHarvest("nuts", n);
+		toast(`木の実を ${n}こ もらった！`);
+	} else if (reward.kind === "battle") {
+		startPairBattle(reward.enemyName);
+	}
+	if (typeof saveGame === "function") saveGame(false);
+}
+window.applyPairReward = applyPairReward;
+/** 返事の勝負イベント: 指定した敵と1対1の戦闘を始める(ムキムキマン挑戦と同じ作り) */
+function startPairBattle(enemyName) {
+	const types = typeof ENEMY_TYPES !== "undefined" ? ENEMY_TYPES : window.ENEMY_TYPES || [];
+	const type = types.find((t) => t && t.name === enemyName);
+	if (!type) {
+		if (typeof window.showToast === "function") window.showToast("勝負の相手が 見つからなかったよ");
+		return;
+	}
+	const hp = typeof window.scaleEnemyHp === "function" ? window.scaleEnemyHp(type.baseHp, typeof currentStageNo === "number" ? currentStageNo : null) : type.baseHp;
+	const enemy = {
+		type,
+		hp,
+		maxHp: hp,
+		alive: true,
+		isBoss: false,
+		mesh: null,
+		eventGroupSize: 1,
+		// 2026/12/10 追加(逃走フラグ棚卸し): 返事の勝負はイベント戦なので逃走不可にする
+		// (逃走判定は battleFleeBlocked の isEventBattle)。リタイアは別扱いで使える。
+		isEventBattle: true,
+		atkDebuffMult: 1,
+		atkDebuffTurns: 0,
+		bound: false
+	};
+	const begin = () => {
+		if (typeof actuallyStartBattle === "function") actuallyStartBattle(enemy);
+	};
+	if (typeof window.beginBattleWithLoading === "function") window.beginBattleWithLoading(begin);
+	else begin();
+}
+window.startPairBattle = startPairBattle;
+/* ---------------------------------------------------------
+仲良し2人組のイベント種類と頭上マーカー (2026/12/03 追加 de)
+会話は♪、勝負は！、クイズは？、頼みごとは★、ヒントは◆。
+以前はどの会話も同じ緑の♪だったため、種類で色と文字を変える。
+--------------------------------------------------------- */
+const PAIR_EVENT_MARKERS = {
+	talk: {
+		glyph: "♪",
+		color: "#44dd66"
+	},
+	battle: {
+		glyph: "！",
+		color: "#ff5555"
+	},
+	quiz: {
+		glyph: "？",
+		color: "#ffcc44"
+	},
+	request: {
+		glyph: "★",
+		color: "#ff9933"
+	},
+	hint: {
+		glyph: "◆",
+		color: "#55ccff"
+	}
+};
+/** 仲良し2人組の「見たかどうか」フラグのキー。ペアごと・ステージごとに分ける */
+function getPairFlagKey(stageNo, pairIdx) {
+	return `seenPairReply_${stageNo}_${pairIdx}`;
+}
+/** storyFlags を安全に取る(window.storyFlags が無ければ bare の storyFlags を見る) */
+function getPairStoryFlags() {
+	if (typeof window.storyFlags !== "undefined" && window.storyFlags) return window.storyFlags;
+	if (typeof storyFlags !== "undefined" && storyFlags) return storyFlags;
+	return {};
+}
+/** パーティ全員のHPを割合で回復する(仲良し2人組のごほうび用)。
+* 2026/12/03 修正(第1周QA): 戦闘不能(HP<=0)の仲間は回復しない。
+* 他の回復(healPartyOnEat・回復とくぎ・連携回復)と同じ決まりで、蘇生とくぎでもないのに
+* 蘇生してしまうのを防ぐ。生きている仲間だけ回復する。
+* 2026/12/04 修正(全面点検): 対象が window.party だけだったため、主人公(TRAINER)が
+* 「全員回復」から漏れていた(healPartyOnEat は getAllFighters() で主人公込み)。
+* あわせて、表示更新が存在しない window.updateBattleUI の呼び出しになっていて
+* 実際には何も更新されなかったため、healPartyOnEat と同じ updatePartyPanel() に直した。 */
+function healPartyByPct(pct) {
+	const party = typeof getAllFighters === "function" ? getAllFighters() : window.party || [];
+	party.forEach((f) => {
+		if (f && typeof f.hp === "number" && typeof f.maxHp === "number" && f.hp > 0) {
+			f.hp = Math.min(f.maxHp, f.hp + Math.ceil(f.maxHp * pct));
+		}
+	});
+	if (typeof updatePartyPanel === "function") updatePartyPanel();
+}
+/* ---------------------------------------------------------
+迷宮内モンスター会話: ステージ別スクリプト (2026/11/09 追加)
+spawnStageMonsterDialogues(stageNo, grid, cols, rows) を各ステージ setup 後に呼ぶ。
+startCell({ r, c })は主人公スタート位置(通常 0,0)を除外するために使う。
+--------------------------------------------------------- */
+const MONSTER_DIALOGUES = {
+	1: [{
+		pairA: {
+			name: "チョコドロップ",
+			buildKey: "buildChocoGhost"
+		},
+		pairB: {
+			name: "ドーナツリング",
+			buildKey: "buildDonutRing"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "チョコドロップ",
+				text: "ねえねえ、ケーキの迷宮って、歩くたびに甘い匂いがしない？"
+			},
+			{
+				name: "ドーナツリング",
+				text: "するね。チョコ・おばけ……あ、ごめん、名前が変わったんだよね。ボクの穴からもクリームの匂いが抜けてくよ。"
+			},
+			{
+				name: "チョコドロップ",
+				text: "ぼくなんて、チョコの川のそばで溶けそうになったことあるよ！"
+			},
+			{
+				name: "ドーナツリング",
+				text: "旅人さん、川は流れが強くて泳げないから、橋をかけるんだよ。"
+			}
+		],
+		prompt: "2人に なんて返す？",
+		options: [
+			{
+				tone: "serious",
+				label: "橋の仕掛けを探してみるよ",
+				reaction: [{
+					name: "ドーナツリング",
+					text: "うん、いちごの形の重しがどこかにあるはずだよ。"
+				}, {
+					name: "チョコドロップ",
+					text: "がんばって！ 応援の気持ち、わけてあげる！"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "甘い匂い、するね",
+				reaction: [{
+					name: "チョコドロップ",
+					text: "でしょでしょ！ おなかすいちゃうよね。"
+				}, {
+					name: "ドーナツリング",
+					text: "旅の資金に、コインを少しあげるよ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			},
+			{
+				tone: "funny",
+				label: "穴から匂いが抜けるって便利だね",
+				reaction: [{
+					name: "ドーナツリング",
+					text: "ボクの穴は換気口じゃないよ！？ ……まあ、便利だけど。"
+				}, {
+					name: "チョコドロップ",
+					text: "あはは！ じゃあ、ぼくからはコインだよ！"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "チョコドロップ",
+			text: "やあ！ チョコの川、わたれた？"
+		}, {
+			name: "ドーナツリング",
+			text: "溶けないように気をつけてね。"
+		}]
+	}],
+	2: [{
+		pairA: {
+			name: "大福おばけ",
+			buildKey: "buildDaifukuGhost"
+		},
+		pairB: {
+			name: "たい焼き忍者",
+			buildKey: "buildTaiyakiNinja"
+		},
+		kind: "battle",
+		intro: [
+			{
+				name: "大福おばけ",
+				text: "和菓子の里のあんこは、こしあんのなめらかさが一番だよ！"
+			},
+			{
+				name: "大福おばけ",
+				text: "おまえも こしあん派だよな！"
+			},
+			{
+				name: "たい焼き忍者",
+				text: "いーや、つぶあんだ！"
+			},
+			{
+				name: "たい焼き忍者",
+				text: "ぬっ。つぶあんの粒の存在感こそ、和菓子の心意気でござる。"
+			},
+			{
+				name: "大福おばけ",
+				text: "旅人さん！ どっちが正しいか決めてよ！"
+			},
+			{
+				name: "たい焼き忍者",
+				text: "決着は、言葉か勝負か……おぬしの返事次第でござる。"
+			}
+		],
+		prompt: "あんこ問答に どう答える？",
+		options: [
+			{
+				tone: "serious",
+				label: "こしあんこそ正義だ",
+				reaction: [{
+					name: "たい焼き忍者",
+					text: "なにっ！ つぶあんの誇りにかけて、勝負でござる！"
+				}, {
+					name: "大福おばけ",
+					text: "わーい！ こしあん仲間！ ……って、戦うの！？"
+				}],
+				reward: {
+					kind: "battle",
+					enemyName: "たい焼き忍者"
+				}
+			},
+			{
+				tone: "normal",
+				label: "どっちもおいしいよ",
+				reaction: [
+					{
+						name: "大福おばけ",
+						text: "……そうだね。あんこは、どっちもおいしいんだよ。"
+					},
+					{
+						name: "たい焼き忍者",
+						text: "うむ。和の心とは、争わぬことかもしれぬ。"
+					},
+					{
+						name: "",
+						text: "（ふたりは、あたたかい空気をわけてくれた。）"
+					}
+				],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "funny",
+				label: "つぶあんと混ぜれば最強じゃない？",
+				reaction: [{
+					name: "大福おばけ",
+					text: "ま、混ぜる！？ こしあんのなめらかさが台無しだよ！ 決着だ！"
+				}, {
+					name: "たい焼き忍者",
+					text: "ふっ……面白い発想でござる。さあ、かかってこい。"
+				}],
+				reward: {
+					kind: "battle",
+					enemyName: "大福おばけ"
+				}
+			}
+		],
+		repeat: [{
+			name: "大福おばけ",
+			text: "あんこ問答は休戦中だよ。お茶でもどう？"
+		}, {
+			name: "たい焼き忍者",
+			text: "うむ。次は抹茶の濃さで語り合おう。"
+		}]
+	}],
+	3: [{
+		pairA: {
+			name: "いちごスライム",
+			buildKey: "buildStrawberrySlime"
+		},
+		pairB: {
+			name: "パイナップル鎧武者",
+			buildKey: "buildPineappleWarrior"
+		},
+		kind: "quiz",
+		intro: [
+			{
+				name: "パイナップル鎧武者",
+				text: "旅人よ、果物の問題じゃ。果物には、とったあとに甘くなるものと、そうでないものがある。"
+			},
+			{
+				name: "いちごスライム",
+				text: "えっ、とったあとも甘くなる果物があるの？ ぼく、知らなかったなぁ。"
+			},
+			{
+				name: "パイナップル鎧武者",
+				text: "うむ、追熟というのじゃ。では、真剣に答えてみよ。"
+			}
+		],
+		prompt: "とったあとに甘くならない果物の組み合わせは、どれでしょう？",
+		options: [
+			{
+				tone: "serious",
+				label: "いちごとパイナップル",
+				correct: true,
+				reaction: [{
+					name: "パイナップル鎧武者",
+					text: "正解じゃ！ この二つは、収穫したときの甘さがピークなのじゃ。"
+				}, {
+					name: "いちごスライム",
+					text: "すごい！ 果物のこと、よく知ってるね！"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "メロンとバナナ",
+				reaction: [{
+					name: "パイナップル鎧武者",
+					text: "惜しい。メロンもバナナも、追熟して甘くなるのじゃ。"
+				}, {
+					name: "いちごスライム",
+					text: "でも、考えてくれてありがとう！"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .04
+				}
+			},
+			{
+				tone: "funny",
+				label: "すいかとバナナ",
+				reaction: [{
+					name: "いちごスライム",
+					text: "あはは、半分正解だね！"
+				}, {
+					name: "パイナップル鎧武者",
+					text: "すいかは収穫後も甘さが増えぬが、バナナは追熟するのじゃ。正解は いちごとパイナップルじゃ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .04
+				}
+			}
+		],
+		repeat: [{
+			name: "いちごスライム",
+			text: "果物は、とれたてが一番だね！"
+		}, {
+			name: "パイナップル鎧武者",
+			text: "うむ。鮮度は正義じゃ。"
+		}]
+	}],
+	4: [{
+		pairA: {
+			name: "カニマン",
+			buildKey: "buildCrabMan"
+		},
+		pairB: {
+			name: "ケガ二マン",
+			buildKey: "buildKeganiMan"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "カニマン",
+				text: "橋の上は風が強いね。ハサミで踏ん張らないと飛ばされちゃう。"
+			},
+			{
+				name: "ケガ二マン",
+				text: "毛がにの毛は、風よけにもなるんだぜ。……たぶん。"
+			},
+			{
+				name: "カニマン",
+				text: "旅人さん、橋を渡るときは風の向きを見てね。"
+			}
+		],
+		prompt: "カニたちに なんて返す？",
+		options: [
+			{
+				tone: "serious",
+				label: "風の向き、気をつけるよ",
+				reaction: [{
+					name: "カニマン",
+					text: "うん、突風のあとは少し弱まるから、その間に進むといいよ。"
+				}, {
+					name: "ケガ二マン",
+					text: "無事に渡れるよう、元気をわけてやるぜ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "夕日、きれいだった？",
+				reaction: [{
+					name: "ケガ二マン",
+					text: "ああ、橋から見る夕日は格別だぜ。"
+				}, {
+					name: "カニマン",
+					text: "これ、橋のたもとで拾った野いちごだよ。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 3
+				}
+			},
+			{
+				tone: "funny",
+				label: "ハサミで風を切ってみてよ",
+				reaction: [{
+					name: "カニマン",
+					text: "ちょきちょき……風は切れないよ！？"
+				}, {
+					name: "ケガ二マン",
+					text: "ははは！ 面白い旅人だな。コインをやるぜ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "カニマン",
+			text: "風、今日も強いね。気をつけてね。"
+		}, {
+			name: "ケガ二マン",
+			text: "毛は風よけ。……たぶんな。"
+		}]
+	}],
+	5: [{
+		pairA: {
+			name: "水しぶきの分身",
+			buildKey: "buildWaterEcho"
+		},
+		pairB: null,
+		kind: "hint",
+		intro: [
+			{
+				name: "水しぶきの分身",
+				text: "この神殿の光は、運ぶものだよ。暗い場所ほど、光が大事になる。"
+			},
+			{
+				name: "水しぶきの分身",
+				text: "わたしは水の分身。神殿の水が、人の形を借りているだけだよ。"
+			},
+			{
+				name: "水しぶきの分身",
+				text: "聞きたいことがあれば、どうぞ。"
+			}
+		],
+		prompt: "分身に なんて聞く？",
+		options: [
+			{
+				tone: "serious",
+				label: "この先の進み方を教えて",
+				reaction: [{
+					name: "水しぶきの分身",
+					text: "光を運ぶときは、消える前に次の灯りへ。暗がりで立ち止まらないことだよ。"
+				}, {
+					name: "",
+					text: "（分身の水しぶきが、体を少し癒やしてくれた。）"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "分身って どういうこと？",
+				reaction: [{
+					name: "水しぶきの分身",
+					text: "神殿の水が、人の形を借りているだけ。気にしないで。"
+				}, {
+					name: "水しぶきの分身",
+					text: "これは、神殿のほとりで拾った野いちご。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 2
+				}
+			},
+			{
+				tone: "funny",
+				label: "水しぶき、冷たくない？",
+				reaction: [{
+					name: "水しぶきの分身",
+					text: "ふふ、水に冷たいも温かいもないよ。……たぶん。"
+				}, {
+					name: "水しぶきの分身",
+					text: "面白い旅人には、コインを。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "水しぶきの分身",
+			text: "光を大事にね。暗がりは急がないこと。"
+		}]
+	}],
+	6: [{
+		pairA: {
+			name: "さけにぎり坊や",
+			buildKey: "buildSakeNigiriKid"
+		},
+		pairB: {
+			name: "たこやきボンバー",
+			buildKey: "buildTakoyakiBomber"
+		},
+		kind: "request",
+		intro: [
+			{
+				name: "さけにぎり坊や",
+				text: "たいへん！ ボンバーが興奮すると、たこ焼きが爆発しちゃうんだ！"
+			},
+			{
+				name: "たこやきボンバー",
+				text: "うおお！ 寿司のベルトに乗りたい！ 回りたい！"
+			},
+			{
+				name: "さけにぎり坊や",
+				text: "旅人さん、ボンバーを落ち着かせる方法、ないかな？"
+			}
+		],
+		prompt: "ボンバーに どう声をかける？",
+		options: [
+			{
+				tone: "serious",
+				label: "深呼吸を いっしょにしよう",
+				reaction: [{
+					name: "たこやきボンバー",
+					text: "すーはー……落ち着いてきた！ 爆発しなくてすんだ！"
+				}, {
+					name: "さけにぎり坊や",
+					text: "ありがとう！ お礼に、釣りのえさをあげるよ。"
+				}],
+				reward: {
+					kind: "bait",
+					n: 3
+				}
+			},
+			{
+				tone: "normal",
+				label: "爆発も ボンバーの個性だよ",
+				reaction: [{
+					name: "たこやきボンバー",
+					text: "個性……！ そうか、爆発はボクの個性なんだ！"
+				}, {
+					name: "さけにぎり坊や",
+					text: "でも、周りはびっくりするからね。元気をわけてあげる。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "funny",
+				label: "爆発したら お好み焼きになる？",
+				reaction: [{
+					name: "たこやきボンバー",
+					text: "な、ならないよ！？ ……でも、ちょっと面白いかも！"
+				}, {
+					name: "さけにぎり坊や",
+					text: "笑って落ち着いたみたい。コインをどうぞ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "さけにぎり坊や",
+			text: "ボンバー、今日は落ち着いてるよ。"
+		}, {
+			name: "たこやきボンバー",
+			text: "深呼吸、覚えたぜ！"
+		}]
+	}],
+	7: [{
+		pairA: {
+			name: "ハンバーグ小僧",
+			buildKey: "buildHambaguKid"
+		},
+		pairB: {
+			name: "からあげ番長",
+			buildKey: "buildKaraageBoss"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "からあげ番長",
+				text: "鉄板の上じゃ、からあげの衣が一番うまいんだぜ！"
+			},
+			{
+				name: "ハンバーグ小僧",
+				text: "なにを！ ハンバーグの肉汁こそ、鉄板の主役だよ！"
+			},
+			{
+				name: "からあげ番長",
+				text: "旅人、決めてくれ。どっちがうまい？"
+			}
+		],
+		prompt: "鉄板対決に どう答える？",
+		options: [
+			{
+				tone: "serious",
+				label: "焼き加減次第で どっちも主役だよ",
+				reaction: [{
+					name: "ハンバーグ小僧",
+					text: "……たしかに。焼きすぎたら、どっちも台無しだね。"
+				}, {
+					name: "からあげ番長",
+					text: "いいこと言うじゃねえか。元気をやるぜ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "からあげ！",
+				reaction: [{
+					name: "からあげ番長",
+					text: "へへっ、わかってるじゃねえか！ 野いちごをやるぜ。"
+				}, {
+					name: "ハンバーグ小僧",
+					text: "くやしい……次は肉汁で勝つよ！"
+				}],
+				reward: {
+					kind: "berries",
+					n: 3
+				}
+			},
+			{
+				tone: "funny",
+				label: "鉄板ごと食べたい",
+				reaction: [{
+					name: "ハンバーグ小僧",
+					text: "鉄板は食べ物じゃないよ！？"
+				}, {
+					name: "からあげ番長",
+					text: "ははは！ すげえ食いしん坊だな。木の実をやるぜ。"
+				}],
+				reward: {
+					kind: "nuts",
+					n: 2
+				}
+			}
+		],
+		repeat: [{
+			name: "からあげ番長",
+			text: "鉄板は熱いから、気をつけな。"
+		}, {
+			name: "ハンバーグ小僧",
+			text: "ポップコーンの弾ける音、聞こえる？"
+		}]
+	}],
+	8: [{
+		pairA: {
+			name: "くるくるクロワッサン",
+			buildKey: "buildCroissantSwirl"
+		},
+		pairB: {
+			name: "メロンパンぼうや",
+			buildKey: "buildMelonPanBoy"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "くるくるクロワッサン",
+				text: "パン屋さんの自慢は、このくるくるの層なんだよ！"
+			},
+			{
+				name: "メロンパンぼうや",
+				text: "ぼくの格子模様だって、焼きたての証だよ！"
+			},
+			{
+				name: "くるくるクロワッサン",
+				text: "旅人さん、どっちがかっこいい？"
+			}
+		],
+		prompt: "パン対決に どう答える？",
+		options: [
+			{
+				tone: "serious",
+				label: "層も格子も、焼きたての証だね",
+				reaction: [{
+					name: "メロンパンぼうや",
+					text: "……そうだね。どっちも、焼きたてが一番だよ。"
+				}, {
+					name: "くるくるクロワッサン",
+					text: "ありがとう。焼きたての元気をわけてあげる。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "くるくる！",
+				reaction: [{
+					name: "くるくるクロワッサン",
+					text: "やった！ 層の美しさが伝わった！ 野いちごをどうぞ。"
+				}, {
+					name: "メロンパンぼうや",
+					text: "くやしい……次は格子で勝つよ。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 3
+				}
+			},
+			{
+				tone: "funny",
+				label: "格子模様で迷路ができそう",
+				reaction: [{
+					name: "メロンパンぼうや",
+					text: "ぼくの頭が迷路！？ ……ちょっと面白いかも。"
+				}, {
+					name: "くるくるクロワッサン",
+					text: "あはは！ 木の実をあげるよ。"
+				}],
+				reward: {
+					kind: "nuts",
+					n: 2
+				}
+			}
+		],
+		repeat: [{
+			name: "くるくるクロワッサン",
+			text: "発酵は待つことが大事だよ。"
+		}, {
+			name: "メロンパンぼうや",
+			text: "焼きたての香り、する？"
+		}]
+	}],
+	9: [{
+		pairA: {
+			name: "えびフライ兵士",
+			buildKey: "buildEbiFrySoldier"
+		},
+		pairB: {
+			name: "ぎょうざ忍者",
+			buildKey: "buildGyozaNinja"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "えびフライ兵士",
+				text: "見回り中です！ 闘技場の回廊は、油断するとてきが寄ってきますよ。"
+			},
+			{
+				name: "ぎょうざ忍者",
+				text: "忍びの心得その一。衣は、はがれる前に守るべし。"
+			},
+			{
+				name: "えびフライ兵士",
+				text: "旅人さんも、装備の点検を忘れずに！"
+			}
+		],
+		prompt: "見回りの2人に なんて返す？",
+		options: [
+			{
+				tone: "serious",
+				label: "装備、点検してから進むよ",
+				reaction: [{
+					name: "えびフライ兵士",
+					text: "頼もしい！ その心がけが、勝敗を分けます。"
+				}, {
+					name: "ぎょうざ忍者",
+					text: "忍びも認める姿勢でござる。元気をどうぞ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "がんばってください！",
+				reaction: [{
+					name: "えびフライ兵士",
+					text: "ありがとうございます！ 見回りの合間に拾った野いちごです。"
+				}, {
+					name: "ぎょうざ忍者",
+					text: "応援、しかと受け取ったでござる。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 2
+				}
+			},
+			{
+				tone: "funny",
+				label: "衣、はがれそうになってない？",
+				reaction: [{
+					name: "えびフライ兵士",
+					text: "えっ！？ ……大丈夫です、しっかり付いてます！"
+				}, {
+					name: "ぎょうざ忍者",
+					text: "ふふ。点検の合図、ありがたい。コインをどうぞ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "えびフライ兵士",
+			text: "見回り、異常なしです！"
+		}, {
+			name: "ぎょうざ忍者",
+			text: "忍びは静かに、でござる。"
+		}]
+	}],
+	10: [{
+		pairA: {
+			name: "あんぱん地蔵",
+			buildKey: "buildAnpanJizo"
+		},
+		pairB: null,
+		kind: "hint",
+		intro: [
+			{
+				name: "あんぱん地蔵",
+				text: "試練の祭壇へようこそ。証を集める旅は、焦らず一歩ずつじゃ。"
+			},
+			{
+				name: "あんぱん地蔵",
+				text: "あんこは、詰めすぎても少なすぎてもいかん。試練も同じじゃ。"
+			},
+			{
+				name: "あんぱん地蔵",
+				text: "聞きたいことがあれば、聞いてみるがよい。"
+			}
+		],
+		prompt: "お地蔵さんに なんて聞く？",
+		options: [
+			{
+				tone: "serious",
+				label: "試練の心得を教えて",
+				reaction: [{
+					name: "あんぱん地蔵",
+					text: "試練は、弱点を見極めることが肝じゃ。属性の相性を思い出すのじゃぞ。"
+				}, {
+					name: "",
+					text: "（お地蔵さんのご加護で、少し回復した。）"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "証って 何？",
+				reaction: [{
+					name: "あんぱん地蔵",
+					text: "ボスを倒した証じゃ。集めるほど、旅の記録になる。"
+				}, {
+					name: "あんぱん地蔵",
+					text: "これは、お供えの野いちごじゃ。持っていくがよい。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 3
+				}
+			},
+			{
+				tone: "funny",
+				label: "あんぱん、おいしそうだね",
+				reaction: [{
+					name: "あんぱん地蔵",
+					text: "ほほほ。わしは食べられぬが、気持ちはうれしいのう。"
+				}, {
+					name: "あんぱん地蔵",
+					text: "面白い旅人に、コインを授けよう。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "あんぱん地蔵",
+			text: "焦らず、進むのじゃぞ。"
+		}]
+	}],
+	11: [{
+		pairA: {
+			name: "まぐろ一太刀",
+			buildKey: "buildMaguroIttachi"
+		},
+		pairB: {
+			name: "えびフライ兵士",
+			buildKey: "buildEbiFrySoldier"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "まぐろ一太刀",
+				text: "暗がりでは、灯りが命だ。消えゆく前に、次の灯りへ移るんだ。"
+			},
+			{
+				name: "えびフライ兵士",
+				text: "腹ごしらえも大事です！ おなかが減ると、判断が鈍ります！"
+			},
+			{
+				name: "まぐろ一太刀",
+				text: "旅人、暗い道の心得はあるか？"
+			}
+		],
+		prompt: "暗がりの2人に なんて返す？",
+		options: [
+			{
+				tone: "serious",
+				label: "灯りを絶やさず進むよ",
+				reaction: [{
+					name: "まぐろ一太刀",
+					text: "その通りだ。灯りの間隔を覚えておくといい。"
+				}, {
+					name: "えびフライ兵士",
+					text: "元気をわけてあげます！"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "腹ごしらえ、大事だよね",
+				reaction: [{
+					name: "えびフライ兵士",
+					text: "そうです！ これは見回りで拾った野いちごです。"
+				}, {
+					name: "まぐろ一太刀",
+					text: "うむ。胃袋の管理も、戦いのうちだ。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 3
+				}
+			},
+			{
+				tone: "funny",
+				label: "一太刀で暗闇を切れる？",
+				reaction: [{
+					name: "まぐろ一太刀",
+					text: "暗闇は切れん。……切れたら便利なんだがな。"
+				}, {
+					name: "えびフライ兵士",
+					text: "ははは！ コインをどうぞ！"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "まぐろ一太刀",
+			text: "灯りを大事にな。"
+		}, {
+			name: "えびフライ兵士",
+			text: "腹ごしらえも忘れずに！"
+		}]
+	}],
+	12: [{
+		pairA: {
+			name: "ぶどう妖精トリオ",
+			buildKey: "buildGrapeFairyTrio"
+		},
+		pairB: {
+			name: "抹茶ロール",
+			buildKey: "buildMatchaRoll"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "ぶどう妖精トリオ",
+				text: "森の奥は、松明の順番が鍵だよ。灯す順番を間違えると開かないの。"
+			},
+			{
+				name: "抹茶ロール",
+				text: "お茶の香りがする方へ進むと、迷いにくいですよ。"
+			},
+			{
+				name: "ぶどう妖精トリオ",
+				text: "旅人さん、森は慣れた？"
+			}
+		],
+		prompt: "森の2人に なんて返す？",
+		options: [
+			{
+				tone: "serious",
+				label: "松明の順番、覚えておくよ",
+				reaction: [{
+					name: "ぶどう妖精トリオ",
+					text: "うん、東・南・西・北の順だよ。覚えておいてね。"
+				}, {
+					name: "抹茶ロール",
+					text: "お茶の元気を、どうぞ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "森の案内を お願い！",
+				reaction: [{
+					name: "抹茶ロール",
+					text: "香りの強い道が、奥への近道ですよ。"
+				}, {
+					name: "ぶどう妖精トリオ",
+					text: "これは、森で拾った釣りのえさだよ。"
+				}],
+				reward: {
+					kind: "bait",
+					n: 2
+				}
+			},
+			{
+				tone: "funny",
+				label: "ぶどう、3つ子なの？",
+				reaction: [{
+					name: "ぶどう妖精トリオ",
+					text: "そうだよ！ 3人で1房なの！"
+				}, {
+					name: "抹茶ロール",
+					text: "ふふ。面白い旅人さんには、コインを。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "ぶどう妖精トリオ",
+			text: "森の香り、わかるようになった？"
+		}, {
+			name: "抹茶ロール",
+			text: "お茶で一息、どうぞ。"
+		}]
+	}],
+	13: [{
+		pairA: {
+			name: "いちごタルト姫",
+			buildKey: "buildTartPrincess"
+		},
+		pairB: {
+			name: "プレッツェルの騎士",
+			buildKey: "buildPretzelKnight"
+		},
+		kind: "request",
+		intro: [
+			{
+				name: "いちごタルト姫",
+				text: "この村には、スイートポテトさんの思い出が眠っているのです。"
+			},
+			{
+				name: "プレッツェルの騎士",
+				text: "思い出の品を見つけたら、そっと扱ってほしいのだ。"
+			},
+			{
+				name: "いちごタルト姫",
+				text: "旅人さん、お願いできますか？"
+			}
+		],
+		prompt: "2人の頼みに どう答える？",
+		options: [
+			{
+				tone: "serious",
+				label: "見つけたら、そっと扱うよ",
+				reaction: [{
+					name: "いちごタルト姫",
+					text: "ありがとうございます。思い出は、丁寧に扱うものですから。"
+				}, {
+					name: "プレッツェルの騎士",
+					text: "騎士として礼を言う。元気をどうぞ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "思い出の品って どんなの？",
+				reaction: [{
+					name: "プレッツェルの騎士",
+					text: "焼きいもの香りがする場所に、欠片が眠っているのだ。"
+				}, {
+					name: "いちごタルト姫",
+					text: "これは、村で摘んだ野いちごです。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 3
+				}
+			},
+			{
+				tone: "funny",
+				label: "騎士の鎧、しょっぱそうだね",
+				reaction: [{
+					name: "プレッツェルの騎士",
+					text: "プレッツェルは塩が命なのだ！ ……褒め言葉として受け取る。"
+				}, {
+					name: "いちごタルト姫",
+					text: "ふふ。コインをどうぞ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "いちごタルト姫",
+			text: "思い出の欠片、見つかりましたか？"
+		}, {
+			name: "プレッツェルの騎士",
+			text: "村の平和は、我らが守るのだ。"
+		}]
+	}],
+	14: [{
+		pairA: {
+			name: "いちごかき氷の精",
+			buildKey: "buildIceStrawberrySpirit"
+		},
+		pairB: {
+			name: "ソフトクリームスライム",
+			buildKey: "buildSoftServeSlime"
+		},
+		kind: "quiz",
+		intro: [
+			{
+				name: "いちごかき氷の精",
+				text: "氷の宮殿の問題だよ。冷たい食べ物の安全についてだよ。"
+			},
+			{
+				name: "ソフトクリームスライム",
+				text: "ぼくたち、溶けたらどうなるか知ってる？"
+			},
+			{
+				name: "いちごかき氷の精",
+				text: "真剣に答えてね。"
+			}
+		],
+		prompt: "ソフトクリームが常温で溶けてしまったら、どうするのが安全でしょう？",
+		options: [
+			{
+				tone: "serious",
+				label: "食べない",
+				correct: true,
+				reaction: [{
+					name: "いちごかき氷の精",
+					text: "正解！ 溶けたソフトクリームは、菌が増えて危険なんだよ。"
+				}, {
+					name: "ソフトクリームスライム",
+					text: "ぼくたちも、溶けたら休むのが一番だね。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "凍らせ直して食べる",
+				reaction: [{
+					name: "いちごかき氷の精",
+					text: "惜しい。凍らせ直しても、増えた菌は減らないんだよ。"
+				}, {
+					name: "ソフトクリームスライム",
+					text: "でも、考えてくれてありがとう。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .04
+				}
+			},
+			{
+				tone: "funny",
+				label: "溶けた部分だけ捨てて食べる",
+				reaction: [{
+					name: "ソフトクリームスライム",
+					text: "ぼくの溶けたところだけ捨てても、だめなんだってー！"
+				}, {
+					name: "いちごかき氷の精",
+					text: "あはは。菌は全体に広がるから、それでも危険なんだよ。正解は「食べない」だよ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .04
+				}
+			}
+		],
+		repeat: [{
+			name: "いちごかき氷の精",
+			text: "冷たいものは、冷たいうちにね。"
+		}, {
+			name: "ソフトクリームスライム",
+			text: "ぼくは溶けないように、陰で休むよ。"
+		}]
+	}],
+	15: [{
+		pairA: {
+			name: "干し柿ゴーレム",
+			buildKey: "buildDriedPersimmonGolem"
+		},
+		pairB: {
+			name: "するめん",
+			buildKey: "buildSurumen"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "干し柿ゴーレム",
+				text: "砂漠では、干すことで長持ちする。わしは100年干されておる。"
+			},
+			{
+				name: "するめん",
+				text: "するめも同じだよ。噛むほど味が出るのが、干物の良さだね。"
+			},
+			{
+				name: "干し柿ゴーレム",
+				text: "旅人よ、保存の知恵はあるか？"
+			}
+		],
+		prompt: "干物の2人に なんて返す？",
+		options: [
+			{
+				tone: "serious",
+				label: "保存の知恵、覚えておくよ",
+				reaction: [{
+					name: "干し柿ゴーレム",
+					text: "うむ。水分を抜けば、菌は増えにくい。覚えておくのじゃ。"
+				}, {
+					name: "するめん",
+					text: "長持ちの元気を、どうぞ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "干し柿って おいしいの？",
+				reaction: [{
+					name: "干し柿ゴーレム",
+					text: "甘さが凝縮しておるぞ。"
+				}, {
+					name: "するめん",
+					text: "これは、砂漠で拾った木の実だよ。"
+				}],
+				reward: {
+					kind: "nuts",
+					n: 2
+				}
+			},
+			{
+				tone: "funny",
+				label: "100年も干されて、暇じゃない？",
+				reaction: [{
+					name: "干し柿ゴーレム",
+					text: "暇ではない。干されることが、わしの仕事じゃ。"
+				}, {
+					name: "するめん",
+					text: "あはは！ 面白い旅人にはコインだよ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "干し柿ゴーレム",
+			text: "干すことは、待つことじゃ。"
+		}, {
+			name: "するめん",
+			text: "噛むほど味が出るよ。"
+		}]
+	}],
+	16: [{
+		pairA: {
+			name: "杏仁豆腐の精",
+			buildKey: "buildAlmondTofuSprite"
+		},
+		pairB: {
+			name: "小籠包ボム",
+			buildKey: "buildXiaolongbaoBomb"
+		},
+		kind: "request",
+		intro: [
+			{
+				name: "杏仁豆腐の精",
+				text: "ボムが緊張すると、中のスープが吹き出しちゃうの。"
+			},
+			{
+				name: "小籠包ボム",
+				text: "ど、ドキドキする……龍のひげ飴の谷は、高いところが多いんだ！"
+			},
+			{
+				name: "杏仁豆腐の精",
+				text: "旅人さん、ボムを落ち着かせる手伝いをしてくれる？"
+			}
+		],
+		prompt: "ボムに どう声をかける？",
+		options: [
+			{
+				tone: "serious",
+				label: "深呼吸を いっしょにしよう",
+				reaction: [{
+					name: "小籠包ボム",
+					text: "すーはー……落ち着いてきた。ありがとう！"
+				}, {
+					name: "杏仁豆腐の精",
+					text: "杏仁の甘い香りで、元気をどうぞ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "杏仁豆腐の香りを かいでみて",
+				reaction: [{
+					name: "小籠包ボム",
+					text: "あまい香り……ちょっと落ち着いたかも。"
+				}, {
+					name: "杏仁豆腐の精",
+					text: "これは、谷で拾った木の実よ。"
+				}],
+				reward: {
+					kind: "nuts",
+					n: 2
+				}
+			},
+			{
+				tone: "funny",
+				label: "ドキドキも 個性だよ",
+				reaction: [{
+					name: "小籠包ボム",
+					text: "個性……！ スープが跳ねるのも個性かな！"
+				}, {
+					name: "杏仁豆腐の精",
+					text: "ふふ。笑って落ち着いたみたい。コインをどうぞ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "杏仁豆腐の精",
+			text: "ボム、今日は落ち着いてるわ。"
+		}, {
+			name: "小籠包ボム",
+			text: "深呼吸、覚えたよ！"
+		}]
+	}],
+	101: [{
+		pairA: {
+			name: "カビパン海賊",
+			buildKey: "buildMoldyBreadPirate"
+		},
+		pairB: {
+			name: "カビみかん砲手",
+			buildKey: "buildMoldyMandarinGunner"
+		},
+		kind: "talk",
+		intro: [
+			{
+				name: "カビパン海賊",
+				text: "難破船の宝は、期限切れの山に眠ってるって話だぜ。"
+			},
+			{
+				name: "カビみかん砲手",
+				text: "カビはこわいけど、宝は宝だよな。"
+			},
+			{
+				name: "カビパン海賊",
+				text: "旅人、宝探しの心得はあるかい？"
+			}
+		],
+		prompt: "海賊たちに なんて返す？",
+		options: [
+			{
+				tone: "serious",
+				label: "期限切れは、食べないことだね",
+				reaction: [{
+					name: "カビパン海賊",
+					text: "その通りだ。宝は見るもの、期限切れは食べるな、だぜ。"
+				}, {
+					name: "カビみかん砲手",
+					text: "元気をやるよ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "宝の場所、教えてくれる？",
+				reaction: [{
+					name: "カビみかん砲手",
+					text: "船の奥、期限切れの箱の裏だよ。"
+				}, {
+					name: "カビパン海賊",
+					text: "これは、船で拾った釣りのえさだ。"
+				}],
+				reward: {
+					kind: "bait",
+					n: 2
+				}
+			},
+			{
+				tone: "funny",
+				label: "船長に 会わせてよ",
+				reaction: [{
+					name: "カビパン海賊",
+					text: "船長はカビカビ船長だぜ？ 会ったら大変だぞ。"
+				}, {
+					name: "カビみかん砲手",
+					text: "ははは！ コインをやるよ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "カビパン海賊",
+			text: "宝探しは、慎重にな。"
+		}, {
+			name: "カビみかん砲手",
+			text: "カビには気をつけて。"
+		}]
+	}],
+	102: [{
+		pairA: {
+			name: "期限切れ缶づめ兵",
+			buildKey: "buildExpiredCanSoldier"
+		},
+		pairB: {
+			name: "期限切れおべんとう兵",
+			buildKey: "buildExpiredBentoSoldier"
+		},
+		kind: "quiz",
+		intro: [
+			{
+				name: "期限切れ缶づめ兵",
+				text: "期限の問題だ。缶づめの賞味期限について、知っているか？"
+			},
+			{
+				name: "期限切れおべんとう兵",
+				text: "消費期限と賞味期限は、意味が違うんだよ。"
+			},
+			{
+				name: "期限切れ缶づめ兵",
+				text: "真剣に答えてみろ。"
+			}
+		],
+		prompt: "缶づめの賞味期限は、何の目安でしょう？",
+		options: [
+			{
+				tone: "serious",
+				label: "おいしさの目安",
+				correct: true,
+				reaction: [{
+					name: "期限切れ缶づめ兵",
+					text: "正解だ。賞味期限はおいしさの目安で、安全の期限とは別だ。"
+				}, {
+					name: "期限切れおべんとう兵",
+					text: "消費期限は安全の期限。区別が大事だね。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "安全に食べられる期限",
+				reaction: [{
+					name: "期限切れおべんとう兵",
+					text: "それは消費期限の説明だよ。惜しいね。"
+				}, {
+					name: "期限切れ缶づめ兵",
+					text: "賞味期限は、おいしさの目安だ。覚えておけ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .04
+				}
+			},
+			{
+				tone: "funny",
+				label: "期限切れでも元気な期限",
+				reaction: [{
+					name: "期限切れ缶づめ兵",
+					text: "ふっ……ぼくたちは期限切れだが、元気だぞ。"
+				}, {
+					name: "期限切れおべんとう兵",
+					text: "正解は「おいしさの目安」だよ。"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .04
+				}
+			}
+		],
+		repeat: [{
+			name: "期限切れ缶づめ兵",
+			text: "期限の区別、大事だぞ。"
+		}, {
+			name: "期限切れおべんとう兵",
+			text: "消費期限は守ってね。"
+		}]
+	}],
+	104: [{
+		pairA: {
+			name: "海の精霊",
+			buildKey: "buildSeaSpirit"
+		},
+		pairB: {
+			name: "まぐろ一太刀",
+			buildKey: "buildMaguroIttachi"
+		},
+		kind: "hint",
+		intro: [
+			{
+				name: "海の精霊",
+				text: "うに大王の城は、海の流れに守られています。"
+			},
+			{
+				name: "まぐろ一太刀",
+				text: "流れに逆らわず、進む道を見極めるんだ。"
+			},
+			{
+				name: "海の精霊",
+				text: "聞きたいことがあれば、どうぞ。"
+			}
+		],
+		prompt: "2人に なんて聞く？",
+		options: [
+			{
+				tone: "serious",
+				label: "うに大王の攻略を教えて",
+				reaction: [{
+					name: "海の精霊",
+					text: "うに大王は、トゲを広げたあとに隙ができます。その時を狙ってください。"
+				}, {
+					name: "",
+					text: "（海の精霊の加護で、少し回復した。）"
+				}],
+				reward: {
+					kind: "hp",
+					pct: .12
+				}
+			},
+			{
+				tone: "normal",
+				label: "海の流れって 何？",
+				reaction: [{
+					name: "まぐろ一太刀",
+					text: "城の周りの潮の流れだ。逆らうと押し戻される。"
+				}, {
+					name: "海の精霊",
+					text: "これは、海辺で摘んだ野いちごです。"
+				}],
+				reward: {
+					kind: "berries",
+					n: 3
+				}
+			},
+			{
+				tone: "funny",
+				label: "海の精霊って きれいだね",
+				reaction: [{
+					name: "海の精霊",
+					text: "あら、ありがとうございます。"
+				}, {
+					name: "まぐろ一太刀",
+					text: "ふっ。面白い旅人には、コインだ。"
+				}],
+				reward: {
+					kind: "coins",
+					min: 50,
+					max: 100
+				}
+			}
+		],
+		repeat: [{
+			name: "海の精霊",
+			text: "海の流れに、気をつけてくださいね。"
+		}, {
+			name: "まぐろ一太刀",
+			text: "隙を狙うんだ。"
+		}]
+	}]
+};
+window.MONSTER_DIALOGUES = MONSTER_DIALOGUES;
+/** 指定ステージのモンスター会話NPCを迷路内に配置する。
+*  各ステージの setup 末尾から呼び出す。
+*  usedCells: すでに使用済みのセルキー Set<string> (スタート・ボスゲートなど) */
+/** 2026/12/04 追加(全面点検): そのフロアで既に置かれた宝箱・隠し要素・回廊入口のセル。
+* NPC配置の呼び出し側が渡す usedCells にはこれらが含まれていないため、除外しないと
+* 同じセルに重なって置かれることがあった。ワールド座標からセルへ戻して返す。 */
+function placedObjectCells(cols, rows, cellConst) {
+	const cells = new Set();
+	const add = (x, z) => {
+		const c = Math.round(x / cellConst + (cols - 1) / 2);
+		const r = Math.round(z / cellConst + (rows - 1) / 2);
+		if (r >= 0 && r < rows && c >= 0 && c < cols) cells.add(`${r},${c}`);
+	};
+	if (typeof chests !== "undefined") for (const ch of chests) {
+		if (ch.mesh && ch.mesh.position) add(ch.mesh.position.x, ch.mesh.position.z);
+	}
+	if (typeof stageSecrets !== "undefined") for (const s of stageSecrets) add(s.x, s.z);
+	if (typeof corridorEntrances !== "undefined") for (const ce of corridorEntrances) {
+		if (ce.mesh && ce.mesh.position) add(ce.mesh.position.x, ce.mesh.position.z);
+	}
+	return cells;
+}
+function spawnStageMonsterDialogues(stageNo, grid, cols, rows, usedCells) {
+	const defs = MONSTER_DIALOGUES[stageNo];
+	if (!defs || !defs.length) return;
+	if (!grid) return;
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	// 2026/12/09 変更(Phase 0): 配置台帳があるフロアでは台帳からセルを確保する
+	// 2026/12/09 変更(イベント刷新): ペア同士と重要物から距離3以上あけ、本線から
+	// 1セル以上外れた行き止まり寄りに置く(通路の要所で窮屈にならないように)。
+	if (typeof currentPlacementLedger !== "undefined" && currentPlacementLedger) {
+		defs.forEach((def, i) => {
+			const spot = currentPlacementLedger.pick("dialogue", {
+				preferDeadEnd: true,
+				minOffPath: 1,
+				bandMin: .1,
+				minSeparation: 3,
+				minDistFromStart: 2
+			});
+			if (!spot) return;
+			if (usedCells) usedCells.add(`${spot.r},${spot.c}`);
+			const wx = (spot.c - (cols - 1) / 2) * cellConst;
+			const wz = (spot.r - (rows - 1) / 2) * cellConst;
+			spawnFriendlyPairAt(stageNo, i, wx, wz);
+		});
+		return;
+	}
+	const used = usedCells ? new Set(usedCells) : new Set();
+	// 2026/12/04 修正(全面点検): 宝箱・隠し要素・回廊入口のセルも除外する
+	for (const key of placedObjectCells(cols, rows, cellConst)) used.add(key);
+	// 行き止まり(3方向が壁)のセルを探す
+	const deadEnds = [];
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (used.has(`${r},${c}`)) continue;
+			const cell = grid[r][c];
+			const wallCount = [
+				"N",
+				"S",
+				"E",
+				"W"
+			].filter((d) => cell.walls[d]).length;
+			if (wallCount >= 3) deadEnds.push({
+				r,
+				c
+			});
+		}
+	}
+	// 行き止まりが少ない場合は通常セルも候補にする
+	const candidates = deadEnds.length >= defs.length ? deadEnds : (() => {
+		const all = [];
+		for (let r = 1; r < rows; r++) for (let c = 1; c < cols; c++) {
+			if (!used.has(`${r},${c}`)) all.push({
+				r,
+				c
+			});
+		}
+		return all;
+	})();
+	// ランダムに選ぶ(seededRandが使える環境ではシード内なので決定論的)
+	const shuffled = [...candidates].sort(() => Math.random() - .5);
+	// 2026/12/09 変更(イベント刷新): ペア同士はチェビシェフ距離3以上あける。
+	// 候補が足りない場合は距離2まで緩める(置けないよりは置く)。
+	const chosenSpots = [];
+	const pickSpot = () => {
+		for (const minSep of [
+			3,
+			2,
+			1
+		]) {
+			const found = shuffled.find((s) => !used.has(`${s.r},${s.c}`) && chosenSpots.every((p) => Math.max(Math.abs(p.r - s.r), Math.abs(p.c - s.c)) >= minSep));
+			if (found) return found;
+		}
+		return undefined;
+	};
+	defs.forEach((def, i) => {
+		const spot = pickSpot();
+		if (!spot) return;
+		chosenSpots.push(spot);
+		const key = `${spot.r},${spot.c}`;
+		if (used.has(key)) return;
+		used.add(key);
+		// 2026/12/04 修正(全面点検): 選んだセルを呼び出し側にも書き戻す(トレーナー配置と同じ)。
+		// これが無いと、会話NPCのあとに置かれるトレーナーが同じセルに重なることがあった。
+		if (usedCells) usedCells.add(key);
+		const wx = (spot.c - (cols - 1) / 2) * cellConst;
+		const wz = (spot.r - (rows - 1) / 2) * cellConst;
+		spawnFriendlyPairAt(stageNo, i, wx, wz);
+	});
+}
+window.spawnStageMonsterDialogues = spawnStageMonsterDialogues;
+/* ---------------------------------------------------------
+迷宮のトレーナーNPC (2026/12/03 追加 df: 第11弾)
+ポケモンのトレーナー戦のように、迷宮の中に立っているトレーナーNPC。
+プレイヤーが視界(正面の扇形・壁越しは見えない)に入ると「！」が出て、
+トレーナーが振り向いて勝負をしかけてくる。話しかけても勝負できる。
+・配置: グリッド迷路のステージ(2・3・5・6・7・8 は1階につき1人、
+14・15・16・101・102・104 は1人)。行き止まりに置く(仲良し2人組と同じ)。
+ステージ1はチュートリアルなので置かない。ステージ4はグリッド迷路でない、
+ステージ9〜13は手作りレイアウトのため、置く場所は今後の課題。
+・出す敵: そのステージの STAGE_MOB_TYPE_IDX のプールから先頭順に
+partySize 体(ステージ2は1体、ほかは1階2体・2階3体、後半・イベントは2〜3体)。
+トレーナーのモンスターは捕獲できない(ポケモンと同じ決まり)。
+・報酬: 初勝利だけ賞金(コイン 100 + ステージ×50)と野いちご2こ。
+通常の戦闘報酬(経験値・コイン)はどの勝利でももらえる。
+・再戦: 敗北・逃走してもフラグは立たないので何度でも挑める。
+一度勝ったトレーナーには、話しかければいつでも再戦できる(賞金は初回だけ)。
+視界に入ったときの自動勝負は初回だけ(再戦は話しかける形)。
+・勝利フラグは storyFlags に残す(defeatedTrainer_<stage>_<floor>)。
+新しいセーブ項目は要らない(旧セーブでも未設定→未勝利として扱う)。
+--------------------------------------------------------- */
+const TRAINER_VISION_RANGE = 6.5;
+const TRAINER_VISION_ANGLE_COS = Math.cos(Math.PI * .34);
+const TRAINER_CHALLENGE_DELAY_MS = 700;
+const MAZE_TRAINER_DEFS = {
+	"2_1": {
+		name: "ミキ",
+		gender: "girl",
+		palette: "green",
+		partySize: 1,
+		challenge: [{
+			name: "トレーナーのミキ",
+			text: "あっ、旅の人だ！ わたしと 勝負して！"
+		}, {
+			name: "トレーナーのミキ",
+			text: "わたしの 大福おばけ、見てってよ！"
+		}],
+		win: [
+			{
+				name: "トレーナーのミキ",
+				text: "つ、強い……わたしの負けだよ"
+			},
+			{
+				name: "トレーナーのミキ",
+				text: "勝負してくれて ありがとう！ これ、賞金だよ"
+			},
+			(
+			// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+			{
+				choiceTitle: "トレーナーのミキへの へんじ",
+				choicePrompt: "なんて返事する？",
+				choice: [
+					{
+						label: "いい勝負だった！",
+						tone: "serious",
+						lines: [{
+							name: "あなた",
+							text: "いい勝負だった！"
+						}, {
+							name: "トレーナーのミキ",
+							text: "えへへ、ありがとう！ わたしも楽しかったよ！"
+						}]
+					},
+					{
+						label: "ありがとう！",
+						tone: "normal",
+						lines: [{
+							name: "あなた",
+							text: "勝負してくれてありがとう！"
+						}, {
+							name: "トレーナーのミキ",
+							text: "こちらこそ！ また勝負しようね！"
+						}]
+					},
+					{
+						label: "大福おばけ、かわいかった",
+						tone: "funny",
+						lines: [{
+							name: "あなた",
+							text: "大福おばけ、かわいかった。"
+						}, {
+							name: "トレーナーのミキ",
+							text: "でしょでしょ！ わたしの自慢の子なんだ！"
+						}]
+					}
+				]
+			})
+		],
+		rematch: [{
+			name: "トレーナーのミキ",
+			text: "もういっかい 勝負しようよ！"
+		}]
+	},
+	"2_2": {
+		name: "ジンタ",
+		gender: "boy",
+		palette: "red",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのジンタ",
+			text: "ここは 2かいだよ。ここまで来たなら、もう一人前だね"
+		}, {
+			name: "トレーナーのジンタ",
+			text: "さあ、勝負だ！"
+		}],
+		win: [
+			{
+				name: "トレーナーのジンタ",
+				text: "やるねえ！ おれの負けだ"
+			},
+			{
+				name: "トレーナーのジンタ",
+				text: "賞金だ。先へ進んでいいぜ"
+			},
+			(
+			// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+			{
+				choiceTitle: "トレーナーのジンタへの へんじ",
+				choicePrompt: "なんて返事する？",
+				choice: [
+					{
+						label: "先へ進むよ。ありがとう！",
+						tone: "serious",
+						lines: [{
+							name: "あなた",
+							text: "先へ進むよ。ありがとう！"
+						}, {
+							name: "トレーナーのジンタ",
+							text: "おう！ 奥でも負けんなよ！"
+						}]
+					},
+					{
+						label: "ありがとう！",
+						tone: "normal",
+						lines: [{
+							name: "あなた",
+							text: "ありがとう！"
+						}, {
+							name: "トレーナーのジンタ",
+							text: "へへっ、礼には及ばねえよ。"
+						}]
+					},
+					{
+						label: "賞金でおやつ買うね",
+						tone: "funny",
+						lines: [{
+							name: "あなた",
+							text: "賞金でおやつ買うね。"
+						}, {
+							name: "トレーナーのジンタ",
+							text: "ははっ！ いい使い道だな！"
+						}]
+					}
+				]
+			})
+		],
+		rematch: [{
+			name: "トレーナーのジンタ",
+			text: "もういちど やろうぜ！"
+		}]
+	},
+	"3_1": {
+		name: "ケン",
+		gender: "boy",
+		palette: "red",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのケン",
+			text: "おっ、迷子の 旅人か？"
+		}, {
+			name: "トレーナーのケン",
+			text: "この先は 危険だぞ。まずは おれと 勝負だ！"
+		}],
+		win: [{
+			name: "トレーナーのケン",
+			text: "参った……先へ進んでいいぜ"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのケンへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "この先も気をつけて進むよ",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "この先も気をつけて進むよ。"
+					}, {
+						name: "トレーナーのケン",
+						text: "おう。危険な場所だから、油断するなよ。"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのケン",
+						text: "礼には及ばねえ。いい勝負だった。"
+					}]
+				},
+				{
+					label: "迷子じゃないよ",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "迷子じゃないよ。"
+					}, {
+						name: "トレーナーのケン",
+						text: "ははっ、そりゃ悪かった！ しっかりした旅人だな。"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのケン",
+			text: "また 勝負しようぜ！"
+		}]
+	},
+	"3_2": {
+		name: "ユイ",
+		gender: "girl",
+		palette: "purple",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのユイ",
+			text: "2かいまで 来るなんて すごいね！"
+		}, {
+			name: "トレーナーのユイ",
+			text: "でも わたしは 手加減しないよ"
+		}],
+		win: [{
+			name: "トレーナーのユイ",
+			text: "す、すごい……わたしの 3匹を たおすなんて"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのユイへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "3匹とも強かった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "3匹とも強かった！"
+					}, {
+						name: "トレーナーのユイ",
+						text: "えへへ……ありがとう。次はもっと強くなるからね！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのユイ",
+						text: "こちらこそ！ また勝負しようね。"
+					}]
+				},
+				{
+					label: "手加減してくれた？",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "手加減してくれた？"
+					}, {
+						name: "トレーナーのユイ",
+						text: "してないよ！ ……たぶん。"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのユイ",
+			text: "次こそ 勝つからね！"
+		}]
+	},
+	"5_1": {
+		name: "タク",
+		gender: "boy",
+		palette: "blue",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのタク",
+			text: "水の迷宮で 修行中だ！"
+		}, {
+			name: "トレーナーのタク",
+			text: "勝負して 強くなろうぜ！"
+		}],
+		win: [{
+			name: "トレーナーのタク",
+			text: "つよかった……修行の 成果を 見せてもらったよ"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのタクへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "修行、頑張って！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "修行、頑張って！"
+					}, {
+						name: "トレーナーのタク",
+						text: "おう！ 次は成果を見せてやるぜ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのタク",
+						text: "こちらこそ！ いい修行になったよ。"
+					}]
+				},
+				{
+					label: "水、冷たそうだね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "水、冷たそうだね。"
+					}, {
+						name: "トレーナーのタク",
+						text: "ははっ、修行の水は冷たいくらいがちょうどいいんだ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのタク",
+			text: "また 修行の 成果を 見せ合おう！"
+		}]
+	},
+	"5_2": {
+		name: "サキ",
+		gender: "girl",
+		palette: "green",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのサキ",
+			text: "しぶきが 気持ちいいね"
+		}, {
+			name: "トレーナーのサキ",
+			text: "勝負の あとは すっきりするよ。さあ、行くよ！"
+		}],
+		win: [{
+			name: "トレーナーのサキ",
+			text: "負けちゃった……でも 気持ちよかった！"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのサキへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "すっきりした！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "すっきりした！"
+					}, {
+						name: "トレーナーのサキ",
+						text: "でしょでしょ！ 勝負のあとは気持ちいいよね！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのサキ",
+						text: "こちらこそ！ また勝負しよう！"
+					}]
+				},
+				{
+					label: "しぶき、気持ちよかった",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "しぶき、気持ちよかった。"
+					}, {
+						name: "トレーナーのサキ",
+						text: "えへへ、水の迷宮の特権だよ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのサキ",
+			text: "もういちど 勝負しよう！"
+		}]
+	},
+	"6_1": {
+		name: "リュウ",
+		gender: "boy",
+		palette: "red",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのリュウ",
+			text: "海の においが するだろ？"
+		}, {
+			name: "トレーナーのリュウ",
+			text: "おれの 仲間たちは 海で 鍛えたんだ！"
+		}],
+		win: [{
+			name: "トレーナーのリュウ",
+			text: "ぐっ……海より 深い 実力だな"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのリュウへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "海で鍛えた仲間、強かった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "海で鍛えた仲間、強かった！"
+					}, {
+						name: "トレーナーのリュウ",
+						text: "へっ、認めてくれるか。次はもっと深く鍛えてくるぜ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのリュウ",
+						text: "おう！ いい勝負だった！"
+					}]
+				},
+				{
+					label: "海のにおい、するね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "海のにおい、するね。"
+					}, {
+						name: "トレーナーのリュウ",
+						text: "ははっ、潮風は最高のスパイスだ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのリュウ",
+			text: "リベンジだ！ もういちど！"
+		}]
+	},
+	"6_2": {
+		name: "ナナ",
+		gender: "girl",
+		palette: "purple",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのナナ",
+			text: "潮の 満ち引きみたいに、勝負も 流れがあるの"
+		}, {
+			name: "トレーナーのナナ",
+			text: "わたしの 流れに のれるかな？"
+		}],
+		win: [{
+			name: "トレーナーのナナ",
+			text: "流れが 変わった……あなたの 勝ちよ"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのナナへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "流れにのれたかな？",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "流れにのれたかな？"
+					}, {
+						name: "トレーナーのナナ",
+						text: "ええ、見事に。次は私が流れを変えるわ。"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのナナ",
+						text: "こちらこそ。いい勝負だったわ。"
+					}]
+				},
+				{
+					label: "潮の流れ、読めなかった",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "潮の流れ、読めなかった。"
+					}, {
+						name: "トレーナーのナナ",
+						text: "ふふ、流れは読むものじゃなく、感じるものよ。"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのナナ",
+			text: "次は 流れを 変えてみせるわ"
+		}]
+	},
+	"7_1": {
+		name: "ジン",
+		gender: "boy",
+		palette: "green",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのジン",
+			text: "暑い 迷宮で 鍛えてるんだ"
+		}, {
+			name: "トレーナーのジン",
+			text: "汗をかいたあとの 勝負は 最高だぜ！"
+		}],
+		win: [{
+			name: "トレーナーのジン",
+			text: "あっちい……おれの 負けだ"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのジンへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "熱い勝負だった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "熱い勝負だった！"
+					}, {
+						name: "トレーナーのジン",
+						text: "おう！ 汗をかいた勝負は最高だぜ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのジン",
+						text: "こちらこそ！ また汗をかきに来いよ！"
+					}]
+				},
+				{
+					label: "暑いね……",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "暑いね……。"
+					}, {
+						name: "トレーナーのジン",
+						text: "ははっ、暑さは修行の友だぜ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのジン",
+			text: "汗を かきに 来たか？ 勝負だ！"
+		}]
+	},
+	"7_2": {
+		name: "アヤ",
+		gender: "girl",
+		palette: "blue",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのアヤ",
+			text: "炎の 迷宮は きれいでしょう？"
+		}, {
+			name: "トレーナーのアヤ",
+			text: "でも 勝負は もっと 熱いよ！"
+		}],
+		win: [{
+			name: "トレーナーのアヤ",
+			text: "熱かった……あなたの 勝ち"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのアヤへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "熱い勝負だった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "熱い勝負だった！"
+					}, {
+						name: "トレーナーのアヤ",
+						text: "でしょ？ 炎の迷宮の勝負は、こうでなくちゃ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのアヤ",
+						text: "こちらこそ！ また熱い勝負をしよう！"
+					}]
+				},
+				{
+					label: "炎、きれいだった",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "炎、きれいだった。"
+					}, {
+						name: "トレーナーのアヤ",
+						text: "えへへ、勝負の炎はもっときれいだったよ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのアヤ",
+			text: "もういちど 熱い 勝負を しよう"
+		}]
+	},
+	"8_1": {
+		name: "ダイ",
+		gender: "boy",
+		palette: "red",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのダイ",
+			text: "パンの においが するだろ？"
+		}, {
+			name: "トレーナーのダイ",
+			text: "おれの 仲間は みんな 焼きたてだ！"
+		}],
+		win: [{
+			name: "トレーナーのダイ",
+			text: "焼きたてでも 勝てないか……"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのダイへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "焼きたての仲間、強かった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "焼きたての仲間、強かった！"
+					}, {
+						name: "トレーナーのダイ",
+						text: "へっ、次はもっと焼きたてで勝負だ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのダイ",
+						text: "おう！ いい勝負だった！"
+					}]
+				},
+				{
+					label: "パンのにおい、お腹すいた",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "パンのにおい、お腹すいた。"
+					}, {
+						name: "トレーナーのダイ",
+						text: "ははっ、勝負のあとのパンは格別だぜ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのダイ",
+			text: "リベンジ！ もういちど 焼きたてで 勝負だ！"
+		}]
+	},
+	"8_2": {
+		name: "ミオ",
+		gender: "girl",
+		palette: "purple",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのミオ",
+			text: "パンの 迷宮へ ようこそ"
+		}, {
+			name: "トレーナーのミオ",
+			text: "わたしの 仲間は みんな おいしそうでしょ？ でも 強いよ！"
+		}],
+		win: [{
+			name: "トレーナーのミオ",
+			text: "おいしいだけじゃ なかった……強かった"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのミオへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "おいしくて強い仲間だった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "おいしくて強い仲間だった！"
+					}, {
+						name: "トレーナーのミオ",
+						text: "えへへ、ありがとう！ 次はもっと強くなるよ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのミオ",
+						text: "こちらこそ！ また勝負しましょう！"
+					}]
+				},
+				{
+					label: "仲間、おいしそうだった",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "仲間、おいしそうだった。"
+					}, {
+						name: "トレーナーのミオ",
+						text: "食べちゃダメだよ！ ……気持ちは分かるけど！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのミオ",
+			text: "もういちど 勝負しましょう"
+		}]
+	},
+	"14_1": {
+		name: "ソウ",
+		gender: "boy",
+		palette: "blue",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのソウ",
+			text: "雪の 迷宮は 寒いだろ？"
+		}, {
+			name: "トレーナーのソウ",
+			text: "寒さに 鍛えた 仲間で 勝負だ！"
+		}],
+		win: [{
+			name: "トレーナーのソウ",
+			text: "寒さより 冷たい 敗北だ……"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのソウへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "寒さに鍛えた仲間、強かった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "寒さに鍛えた仲間、強かった！"
+					}, {
+						name: "トレーナーのソウ",
+						text: "へっ……次はもっと冷たく鍛えてくるぜ。"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのソウ",
+						text: "おう。いい勝負だった。"
+					}]
+				},
+				{
+					label: "寒いね……",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "寒いね……。"
+					}, {
+						name: "トレーナーのソウ",
+						text: "ははっ、寒さは修行の友だ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのソウ",
+			text: "リベンジだ！"
+		}]
+	},
+	"15_1": {
+		name: "リン",
+		gender: "girl",
+		palette: "green",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのリン",
+			text: "干し柿の 迷宮で 修行中"
+		}, {
+			name: "トレーナーのリン",
+			text: "わたしの 仲間は 渋くないよ！"
+		}],
+		win: [{
+			name: "トレーナーのリン",
+			text: "渋い 負けだ……"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのリンへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "渋くない勝負だった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "渋くない勝負だった！"
+					}, {
+						name: "トレーナーのリン",
+						text: "えへへ、ありがとう！ 次は甘く勝つわ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのリン",
+						text: "こちらこそ！ また勝負よ！"
+					}]
+				},
+				{
+					label: "干し柿、甘そう",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "干し柿、甘そう。"
+					}, {
+						name: "トレーナーのリン",
+						text: "ふふ、干し柿は甘さが命よ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのリン",
+			text: "もういちど 勝負よ！"
+		}]
+	},
+	"16_1": {
+		name: "ハル",
+		gender: "boy",
+		palette: "red",
+		partySize: 3,
+		challenge: [{
+			name: "トレーナーのハル",
+			text: "最後の 迷宮まで 来たか"
+		}, {
+			name: "トレーナーのハル",
+			text: "ここまで 来た 実力、見せてもらおう！"
+		}],
+		win: [{
+			name: "トレーナーのハル",
+			text: "すごい……おれの 負けだ"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのハルへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "谷の熱に負けない勝負だった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "谷の熱に負けない勝負だった！"
+					}, {
+						name: "トレーナーのハル",
+						text: "へへっ、ありがとう！ 次はもっと熱く勝負しよう！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのハル",
+						text: "こちらこそ！ いい勝負だったよ！"
+					}]
+				},
+				{
+					label: "あめ、溶けそう",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "あめ、溶けそう。"
+					}, {
+						name: "トレーナーのハル",
+						text: "ははっ、この谷のあめは溶けないのが自慢だよ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのハル",
+			text: "もういちど 勝負だ！"
+		}]
+	},
+	"101_1": {
+		name: "カイ",
+		gender: "boy",
+		palette: "purple",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのカイ",
+			text: "難破船の 迷宮で トレーニング中だ"
+		}, {
+			name: "トレーナーのカイ",
+			text: "海賊たちに 負けない 強さ、見せてやる！"
+		}],
+		win: [{
+			name: "トレーナーのカイ",
+			text: "海賊より 強いとは……"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのカイへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "船の仲間、強かった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "船の仲間、強かった！"
+					}, {
+						name: "トレーナーのカイ",
+						text: "へっ、難破船の意地ってやつだ。次は勝つぜ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのカイ",
+						text: "おう！ いい勝負だった！"
+					}]
+				},
+				{
+					label: "船、かっこいいね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "船、かっこいいね。"
+					}, {
+						name: "トレーナーのカイ",
+						text: "ははっ、カビてても船は船だ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのカイ",
+			text: "もういちど 勝負だ！"
+		}]
+	},
+	"102_1": {
+		name: "モモ",
+		gender: "girl",
+		palette: "green",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのモモ",
+			text: "倉庫の 迷宮は 暗いけど、勝負は 明るくいこう！"
+		}, {
+			name: "トレーナーのモモ",
+			text: "さあ、勝負だよ！"
+		}],
+		win: [{
+			name: "トレーナーのモモ",
+			text: "負けちゃった……でも 楽しかった！"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのモモへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "倉庫の仲間、強かった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "倉庫の仲間、強かった！"
+					}, {
+						name: "トレーナーのモモ",
+						text: "えへへ、ありがとう！ 次はもっと強くなるよ！"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのモモ",
+						text: "こちらこそ！ また勝負しようね！"
+					}]
+				},
+				{
+					label: "期限、気をつけるね",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "期限、気をつけるね。"
+					}, {
+						name: "トレーナーのモモ",
+						text: "うんうん！ 期限を見れば、むだも減るよ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのモモ",
+			text: "もういちど 勝負しよう！"
+		}]
+	},
+	"104_1": {
+		name: "レイ",
+		gender: "boy",
+		palette: "red",
+		partySize: 2,
+		challenge: [{
+			name: "トレーナーのレイ",
+			text: "宇宙ステーションの 迷宮で 修行中"
+		}, {
+			name: "トレーナーのレイ",
+			text: "星の 力で 勝負だ！"
+		}],
+		win: [{
+			name: "トレーナーのレイ",
+			text: "星より 輝く 実力だ……"
+		}, (
+		// 2026/12/09 追加(会話選択肢の拡大): 勝利後の返事を3トーンで選ぶ
+		{
+			choiceTitle: "トレーナーのレイへの へんじ",
+			choicePrompt: "なんて返事する？",
+			choice: [
+				{
+					label: "冷たい勝負だった！",
+					tone: "serious",
+					lines: [{
+						name: "あなた",
+						text: "冷たい勝負だった！"
+					}, {
+						name: "トレーナーのレイ",
+						text: "へっ……次はもっと冷たく勝負だ。"
+					}]
+				},
+				{
+					label: "ありがとう！",
+					tone: "normal",
+					lines: [{
+						name: "あなた",
+						text: "ありがとう！"
+					}, {
+						name: "トレーナーのレイ",
+						text: "おう。いい勝負だった。"
+					}]
+				},
+				{
+					label: "寒いね……",
+					tone: "funny",
+					lines: [{
+						name: "あなた",
+						text: "寒いね……。"
+					}, {
+						name: "トレーナーのレイ",
+						text: "ははっ、冷凍庫の寒さは修行の友だ！"
+					}]
+				}
+			]
+		})],
+		rematch: [{
+			name: "トレーナーのレイ",
+			text: "リベンジだ！"
+		}]
+	}
+};
+window.MAZE_TRAINER_DEFS = MAZE_TRAINER_DEFS;
+let mazeTrainers = [];
+let mazeTrainerInteractKeyWasDown = false;
+/** トレーナーの定義を取る(無いステージ・階は null) */
+function getMazeTrainerDef(stageNo, floorNo) {
+	return MAZE_TRAINER_DEFS[`${stageNo}_${floorNo}`] || null;
+}
+window.getMazeTrainerDef = getMazeTrainerDef;
+/** トレーナーの勝利フラグのキー(storyFlags に残す) */
+function getTrainerFlagKey(stageNo, floorNo) {
+	return `defeatedTrainer_${stageNo}_${floorNo}`;
+}
+/** そのトレーナーに勝ったことがあるか */
+function isTrainerBeaten(stageNo, floorNo) {
+	const flags = getPairStoryFlags();
+	return !!flags[getTrainerFlagKey(stageNo, floorNo)];
+}
+/** トレーナーNPCをワールド座標(x, z)に直接置く */
+function spawnTrainerAt(stageNo, floorNo, x, z) {
+	const def = getMazeTrainerDef(stageNo, floorNo);
+	if (!def) return;
+	const buildFn = typeof window.buildTrainerModel === "function" ? window.buildTrainerModel : null;
+	if (!buildFn) return;
+	const palettes = window.TRAINER_PALETTES || {};
+	const mesh = buildFn({
+		gender: def.gender,
+		palette: palettes[def.palette] || undefined
+	});
+	if (typeof window.enhanceCharacterModel === "function") {
+		window.enhanceCharacterModel(mesh, { outlineColor: 2957360 });
+	}
+	mesh.position.set(x, 0, z);
+	mesh.rotation.y = Math.random() * Math.PI * 2;
+	if (window.scene) window.scene.add(mesh);
+	// 見つかったときの赤い「！」マーカー(敵の追跡マーカーと同じ作り)。最初は隠しておく。
+	const marker = typeof buildEnemyAlertMarker === "function" ? buildEnemyAlertMarker(false) : null;
+	if (marker) {
+		marker.position.y = 2.3;
+		mesh.add(marker);
+	}
+	mesh.userData.dialogueSpeakerNames = [`トレーナーの${def.name}`];
+	const registry = window.dialogueSpeakerRegistry ||= [];
+	registry.push({
+		mesh,
+		names: [`トレーナーの${def.name}`]
+	});
+	mazeTrainers.push({
+		mesh,
+		marker,
+		def,
+		stageNo,
+		floorNo,
+		key: getTrainerFlagKey(stageNo, floorNo),
+		// 2026/12/03 修正(バグ修正の弾・M2): 一度勝ったトレーナーは、再訪しても視界で自動挑戦しない。
+		// 旧: spotted は常に false で初期化され、再入場でリセットされていたため、勝ったあとでも
+		// 視界に入るとまた自動で挑戦してきた(話しかけての再戦はできる。賞品は初回のみ)。
+		spotted: isTrainerBeaten(stageNo, floorNo),
+		inBattle: false,
+		battleStarted: false,
+		challengeAt: 0,
+		cooldownUntil: 0
+	});
+	stageDecorations.push(mesh);
+}
+window.spawnTrainerAt = spawnTrainerAt;
+/** グリッド迷路のステージにトレーナーを1人置く(行き止まり優先・仲良し2人組と同じ選び方) */
+function spawnStageTrainers(stageNo, floorNo, grid, cols, rows, usedCells) {
+	if (!grid) return;
+	const def = getMazeTrainerDef(stageNo, floorNo);
+	if (!def) return;
+	const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+	// 2026/12/09 変更(Phase 0): 配置台帳があるフロアでは、本線の関所として距離帯40〜60%から選ぶ
+	if (typeof currentPlacementLedger !== "undefined" && currentPlacementLedger) {
+		const spot = currentPlacementLedger.pick("trainer", {
+			bandMin: .4,
+			bandMax: .6,
+			preferDeadEnd: true,
+			minSeparation: 2,
+			minDistFromStart: 3
+		});
+		if (!spot) return;
+		if (usedCells) usedCells.add(`${spot.r},${spot.c}`);
+		const wx = (spot.c - (cols - 1) / 2) * cellConst;
+		const wz = (spot.r - (rows - 1) / 2) * cellConst;
+		spawnTrainerAt(stageNo, floorNo, wx, wz);
+		return;
+	}
+	const used = usedCells ? new Set(usedCells) : new Set();
+	// 2026/12/04 修正(全面点検): 宝箱・隠し要素・回廊入口のセルも除外する(会話NPC配置と同じ)
+	for (const key of placedObjectCells(cols, rows, cellConst)) used.add(key);
+	// 行き止まり(3方向が壁)を優先
+	const deadEnds = [];
+	for (let r = 0; r < rows; r++) {
+		for (let c = 0; c < cols; c++) {
+			if (used.has(`${r},${c}`)) continue;
+			const cell = grid[r][c];
+			const wallCount = [
+				"N",
+				"S",
+				"E",
+				"W"
+			].filter((d) => cell.walls[d]).length;
+			if (wallCount >= 3) deadEnds.push({
+				r,
+				c
+			});
+		}
+	}
+	// 行き止まりが無ければ通常セルも候補にする
+	const candidates = deadEnds.length ? deadEnds : (() => {
+		const all = [];
+		for (let r = 1; r < rows; r++) for (let c = 1; c < cols; c++) {
+			if (!used.has(`${r},${c}`)) all.push({
+				r,
+				c
+			});
+		}
+		return all;
+	})();
+	if (!candidates.length) return;
+	const spot = candidates[Math.floor(Math.random() * candidates.length)];
+	if (!spot) return;
+	if (usedCells) usedCells.add(`${spot.r},${spot.c}`);
+	const wx = (spot.c - (cols - 1) / 2) * cellConst;
+	const wz = (spot.r - (rows - 1) / 2) * cellConst;
+	spawnTrainerAt(stageNo, floorNo, wx, wz);
+}
+window.spawnStageTrainers = spawnStageTrainers;
+/** トレーナーNPCの毎フレーム更新(視界チェック・「！」・Z話しかけ)。main.ts のループから呼ぶ */
+function updateMazeTrainers(dt = .016) {
+	if (typeof currentMapMode !== "undefined" && currentMapMode !== "stage") return;
+	// 待機のゆらゆら(会話・戦闘中も動かす)
+	const t0 = performance.now() / 1e3;
+	mazeTrainers.forEach((t) => {
+		if (t.mesh && !t.mesh.userData.dialogueTalkAnim) {
+			t.mesh.rotation.z = Math.sin(t0 * 1.1 + t.floorNo) * .03;
+		}
+	});
+	if (mazeTrainers.length === 0) return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (typeof window.battleState !== "undefined" && window.battleState) return;
+	const player = window.player;
+	if (!player) return;
+	const keys = window.keys || {};
+	const keyDown = !!(keys["z"] || keys["enter"] || keys[" "]);
+	const justPressed = keyDown && !mazeTrainerInteractKeyWasDown;
+	mazeTrainerInteractKeyWasDown = keyDown;
+	for (const t of mazeTrainers) {
+		if (!t.mesh) continue;
+		// 戦闘・会話が完全に終わったら、また勝負できる状態に戻す。
+		// battleStarted が立っている(戦闘が始まった)場合だけ戻す。
+		// ローディング待ちの間は battleStarted がまだ立っていないので、ここでは戻さない。
+		if (t.inBattle && t.battleStarted && !window.battleState && !(typeof window.dialogueOpen !== "undefined" && window.dialogueOpen)) {
+			t.inBattle = false;
+			t.battleStarted = false;
+		}
+		if (t.inBattle) continue;
+		const dx = player.position.x - t.mesh.position.x;
+		const dz = player.position.z - t.mesh.position.z;
+		const dist = Math.hypot(dx, dz);
+		// 予約した自動勝負の時間になったら、会話から勝負へ
+		if (t.challengeAt > 0 && performance.now() >= t.challengeAt) {
+			t.challengeAt = 0;
+			startTrainerChallenge(t);
+			continue;
+		}
+		// 視界に入ったら「！」を出して振り向く(初回だけ。2回目以降は話しかけのみ)
+		if (!t.spotted) {
+			const dirLen = dist;
+			const facing = new THREE.Vector3(Math.sin(t.mesh.rotation.y), 0, Math.cos(t.mesh.rotation.y));
+			const toPlayer = dirLen > .01 ? new THREE.Vector3(dx / dirLen, 0, dz / dirLen) : new THREE.Vector3(0, 0, 0);
+			const inCone = dirLen > .01 && facing.dot(toPlayer) >= TRAINER_VISION_ANGLE_COS;
+			const losClear = typeof isLineOfSightClear === "function" ? isLineOfSightClear(t.mesh.position.x, t.mesh.position.z, player.position.x, player.position.z) : true;
+			if (dirLen <= TRAINER_VISION_RANGE && inCone && losClear) {
+				t.spotted = true;
+				// プレイヤーの方を向く
+				t.mesh.rotation.y = Math.atan2(dx, dz);
+				if (t.marker) t.marker.visible = true;
+				if (typeof SFX !== "undefined" && SFX.encounterJingle) SFX.encounterJingle();
+				t.challengeAt = performance.now() + TRAINER_CHALLENGE_DELAY_MS;
+				continue;
+			}
+		}
+		// 近くでZを押したら話しかけて勝負(見つかっていなくてもOK)
+		const near = dist < VILLAGER_TRIGGER_DIST;
+		if (near && typeof updateVillagerHint === "function") updateVillagerHint(true);
+		if (near && justPressed && performance.now() >= t.cooldownUntil) {
+			t.cooldownUntil = performance.now() + 800;
+			startTrainerChallenge(t);
+			return;
+		}
+	}
+}
+window.updateMazeTrainers = updateMazeTrainers;
+/** トレーナーの勝負をしかける(会話→戦闘)。視界で見つかったときと、話しかけたときの共通入口 */
+function startTrainerChallenge(t) {
+	if (!t || t.inBattle) return;
+	t.inBattle = true;
+	t.challengeAt = 0;
+	if (t.marker) t.marker.visible = false;
+	// プレイヤーの方を向く
+	const player = window.player;
+	if (player && t.mesh) {
+		t.mesh.rotation.y = Math.atan2(player.position.x - t.mesh.position.x, player.position.z - t.mesh.position.z);
+	}
+	const beaten = isTrainerBeaten(t.stageNo, t.floorNo);
+	let lines = beaten ? t.def.rematch : t.def.challenge;
+	// 2026/12/08 追加: 先の敵を連れているときは軽く予告して驚きを伝える(任意の演出)
+	if (!beaten && lines && lines.length) {
+		const partyTypes = buildTrainerPartyTypes(t.stageNo, t.def.partySize);
+		if (partyTypes.some((pt) => pt && pt.trainerSurprise)) {
+			lines = lines.concat([{
+				name: t.def.name,
+				text: "ふふ、見たことないやつも 連れてるんだ。驚くなよ？"
+			}]);
+		}
+	}
+	// 2026/12/08 変更: トレーナーは一度勝ったらもう戦えない (敗北・逃走のときだけ再挑戦できる)。
+	// 勝った相手に話しかけたら、戦闘なしで会話だけする。
+	const begin = beaten ? () => {
+		t.inBattle = false;
+	} : () => startTrainerBattle(t);
+	if (typeof window.showDialogue === "function" && lines && lines.length) {
+		window.showDialogue(lines, begin);
+	} else {
+		begin();
+	}
+}
+window.startTrainerChallenge = startTrainerChallenge;
+/** トレーナーが出す敵の型を決める。そのステージの敵プールから先頭順に partySize 体。
+* 2026/12/08 変更: 2体以上の編成では最後の1体を「少し先のステージの敵」にして驚かせる。
+* 強さはその場所の敵の平均に寄せて「驚くけど勝てる」範囲に収める。捕獲は従来どおり不可。 */
+function buildTrainerPartyTypes(stageNo, partySize) {
+	const types = typeof ENEMY_TYPES !== "undefined" ? ENEMY_TYPES : window.ENEMY_TYPES || [];
+	const poolOf = (n) => typeof STAGE_MOB_TYPE_IDX !== "undefined" && STAGE_MOB_TYPE_IDX[n] ? STAGE_MOB_TYPE_IDX[n] : [];
+	const pool = poolOf(stageNo).length ? poolOf(stageNo) : [
+		0,
+		2,
+		3,
+		4,
+		5
+	];
+	const picked = [];
+	for (let i = 0; i < partySize; i++) {
+		const idx = pool[i % pool.length];
+		const base = types[idx];
+		if (!base) continue;
+		// トレーナーのモンスターは捕獲できない(ポケモンと同じ決まり)。型をコピーして付ける。
+		picked.push(Object.assign({}, base, { uncatchable: true }));
+	}
+	// 驚かせ役: 2ステージ先(なければ1つ先→3つ先)のプールから、その場所にいない敵を1体
+	if (partySize >= 2 && picked.length >= 2) {
+		const aheadPool = [
+			stageNo + 2,
+			stageNo + 1,
+			stageNo + 3
+		].map(poolOf).find((p) => p.some((idx) => !pool.includes(idx) && types[idx] && !types[idx].isBoss)) || [];
+		const surpriseIdx = aheadPool.find((idx) => !pool.includes(idx) && types[idx] && !types[idx].isBoss);
+		if (surpriseIdx !== undefined && types[surpriseIdx]) {
+			const localTypes = pool.map((idx) => types[idx]).filter(Boolean);
+			const avgHp = localTypes.reduce((a, t) => a + (t.baseHp || 0), 0) / Math.max(1, localTypes.length);
+			const avgAtk = localTypes.reduce((a, t) => a + (t.atk || 0), 0) / Math.max(1, localTypes.length);
+			const surprise = Object.assign({}, types[surpriseIdx], {
+				uncatchable: true,
+				trainerSurprise: true,
+				baseHp: Math.max(1, Math.round(avgHp * 1.1)),
+				atk: Math.max(1, Math.round(avgAtk * 1.05))
+			});
+			picked[picked.length - 1] = surprise;
+		}
+	}
+	return picked;
+}
+/** トレーナー戦を始める(仲良し2人組の勝負と同じ作り: 会話のあと actuallyStartBattle) */
+function startTrainerBattle(t) {
+	const partyTypes = buildTrainerPartyTypes(t.stageNo, t.def.partySize);
+	if (!partyTypes.length) {
+		t.inBattle = false;
+		if (typeof window.showToast === "function") window.showToast("勝負の相手が 見つからなかったよ");
+		return;
+	}
+	const firstType = partyTypes[0];
+	const hp = typeof window.scaleEnemyHp === "function" ? window.scaleEnemyHp(firstType.baseHp, t.stageNo) : firstType.baseHp;
+	const seed = {
+		type: firstType,
+		hp,
+		maxHp: hp,
+		alive: true,
+		isBoss: false,
+		mesh: null,
+		eventGroupSize: 1,
+		trainerParty: partyTypes,
+		isTrainerBattle: true,
+		trainerKey: t.key,
+		trainerName: t.def.name,
+		// 2026/12/07 追加: 開始演出のアイコン撮影に使う見た目(性別・服の色)
+		trainerGender: t.def.gender,
+		trainerPalette: t.def.palette,
+		trainerWinLines: t.def.win,
+		atkDebuffMult: 1,
+		atkDebuffTurns: 0,
+		bound: false
+	};
+	const begin = () => {
+		t.battleStarted = true;
+		if (typeof actuallyStartBattle === "function") actuallyStartBattle(seed);
+	};
+	if (typeof window.beginBattleWithLoading === "function") window.beginBattleWithLoading(begin);
+	else begin();
+}
+window.startTrainerBattle = startTrainerBattle;
+/**
+* 階段ゲートの段差 (2026/12/08 追加): 階段の上にいる間、プレイヤーの高さを
+* 段に合わせて上げる。段に沈み込んだまま歩く見た目を直す。
+*/
+/** 階段ゲートの上にいる場所の高さ。階段の外は0。仲間の追従でも使う
+* (2026/12/09 追加: 仲間だけ高さ0のままで段に埋まって見えた実機報告への対処)。 */
+function stairsHeightAt(x, z) {
+	if (!bossGate || bossGate.kind !== "stairs" || bossGate.x === null || bossGate.z === null) return 0;
+	const lx = x - bossGate.x;
+	const lz = z - bossGate.z;
+	if (Math.abs(lx) < 1.15 && lz < 1.05 && lz > -1.45) {
+		if (lz <= -1) return 2.5;
+		const stepIdx = Math.min(4, Math.max(0, Math.floor((1 - lz) / .4 + 1e-9)));
+		return .5 * (stepIdx + 1);
+	}
+	return 0;
+}
+window.stairsHeightAt = stairsHeightAt;
+/**
+* 階段ゲートの確認ダイアログを出す「上段」の判定 (2026/12/10 修正)。
+* 以前はゲート中心からの座標の閾値(北へ0.6以上)で判定していたが、丸い村
+* (ステージ5・13)では外周の壁ブロックが近く、閾値を満たす場所自体が
+* 存在せずダイアログが永遠に出なかった(ステージ5から進めない実機報告)。
+* 座標の閾値ではなく、階段の上段(高さ2.0以上=4段目以降)に立っている
+* ことで判定し、村や迷宮の幾何がずれても詰まないようにする。
+* 階段の下(高さ0)や下段では出ない従来の意図はそのまま保つ。
+*/
+const STAIRS_GATE_TOP_HEIGHT = 2;
+function stairsGateAtTop(x, z) {
+	return stairsHeightAt(x, z) >= STAIRS_GATE_TOP_HEIGHT;
+}
+window.stairsGateAtTop = stairsGateAtTop;
+function updateStairsStepUp(dt) {
+	const player = window.player;
+	if (!player) return;
+	if (typeof pitfallFallState !== "undefined" && pitfallFallState) return;
+	const targetY = stairsHeightAt(player.position.x, player.position.z);
+	const k = Math.min(1, (dt || .016) * 10);
+	player.position.y += (targetY - player.position.y) * k;
+	if (Math.abs(player.position.y - targetY) < .01) player.position.y = targetY;
+}
+window.updateStairsStepUp = updateStairsStepUp;
+function buildEnemyAlertMarker(isBoss = false, glyph = "!", colorHex) {
+	const canvas = document.createElement("canvas");
+	canvas.width = 128;
+	canvas.height = 128;
+	const ctx = canvas.getContext("2d");
+	if (ctx) {
+		ctx.clearRect(0, 0, canvas.width, canvas.height);
+		ctx.font = "bold 112px Arial, sans-serif";
+		ctx.textAlign = "center";
+		ctx.textBaseline = "middle";
+		ctx.fillStyle = "#ffffff";
+		ctx.fillText(glyph, 64, 65);
+	}
+	const texture = new THREE.CanvasTexture(canvas);
+	texture.needsUpdate = true;
+	const marker = new THREE.Sprite(new THREE.SpriteMaterial({
+		map: texture,
+		color: typeof colorHex === "number" ? colorHex : isBoss ? 0xff5050 : 0xff2020,
+		transparent: true,
+		depthTest: false
+	}));
+	marker.scale.set(isBoss ? 1.25 : .9, isBoss ? 1.25 : .9, 1);
+	marker.position.y = isBoss ? 2.8 : 2.15;
+	marker.visible = false;
+	return marker;
+}
+/**
+* 2026/12/09 追加: フィールドのボス級モデルを目標身長へ正規化する。
+* モデル実寸(Box3)から倍率を決め、横幅は maxSpan で止める。
+* userData.baseScale にも同じ倍率を入れるのが要点: 毎フレームの
+* updateCharacterPresentation(models-common.ts)は baseScale を基準に
+* スケールを戻すため、入れないと付けた倍率が次のフレームで消える
+* (従来は巨大ボスのおにぎりロードだけが入れていて、通常ボスの
+* 正規化は実効していなかった)。
+* 戻り値: scale(付けた倍率)・height(正規化後の実効身長)・topY(素モデルの頭のy)。
+*/
+function normalizeFieldBossMesh(mesh, targetHeight, maxSpan) {
+	const bounds = new THREE.Box3().setFromObject(mesh);
+	const rawHeight = bounds.max.y - bounds.min.y;
+	const rawSpan = Math.max(bounds.max.x - bounds.min.x, bounds.max.z - bounds.min.z);
+	const scale = Number.isFinite(rawHeight) && rawHeight > .1 ? Math.min(targetHeight / rawHeight, rawSpan > .1 ? maxSpan / rawSpan : 999) : 2;
+	mesh.scale.setScalar(scale);
+	mesh.userData.baseScale = scale;
+	return {
+		scale,
+		height: rawHeight * scale,
+		topY: bounds.max.y
+	};
+}
+/**
+* 2026/12/09 追加: 「！」マーカーをボスの頭の上に置き直す。
+* マーカーは拡大したメッシュの子なので、ローカル座標のままでは
+* 頭から離れすぎたり大きくなりすぎたりする。頭(topY)の少し上
+* (ワールドで0.55)に置き、見た目の大きさは worldSize にそろえる。
+*/
+function placeFieldBossMarker(marker, topY, scale, worldSize) {
+	if (!marker || !(scale > 0)) return;
+	marker.position.y = topY + .55 / scale;
+	const local = worldSize / scale;
+	marker.scale.set(local, local, 1);
+}
+function applyColorVariantToMesh(mesh, colorHex = 0xffcf4d, emissiveHex = 0xff8a3d, intensity = .28) {
+	const tint = new THREE.Color(colorHex);
+	const emissive = new THREE.Color(emissiveHex);
+	mesh.traverse((child) => {
+		if (!child.isMesh || !child.material) return;
+		// 2026/10/23 追加: 強い色づけ(EXボス)のときは、輪郭線(黒い縁取り)まで染めない。染めると縁取りが消えて輪郭がぼやける
+		if (intensity > .4 && child.userData?.characterOutline) return;
+		const mats = Array.isArray(child.material) ? child.material : [child.material];
+		mats.forEach((mat) => {
+			if (mat.color) mat.color.lerp(tint, intensity);
+			if (mat.emissive) {
+				mat.emissive.copy(emissive);
+				mat.emissiveIntensity = Math.max(mat.emissiveIntensity || .15, .35);
+			}
+			if (mat.opacity !== undefined) mat.opacity = Math.min(1, (mat.opacity || 1) + .02);
+		});
+	});
+}
+/**
+* 光らせず、スーパーの値引きシールらしさだけでレア個体を知らせる。
+* 2026/12/03 描き直し(値引きシール見直し): 赤い角丸の長方形から、送られた画像のような
+* 「赤い丸＋黄色いギザギザ(星形の爆発型)＋大きな赤文字」のデザインに変更。
+* tier '30' は3割引き(赤)、'50' は半額(青)で色と文字で見分ける。画像そのものは使わずCanvasで描く。
+*/
+function addDiscountStickerToMesh(mesh, tier = "30") {
+	if (!mesh || typeof document === "undefined") return;
+	const isHalf = tier === "50";
+	// 3割引き: 赤い丸・赤文字、半額: 青い丸・青文字。ギザギザは両方とも黄色。
+	const circleColor = isHalf ? "#1d4ed8" : "#e73632";
+	const canvas = document.createElement("canvas");
+	canvas.width = 200;
+	canvas.height = 200;
+	const ctx = canvas.getContext("2d");
+	if (!ctx) return;
+	ctx.save();
+	ctx.translate(100, 100);
+	ctx.rotate(-.08);
+	// 外側の丸
+	ctx.fillStyle = circleColor;
+	ctx.beginPath();
+	ctx.arc(0, 0, 96, 0, Math.PI * 2);
+	ctx.fill();
+	// 黄色いギザギザ(星形の爆発型。14のトゲ)
+	ctx.fillStyle = "#ffe14d";
+	ctx.beginPath();
+	const spikes = 14;
+	for (let i = 0; i < spikes * 2; i++) {
+		const r = i % 2 === 0 ? 84 : 62;
+		const a = Math.PI * i / spikes - Math.PI / 2;
+		const x = Math.cos(a) * r;
+		const y = Math.sin(a) * r + 2;
+		if (i === 0) ctx.moveTo(x, y);
+		else ctx.lineTo(x, y);
+	}
+	ctx.closePath();
+	ctx.fill();
+	// 文字(丸と同じ色)
+	ctx.fillStyle = circleColor;
+	ctx.textAlign = "center";
+	ctx.textBaseline = "middle";
+	ctx.font = "900 15px sans-serif";
+	ctx.fillText("表示価格より", 0, -44);
+	ctx.font = isHalf ? "900 56px sans-serif" : "900 44px sans-serif";
+	ctx.fillText(isHalf ? "半額" : "3割引き", 0, 2);
+	ctx.font = "900 17px sans-serif";
+	ctx.fillText(isHalf ? "EXP 5000％" : "EXP 3000％", 0, 44);
+	ctx.restore();
+	const sticker = new THREE.Sprite(new THREE.SpriteMaterial({
+		map: new THREE.CanvasTexture(canvas),
+		transparent: true,
+		depthTest: false
+	}));
+	sticker.name = "discount-sticker";
+	sticker.scale.set(.95, .95, 1);
+	sticker.position.set(0, 1.05, .58);
+	mesh.add(sticker);
+	mesh.userData.discountSticker = sticker;
+	mesh.userData.discountTier = tier;
+}
+/**
+* 2026/12/03 追加(dg): フィールドのモデルにも手足の方針を適用する。
+* これまでは戦闘シーンでしか ensureModelArmNodes を呼んでおらず、フィールドでは
+* モデルが手足なしのままだった(戦闘とフィールドで見た目が違う)。戦闘と同じ方針で
+* 腕・足を付ける。いくら・うに大王・ドーナツリング・みたらし団子・分身・するめんは
+* 方針 'none' なので何も付かない。モデル内蔵の手足(大福おばけの腕など)は
+* userData に登録済みなので重ねて付かない。battle-scene.ts が読み込まれていなくても
+* 動くよう、window 経由で呼ぶ。
+*/
+function applyFieldLimbPolicy(mesh, name) {
+	if (!mesh) return;
+	try {
+		const fn = window.ensureModelArmNodes;
+		if (typeof fn === "function") fn(mesh, { name });
+	} catch (e) {}
+}
+/** 天気・時間帯による敵の置き換え(2026/12/03 追加 dk)。
+*  雨の日は水属性の敵、夜は闇属性の敵が出やすくなる(置き換え率30%)。
+*  対象はそのステージのプール内の敵だけ(後半の敵が序盤に出ないよう、
+*  プール外の敵は使わない)。ボス・守りボスは spawnEnemy を通らないため対象外。 */
+function weatherSubstituteEnemyPool(pool) {
+	if (!pool || pool.length === 0) return pool;
+	const weather = typeof getTodayWeather === "function" ? getTodayWeather() : "sunny";
+	const slot = typeof getGameTimeSlot === "function" ? getGameTimeSlot() : "day";
+	const wantElement = weather === "rainy" ? "water" : slot === "evening" ? "dark" : null;
+	if (!wantElement) return pool;
+	const enemyTypes = typeof window !== "undefined" && window.ENEMY_TYPES ? window.ENEMY_TYPES : [];
+	const matches = pool.filter((idx) => enemyTypes[idx] && enemyTypes[idx].element === wantElement);
+	if (matches.length === 0) return pool;
+	if (Math.random() >= .3) return pool;
+	const pick = matches[Math.random() * matches.length | 0];
+	return pick === undefined ? pool : [pick];
+}
+window.weatherSubstituteEnemyPool = weatherSubstituteEnemyPool;
+function spawnEnemy(x, z, allowedIndices = [
+	0,
+	1,
+	2,
+	3,
+	4
+], opts = {}) {
+	// 2026/12/03 追加(dk): 天気・時間帯による置き換え(守りボスは対象外)。
+	// typeof ガード付き(テストで spawnEnemy だけ抜き出して動かす場合もあるため)。
+	const spawnPool = opts.standGuard ? allowedIndices : typeof weatherSubstituteEnemyPool === "function" ? weatherSubstituteEnemyPool(allowedIndices) : allowedIndices;
+	const randIdx = spawnPool[Math.floor(Math.random() * spawnPool.length)];
+	if (randIdx === undefined) return null;
+	const enemyTypes = window.ENEMY_TYPES || [];
+	const baseType = enemyTypes[randIdx];
+	if (!baseType) return null;
+	const type = opts.displayName ? {
+		...baseType,
+		name: opts.displayName
+	} : baseType;
+	const mesh = type.build();
+	const guardAccent = typeof window.getCharacterAccentColor === "function" ? window.getCharacterAccentColor(type.element, 0xffbd5b) : 0xffbd5b;
+	if (typeof window.enhanceCharacterModel === "function") window.enhanceCharacterModel(mesh, opts.standGuard ? {
+		outlineColor: 2957360,
+		accentColor: guardAccent,
+		accentIntensity: .48
+	} : { outlineColor: 2957360 });
+	// 2026/12/03 追加(dg): フィールドでも戦闘と同じ手足の方針を適用する。
+	applyFieldLimbPolicy(mesh, type.name);
+	const standGuard = !!opts.standGuard;
+	// 2026/12/09 変更: 守りボス(衛兵隊長など)はボス級の大きさへ正規化する。
+	// 通常の敵は今まで通り 1.3 のまま(大きさは変えない)。
+	let guardLabelHeight;
+	let guardMarkerPlace = null;
+	if (standGuard) {
+		const guardTargetHeight = typeof window.FIELD_GUARD_TARGET_HEIGHT === "number" ? window.FIELD_GUARD_TARGET_HEIGHT : 3.1;
+		const guardMaxSpan = typeof window.FIELD_GUARD_MAX_SPAN === "number" ? window.FIELD_GUARD_MAX_SPAN : 3.5;
+		const normalized = normalizeFieldBossMesh(mesh, guardTargetHeight, guardMaxSpan);
+		guardLabelHeight = normalized.height + .5;
+		guardMarkerPlace = {
+			topY: normalized.topY,
+			scale: normalized.scale
+		};
+	} else {
+		mesh.scale.set(1.3, 1.3, 1.3);
+	}
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = buildEnemyAlertMarker(standGuard);
+	mesh.add(marker);
+	mesh.userData.chaseMarker = marker;
+	if (standGuard) {
+		marker.visible = true;
+		marker.material.color.setHex(0xff2020);
+		if (guardMarkerPlace) placeFieldBossMarker(marker, guardMarkerPlace.topY, guardMarkerPlace.scale, 2);
+	}
+	// 2026/12/03 変更(値引きシール見直し): 半額シールも追加。半額は2%で3割引きは8%(変わらず)。
+	// どちらもボスにはつけない。3割引きより半額のほうがレア。
+	const stickerChance = typeof window.DISCOUNT_STICKER_CHANCE === "number" ? window.DISCOUNT_STICKER_CHANCE : .08;
+	const halfPriceChance = typeof window.HALF_PRICE_STICKER_CHANCE === "number" ? window.HALF_PRICE_STICKER_CHANCE : .02;
+	let discountTier = null;
+	if (!standGuard) {
+		const stickerRoll = Math.random();
+		if (stickerRoll < halfPriceChance) discountTier = "50";
+		else if (stickerRoll < halfPriceChance + stickerChance) discountTier = "30";
+	}
+	const isDiscountSticker = discountTier !== null;
+	if (isDiscountSticker) addDiscountStickerToMesh(mesh, discountTier);
+	const chaseSpeedMult = Math.max(.58, Math.min(1.55, (1.5 - type.baseHp / 150) * (.78 + Math.random() * .45)));
+	// 2026/12/03 変更(値引きシール見直し): 値引きシールの敵は全部逃げる(以前は55%だけ)。
+	// 逃げ速度は今のまま(追跡速度×1.05〜1.5)で、プレイヤーが追いつける範囲にする。
+	const fleeWhenSpotted = isDiscountSticker;
+	const fleeSpeedMult = fleeWhenSpotted ? 1.05 + Math.random() * .45 : 1;
+	// 2026/12/02(タスクC): 雑魚のHPは ENEMY_HP_MULT(1.3倍)でまとめて調整する。ボスは
+	// spawnBoss 側で BOSS_HP_MULT をかけた baseHp を持つので、ここは通らない。
+	const fieldHp = typeof window.scaleEnemyHp === "function" ? window.scaleEnemyHp(type.baseHp, typeof currentStageNo === "number" ? currentStageNo : null) : type.baseHp;
+	const spawnedEnemy = {
+		mesh,
+		type,
+		hp: fieldHp,
+		maxHp: fieldHp,
+		alive: true,
+		isGuardBoss: standGuard,
+		wasChasing: false,
+		visionRange: 8.5,
+		visionAngle: Math.cos(Math.PI * .34),
+		wanderTarget: new THREE.Vector3(x, 0, z),
+		wanderTimer: 0,
+		// 2026/12/09 追加(敵の離れすぎ対策): 配置位置をホームとして記録する
+		homeX: x,
+		homeZ: z,
+		isDiscountSticker,
+		discountTier: discountTier ?? undefined,
+		fleeWhenSpotted,
+		fleeSpeedMult,
+		eventGroupSize: opts.eventGroupSize,
+		eventStoryKey: opts.eventStoryKey,
+		// 2026/12/07 追加(ステージ2もち兵隊): 逃走できるイベント敵と突進イベントの印。
+		fleeableEvent: !!opts.fleeableEvent,
+		chargeEvent: !!opts.chargeEvent,
+		chargeToPlayer: false,
+		chargeStartedAt: 0,
+		chaseSpeedMult,
+		// 2026/12/09 追加: 「！」マーカーの表示希望(最終表示は視線判定で決める)
+		alertMarkerOn: standGuard,
+		displayLevel: rollDisplayLevelForStage(currentStageNo, standGuard),
+		// 2026/12/09 追加: Lv表示を頭の上に出すための高さ(守りボスだけ。main.ts が読む)
+		labelHeight: guardLabelHeight
+	};
+	enemies.push(spawnedEnemy);
+	return spawnedEnemy;
+}
+function rollDisplayLevelForStage(stageNo, isBoss) {
+	const stage = typeof stageNo === "number" && stageNo >= 1 ? STAGE_LEVEL_ALIAS[stageNo] ?? stageNo : 1;
+	const base1 = typeof window.CAPTURE_LEVEL_BASE_STAGE1 !== "undefined" ? window.CAPTURE_LEVEL_BASE_STAGE1 : 1;
+	const perStage = typeof window.CAPTURE_LEVEL_PER_STAGE !== "undefined" ? window.CAPTURE_LEVEL_PER_STAGE : 5;
+	let base = base1 + perStage * (stage - 1);
+	if (isBoss) {
+		const bossBonus = typeof window.CAPTURE_LEVEL_BOSS_BONUS !== "undefined" ? window.CAPTURE_LEVEL_BOSS_BONUS : 8;
+		base += bossBonus;
+	}
+	const variance = .85 + Math.random() * .3;
+	return Math.max(1, Math.round(base * variance));
+}
+function spawnTakeoEnemy(x, z) {
+	const takeoType = {
+		name: "タケオ",
+		color: 3108816,
+		build: typeof window.buildTakeoNPC === "function" ? window.buildTakeoNPC : window.buildTrainerModel,
+		baseHp: 260,
+		atk: 27,
+		catchMod: 0,
+		element: "light",
+		uncatchable: true,
+		fleeResistance: 1,
+		moveName: "せいなるひかり"
+	};
+	const mesh = typeof takeoType.build === "function" ? takeoType.build() : new THREE.Group();
+	const takeoAccent = typeof window.getCharacterAccentColor === "function" ? window.getCharacterAccentColor("light", 0xffd36b) : 0xffd36b;
+	if (typeof window.enhanceCharacterModel === "function") window.enhanceCharacterModel(mesh, {
+		outlineColor: 2957360,
+		accentColor: takeoAccent,
+		accentIntensity: .5
+	});
+	// 2026/12/03 追加(dg): フィールドでも戦闘と同じ手足の方針を適用する。
+	// タケオはトレーナーモデルで手足を内蔵しているので、実質なにも付かない。
+	applyFieldLimbPolicy(mesh, "タケオ");
+	mesh.scale.set(1.3, 1.3, 1.3);
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = buildEnemyAlertMarker();
+	mesh.add(marker);
+	mesh.userData.chaseMarker = marker;
+	enemies.push({
+		mesh,
+		type: takeoType,
+		hp: takeoType.baseHp,
+		maxHp: takeoType.baseHp,
+		alive: true,
+		wasChasing: false,
+		visionRange: 8.5,
+		visionAngle: Math.cos(Math.PI * .34),
+		wanderTarget: new THREE.Vector3(x, 0, z),
+		wanderTimer: 0,
+		isDiscountSticker: false,
+		chaseSpeedMult: 1
+	});
+}
+function spawnBoss(x, z, enemyTypeIdx = 1, boost) {
+	const enemyTypes = window.ENEMY_TYPES || [];
+	const baseType = enemyTypes[enemyTypeIdx];
+	if (!baseType) return;
+	const bossHpMultStage1 = typeof window.BOSS_HP_MULT_STAGE1 !== "undefined" ? window.BOSS_HP_MULT_STAGE1 : 3;
+	const bossHpMultStage2 = typeof window.BOSS_HP_MULT_STAGE2 !== "undefined" ? window.BOSS_HP_MULT_STAGE2 : 4.5;
+	const bossHpMultStage3 = typeof window.BOSS_HP_MULT_STAGE3 !== "undefined" ? window.BOSS_HP_MULT_STAGE3 : 5;
+	const bossHpMultGeneral = typeof window.BOSS_HP_MULT !== "undefined" ? window.BOSS_HP_MULT : 8.5;
+	// 2026/09/10 修正: 「ステージ1だけでなく2・3のボスHPも下げてほしい」との要望を受け、
+	// ステージ1専用倍率だけだった分岐を1〜3まで拡張。EXステージ版(ステージ10経由で挑む扱いに
+	// なりcurrentStageNoが1〜3にならない)はこれまで通り対象外でBOSS_HP_MULTが使われる。
+	const bossHpMultStage4 = typeof window.BOSS_HP_MULT_STAGE4 !== "undefined" ? window.BOSS_HP_MULT_STAGE4 : 6.5;
+	const hpMult = currentStageNo === 1 ? bossHpMultStage1 : currentStageNo === 2 ? bossHpMultStage2 : currentStageNo === 3 ? bossHpMultStage3 : currentStageNo === 4 ? bossHpMultStage4 : bossHpMultGeneral;
+	// 2026/09/09 追加: 「最初のケーキ王からクリアできない」との報告を受け、ATK倍率も
+	// HPと同様にステージ1だけ専用の低い値(BOSS_ATK_MULT_STAGE1)を使うようにした。
+	// Lv1の主人公・捕獲直後のなかまはHPが30〜42ほどしかなく、他ボスと同じ1.6倍だと
+	// 2発で戦闘不能になりかねなかったため。
+	const bossAtkMultStage1 = typeof window.BOSS_ATK_MULT_STAGE1 !== "undefined" ? window.BOSS_ATK_MULT_STAGE1 : 1;
+	const atkMult = currentStageNo === 1 ? bossAtkMultStage1 : 1.6;
+	const bossScale = typeof window.BOSS_SCALE_MULT === "number" ? window.BOSS_SCALE_MULT : 1.6;
+	// 2026/12/02 追加: ステージ16の追跡パート(mold-chase.ts)の結果で、ぷくぷく菌王だけHP・攻撃を強くする。指定なしなら従来どおり。
+	const hpBoost = boost && boost.hpMult > 0 ? boost.hpMult : 1;
+	const atkBoost = boost && boost.atkMult > 0 ? boost.atkMult : 1;
+	// 2026/12/12 追加(敵バランス調整): メインステージのボスHPに ENEMY_STAGE_SCALE の
+	// bossHp倍率を掛ける。boost指定(ボスラッシュ・無限の島)は専用調整のため対象外。
+	// ステージ10(EX)・11(おにぎりロード)・イベントは表に無い/1倍で従来どおり。
+	const stageBossHpMult = !boost && typeof window.getEnemyStageScale === "function" ? window.getEnemyStageScale(typeof currentStageNo === "number" ? currentStageNo : null).bossHp : 1;
+	const bossType = Object.assign({}, baseType, {
+		baseHp: Math.round(baseType.baseHp * hpMult * hpBoost * stageBossHpMult),
+		atk: Math.round(baseType.atk * atkMult * atkBoost),
+		battleScale: bossScale,
+		// 2026/12/12 追加(敵バランス調整): 経験値・コインの基準は倍率適用前のHPでそろえる
+		// (報酬の仕様は変えない。捕獲時の強さは captureBaseHp 側で従来どおり)
+		...stageBossHpMult !== 1 ? { rewardBaseHp: Math.round(baseType.baseHp * hpMult * hpBoost) } : {}
+	});
+	const mesh = baseType.build();
+	const bossAccent = typeof window.getCharacterAccentColor === "function" ? window.getCharacterAccentColor(baseType.element, 0xff617a) : 0xff617a;
+	if (typeof window.enhanceCharacterModel === "function") window.enhanceCharacterModel(mesh, {
+		outlineColor: 2957360,
+		outlineScale: 1.02,
+		accentColor: bossAccent,
+		accentIntensity: .68
+	});
+	// 2026/12/03 追加(dg): フィールドでも戦闘と同じ手足の方針を適用する。
+	applyFieldLimbPolicy(mesh, baseType.name);
+	// モデルごとの元サイズをそろえ、探索中でも通常の敵よりひと目で大きく見せる。
+	// 2026/12/09 変更(ユーザー要望): 目標身長 2.4 → 3.6(FIELD_BOSS_TARGET_HEIGHT)、
+	// 横幅上限 2.6 → 3.9(FIELD_BOSS_MAX_SPAN)。あわせて、従来は巨大ボスだけに
+	// 入れていた userData.baseScale を全ボスに入れるようにした。入れないと
+	// 毎フレームの updateCharacterPresentation が enhance 時点の倍率(1)へ
+	// 戻してしまい、正規化が実効していなかった(normalizeFieldBossMesh 参照)。
+	const fieldBossTargetHeight = typeof window.FIELD_BOSS_TARGET_HEIGHT === "number" ? window.FIELD_BOSS_TARGET_HEIGHT : 3.6;
+	const fieldBossMaxSpan = typeof window.FIELD_BOSS_MAX_SPAN === "number" ? window.FIELD_BOSS_MAX_SPAN : 3.9;
+	// 2026/12/03 追加: ステージ11のおにぎりロードだけは、戦闘側の巨大化(battle-scene.ts の
+	// ONIGIRI_LORD_GIANT_HEIGHT / ONIGIRI_LORD_GIANT_SPAN)とそろえて、フィールドでも
+	// 巨大なまま立たせる。通常の決まりだと、金の槌の横幅に引っかかって小さく潰れてしまい、
+	// 戦闘で巨大化した姿との落差が大きかったため。判定は戦闘側と同じ「名前がおにぎりロード」。
+	const isFieldGiantBoss = !!baseType && baseType.name === "おにぎりロード";
+	const fieldGiantTargetHeight = typeof window.ONIGIRI_LORD_GIANT_HEIGHT === "number" ? window.ONIGIRI_LORD_GIANT_HEIGHT : 4.3;
+	const fieldGiantMaxSpan = typeof window.ONIGIRI_LORD_GIANT_SPAN === "number" ? window.ONIGIRI_LORD_GIANT_SPAN : 7.6;
+	const effectiveFieldTargetHeight = isFieldGiantBoss ? fieldGiantTargetHeight : fieldBossTargetHeight;
+	const effectiveFieldMaxSpan = isFieldGiantBoss ? fieldGiantMaxSpan : fieldBossMaxSpan;
+	const fieldBossNormalized = normalizeFieldBossMesh(mesh, effectiveFieldTargetHeight, effectiveFieldMaxSpan);
+	mesh.position.set(x, 0, z);
+	if (window.scene) window.scene.add(mesh);
+	const marker = buildEnemyAlertMarker(true);
+	marker.visible = true;
+	mesh.add(marker);
+	placeFieldBossMarker(marker, fieldBossNormalized.topY, fieldBossNormalized.scale, 2.3);
+	enemies.push({
+		mesh,
+		type: bossType,
+		hp: bossType.baseHp,
+		maxHp: bossType.baseHp,
+		alive: true,
+		isBoss: true,
+		isGuardBoss: true,
+		enemyTypeIdx,
+		wasChasing: false,
+		visionRange: 10.5,
+		visionAngle: Math.cos(Math.PI * .42),
+		wanderTarget: new THREE.Vector3(x, 0, z),
+		wanderTimer: 0,
+		displayLevel: rollDisplayLevelForStage(currentStageNo, true),
+		// 2026/12/09 追加: Lv表示を頭の上に出すための高さ(main.ts が読む)
+		labelHeight: fieldBossNormalized.height + .5
+	});
+}
+/* ---------------------------------------------------------
+ステージオブジェクトの一括削除
+--------------------------------------------------------- */
+function clearStageObjects() {
+	// 2026/12/09 追加(Phase 0): 前フロアの配置台帳を持ち越さない
+	currentPlacementLedger = null;
+	if (typeof mazeSceneGeneration === "number") {
+		mazeSceneGeneration++;
+		window.mazeSceneGeneration = mazeSceneGeneration;
+	}
+	// 2026/12/07 追加(ステージ2もち兵隊): 突進イベントの入力ロックは場面切替で必ず解く
+	// (イベントの途中で場面が変わっても、移動できないまま残らないように)。
+	window.fieldEventLock = false;
+	if (typeof window.disposeLateStageEventMechanic === "function") window.disposeLateStageEventMechanic();
+	// 2026/12/03 追加(dh): 動くチョコ壁も片付ける
+	if (typeof clearMovingChocolateWalls === "function") clearMovingChocolateWalls();
+	// 2026/12/03 追加(dj): 驚き要素5つも片付ける
+	if (typeof clearSurpriseElements === "function") clearSurpriseElements();
+	// 2026/12/03 追加(dm): 隠し部屋も片付ける（壊した記録 brokenCrackedWalls は残る）
+	if (typeof clearHiddenRooms === "function") clearHiddenRooms();
+	// 2026/09/09 追加(ダンジョン探索刷新 Phase2): applyStageMazeSize()でステージ別に
+	// window.MAZE_COLS/MAZE_ROWSを書き換えるようになったため、そのステージから離れた後も
+	// 値が残り続け、次に入った(サイズ指定のない)ステージの床・ミニマップ・座標変換が
+	// 前のステージのサイズのまま狂ってしまう問題があった。ステージ切り替えの起点である
+	// ここで毎回既定値(9x9)へ戻し、サイズを変えたいステージだけが直後に
+	// applyStageMazeSize()で上書きする、という一方向の流れに統一する。
+	window.MAZE_COLS = MAZE_COLS;
+	window.MAZE_ROWS = MAZE_ROWS;
+	const scene = window.scene;
+	mazeWallMeshes.forEach((m) => {
+		if (scene) scene.remove(m);
+		disposeStageGeometry(m);
+	});
+	mazeWallMeshes = [];
+	mazeWallColliders = [];
+	enemies.forEach((e) => {
+		if (e.mesh) {
+			if (scene) scene.remove(e.mesh);
+			disposeStageGeometry(e.mesh);
+		}
+	});
+	enemies.length = 0;
+	stageDecorations.forEach((d) => {
+		if (scene) scene.remove(d);
+		disposeStageGeometry(d);
+	});
+	stageDecorations = [];
+	torches.forEach((t) => {
+		if (scene) scene.remove(t);
+		disposeStageGeometry(t);
+	});
+	torches = [];
+	mazeWarpZones.forEach((z) => {
+		if (z.mesh) {
+			if (scene) scene.remove(z.mesh);
+			disposeStageGeometry(z.mesh);
+		}
+	});
+	mazeWarpZones = [];
+	currentMazeRooms = [];
+	if (typeof window !== "undefined") window.currentMazeRooms = [];
+	isCurrentVillage = false;
+	if (typeof window !== "undefined") window.isCurrentVillage = false;
+	chests.forEach((c) => {
+		if (c.mesh) {
+			if (scene) scene.remove(c.mesh);
+			disposeStageGeometry(c.mesh);
+		}
+	});
+	chests = [];
+	healSpots.forEach((s) => {
+		if (s.mesh) {
+			if (scene) scene.remove(s.mesh);
+			disposeStageGeometry(s.mesh);
+		}
+	});
+	healSpots = [];
+	mysteryElders.forEach((e) => {
+		if (e.mesh) {
+			if (scene) scene.remove(e.mesh);
+			disposeStageGeometry(e.mesh);
+		}
+	});
+	mysteryElders = [];
+	stageSecrets.forEach((s) => {
+		if (s.mesh) {
+			if (scene) scene.remove(s.mesh);
+			disposeStageGeometry(s.mesh);
+		}
+	});
+	stageSecrets = [];
+	corridorEntrances.forEach((c) => {
+		if (c.mesh) {
+			if (scene) scene.remove(c.mesh);
+			disposeStageGeometry(c.mesh);
+		}
+	});
+	corridorEntrances = [];
+	villagerNPCs.forEach((v) => {
+		if (v.mesh) {
+			if (scene) scene.remove(v.mesh);
+			disposeStageGeometry(v.mesh);
+		}
+	});
+	const registry = window.dialogueSpeakerRegistry;
+	if (Array.isArray(registry)) {
+		const live = new Set(villagerNPCs.map((v) => v.mesh));
+		window.dialogueSpeakerRegistry = registry.filter((entry) => !live.has(entry.mesh));
+	}
+	villagerNPCs = [];
+	// 2026/12/03 追加(df): 迷宮のトレーナーNPCも片付ける(村人と同じ)
+	mazeTrainers.forEach((t) => {
+		if (t.mesh) {
+			if (scene) scene.remove(t.mesh);
+			disposeStageGeometry(t.mesh);
+		}
+	});
+	const trainerRegistry = window.dialogueSpeakerRegistry;
+	if (Array.isArray(trainerRegistry)) {
+		const liveTrainers = new Set(mazeTrainers.map((t) => t.mesh));
+		window.dialogueSpeakerRegistry = trainerRegistry.filter((entry) => !liveTrainers.has(entry.mesh));
+	}
+	mazeTrainers = [];
+	mazeTrainerInteractKeyWasDown = false;
+	bossGate = null;
+	obstacles.length = 0;
+	if (typeof resetVillageTown === "function") resetVillageTown();
+	// 2026/12/03 削除(バグ修正の弾): resetStageRandomEvents の呼び出しを消した。
+	// ランダムイベントは未実装のまま残っていた(定義が無い)。謎の老人は別系統で生きている。
+	if (mazeFishingGate && mazeFishingGate.marker) {
+		if (scene) scene.remove(mazeFishingGate.marker);
+		disposeStageGeometry(mazeFishingGate.marker);
+	}
+	mazeFishingGate = null;
+	mazeFishingState = "idle";
+	mazeFishingCastUntil = 0;
+	if (typeof disposeFishingRing === "function") {
+		disposeFishingRing();
+	} else if (typeof fishingRingCtrl !== "undefined" && fishingRingCtrl) {
+		fishingRingCtrl.destroy();
+		fishingRingCtrl = null;
+	}
+	const m = document.getElementById("fishing-ring-modal");
+	if (m) m.style.display = "none";
+	if (typeof window.shrineGates !== "undefined") {
+		window.shrineGates.forEach((g) => {
+			if (g.mesh) {
+				if (scene) scene.remove(g.mesh);
+				disposeStageGeometry(g.mesh);
+			}
+		});
+		window.shrineGates = [];
+	}
+	if (window.shrineHonden) {
+		if (scene) scene.remove(window.shrineHonden);
+		disposeStageGeometry(window.shrineHonden);
+		window.shrineHonden = null;
+	}
+	if (typeof altarGates !== "undefined") {
+		altarGates.forEach((g) => {
+			if (g.mesh) {
+				if (scene) scene.remove(g.mesh);
+				disposeStageGeometry(g.mesh);
+			}
+		});
+		altarGates = [];
+	}
+	if (typeof stage11LightOfferings !== "undefined") {
+		stage11LightOfferings.forEach((o) => {
+			if (o.mesh) {
+				if (scene) scene.remove(o.mesh);
+				disposeStageGeometry(o.mesh);
+			}
+		});
+		stage11LightOfferings = [];
+	}
+	if (typeof switchButtons !== "undefined") {
+		switchButtons.forEach((b) => {
+			if (b.mesh) {
+				if (scene) scene.remove(b.mesh);
+				disposeStageGeometry(b.mesh);
+			}
+		});
+		switchButtons = [];
+	}
+	if (typeof switchGates !== "undefined") {
+		switchGates.forEach((g) => {
+			if (g.handle) {
+				if (scene) scene.remove(g.handle);
+				disposeStageGeometry(g.handle);
+			}
+		});
+		switchGates = [];
+	}
+	// 2026/12/09 追加(迷宮再設計 Phase 2): 共通システムの状態を片付ける
+	// (メッシュ自体は stageDecorations / mazeWallMeshes の片付けで消える)
+	if (typeof nutritionDoors !== "undefined") nutritionDoors = [];
+	if (typeof crackedSecrets !== "undefined") crackedSecrets = [];
+	if (typeof hiddenPitfalls !== "undefined") hiddenPitfalls = [];
+	if (typeof returnLadders !== "undefined") returnLadders = [];
+	if (typeof jellyRects !== "undefined") {
+		jellyRects = [];
+		jellySlideDir = null;
+		jellyPitfallTiles = [];
+		jellyHintShown = false;
+	}
+	// 2026/09/18追加: ステージ6の干潮/満潮バッジ(#stage6-tide-badge)がstopStage6TideCycle()
+	// を呼ぶ場所が無く、一度表示されると島マップ等に戻っても最後の表示("満潮"等)が
+	// 残り続けてしまうバグがあったため、ステージ離脱の共通処理であるここで必ず片付ける。
+	if (typeof window.stopStage6TideCycle === "function") window.stopStage6TideCycle();
+}
+let stageSecretHintUntil = 0;
+let stageSecretInteractionUntil = 0;
+function createHiddenSecretMarker(x, z) {
+	const group = new THREE.Group();
+	const marker = new THREE.Mesh(new THREE.SphereGeometry(.24, 10, 10), new THREE.MeshStandardMaterial({
+		color: 8832639,
+		flatShading: true,
+		roughness: .85,
+		emissive: 0xffe27a,
+		emissiveIntensity: .2
+	}));
+	marker.position.y = .22;
+	marker.castShadow = true;
+	group.add(marker);
+	const sparkle = new THREE.Mesh(new THREE.OctahedronGeometry(.09, 0), new THREE.MeshBasicMaterial({
+		color: 0xfff3b0,
+		transparent: true,
+		opacity: .85
+	}));
+	sparkle.position.y = .72;
+	group.add(sparkle);
+	const glowLight = new THREE.PointLight(0xffe6a0, .55, 2.6);
+	glowLight.position.y = .5;
+	group.add(glowLight);
+	group.position.set(x, 0, z);
+	group.userData.sparkle = sparkle;
+	group.userData.marker = marker;
+	group.userData.glowLight = glowLight;
+	group.userData.bobTime = Math.random() * Math.PI * 2;
+	return group;
+}
+function placeHiddenStageSecret(x, z, opts = {}) {
+	const mesh = createHiddenSecretMarker(x, z);
+	mesh.userData.hidden = true;
+	if (window.scene) window.scene.add(mesh);
+	stageDecorations.push(mesh);
+	stageSecrets.push(Object.assign({
+		x,
+		z,
+		mesh,
+		resolved: false
+	}, opts));
+}
+function revealStageSecret(secret) {
+	// 2026/12/09 追加(迷宮再設計 Phase 1): メモ等の会話は読み直せるよう解決済みにしない
+	if (secret.kind === "dialogue") {
+		const lines = secret.lines;
+		if (Array.isArray(lines) && typeof window.showDialogue === "function") {
+			window.showDialogue(lines);
+		} else if (typeof window.showToast === "function") {
+			window.showToast(String(secret.message || "メモが ある"));
+		}
+		return;
+	}
+	secret.resolved = true;
+	// 空っぽ宝箱は開いた宝箱の見た目を残すので、メッシュを取り除かない
+	if (secret.mesh && secret.kind !== "emptyChest") {
+		if (window.scene) window.scene.remove(secret.mesh);
+		stageDecorations = stageDecorations.filter((d) => d !== secret.mesh);
+	}
+	if (secret.kind === "chest") {
+		spawnChest(secret.x, secret.z, false, secret.id);
+		if (typeof window.showToast === "function") window.showToast(String(secret.message || "ひみつの たからばこを みつけた！"));
+	} else if (secret.kind === "enemy") {
+		spawnEnemy(secret.x, secret.z, secret.allowedIndices || [
+			0,
+			2,
+			4,
+			5
+		]);
+		if (typeof window.showToast === "function") window.showToast("どこからか かくれたモンスターが あらわれた！");
+	} else if (secret.kind === "emptyChest") {
+		// 2026/12/09 追加(迷宮再設計 Phase 1): ステージ1の最初の宝箱は空っぽで、
+		// モンスターが飛び出して会話→戦闘チュートリアルへつなぐ
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.chest === "function") window.SFX.chest();
+		if (typeof triggerChestOpenAnimation === "function") triggerChestOpenAnimation({ mesh: secret.mesh });
+		const spawnTutorialFromChest = () => {
+			spawnEnemy(secret.x, secret.z, [0]);
+			const tutorialEnemy = enemies[enemies.length - 1];
+			if (tutorialEnemy) {
+				tutorialEnemy.isTutorialEnemy = true;
+				tutorialEnemy.maxHp = Math.round(tutorialEnemy.maxHp * 2.2);
+				tutorialEnemy.hp = tutorialEnemy.maxHp;
+			}
+			if (typeof window.showToast === "function") window.showToast("宝箱から モンスターが とびだした！");
+		};
+		if (typeof window.showDialogueOnce === "function" && typeof window.STORY !== "undefined" && window.STORY.stage1EmptyChest) {
+			window.showDialogueOnce("seenStage1EmptyChest", window.STORY.stage1EmptyChest, spawnTutorialFromChest);
+		} else {
+			spawnTutorialFromChest();
+		}
+	}
+}
+function updateStageInteractables(dt = .016) {
+	if (currentMapMode !== "stage" || !stageSecrets.length) return;
+	for (const secret of stageSecrets) {
+		if (secret.resolved || !secret.mesh || !secret.mesh.userData.sparkle) continue;
+		const u = secret.mesh.userData;
+		u.bobTime += dt;
+		u.sparkle.position.y = .72 + Math.sin(u.bobTime * 1.8) * .08;
+		u.sparkle.rotation.y += dt * 1.4;
+		const pulse = .55 + Math.sin(u.bobTime * 2.2) * .35;
+		if (u.glowLight) u.glowLight.intensity = .35 + pulse * .4;
+		if (u.marker) u.marker.material.emissiveIntensity = .12 + pulse * .18;
+	}
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	// 2026/09/01 修正: 宝箱確認は汎用ConfirmDialogに移行したので window.confirmDialogOpen を見る。
+	// 2026/09/03 修正: ゲート確認(ボスの間)も同じく汎用ConfirmDialogへ移行したため、
+	// window.confirmDialogOpen 側のチェックだけで両方カバーされるようになった。
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (window.battleState) return;
+	const player = window.player;
+	const keys = window.keys || {};
+	if (!player) return;
+	for (const secret of stageSecrets) {
+		if (secret.resolved) continue;
+		const dist = Math.hypot(player.position.x - secret.x, player.position.z - secret.z);
+		if (dist > 1.7) continue;
+		if ((keys["z"] || keys["enter"]) && performance.now() > stageSecretInteractionUntil) {
+			stageSecretInteractionUntil = performance.now() + 900;
+			revealStageSecret(secret);
+			return;
+		}
+		if (performance.now() > stageSecretHintUntil) {
+			stageSecretHintUntil = performance.now() + 2200;
+			if (typeof window.showToast === "function") window.showToast(`${interactPressLabel()} しらべる`);
+		}
+	}
+}
+/** 迷路突入時、屋外の明るいフォグ/ライティングから暗い洞窟風の雰囲気に切り替える */
+function setDungeonAtmosphere() {
+	const scene = window.scene;
+	const hemi = window.hemi;
+	const sun = window.sun;
+	if (scene && scene.fog) {
+		scene.fog.color.setHex(1314584);
+		scene.fog.near = 6;
+		scene.fog.far = 26;
+		scene.background.setHex(1314584);
+	}
+	// 2026/09/08 修正: 「マップが暗すぎて見れない」との指摘を受け、雰囲気は保ちつつ
+	// 視認性を確保する方向に引き上げ(hemi 0.35→0.55, sun 0.15→0.3)
+	if (hemi) hemi.intensity = .69;
+	if (sun) sun.intensity = .35;
+	// 時間帯のライティングは weather-time.ts 側の経路で効いている。
+	// (旧 window.applyFieldMood 呼び出しは定義が無く無動作だったため 2026/12/04 判断バッチで削除)
+}
+let mazeFishingGate = null;
+let mazeFishingState = "idle";
+let mazeFishingCooldownUntil = 0;
+// キャストの放物線アニメーションが終わる時刻。これより前は updateMazeFishingGate が
+// マーカーのY(上下動)を書かない(放物線側と競合させないため。詳細は下のbob処理の注記)
+let mazeFishingCastUntil = 0;
+let mazeFishingInteractKeyWasDown = false;
+let mazeFishingHintUntil = 0;
+// 2026/12/03 追加: 釣りの挑戦ごとの通し番号。古い挑戦のタイマー(戦闘・会話待ちのリトライ含む)が
+// 新しい挑戦を巻き込んで止めないようにする。
+let mazeFishingAttemptId = 0;
+/** 迷路の釣りを中断する (2026/12/03 追加)。アタリ中のリングも片付ける。えさは戻さない */
+function cancelMazeFishing() {
+	if (mazeFishingState === "idle") return;
+	if (mazeFishingState === "bite") {
+		const modal = document.getElementById("fishing-ring-modal");
+		if (modal) modal.style.display = "none";
+		if (typeof window.disposeFishingRing === "function") window.disposeFishingRing();
+	}
+	mazeFishingState = "idle";
+}
+function placeMazeFishingGate(spotX, spotZ, wallSpecs) {
+	const marker = typeof window.buildFishingSpotMarker === "function" ? window.buildFishingSpotMarker() : null;
+	if (marker) {
+		marker.position.set(spotX, 1.4, spotZ);
+		if (window.scene) window.scene.add(marker);
+		stageDecorations.push(marker);
+	}
+	const wallHandles = wallSpecs.map((w) => addRemovableWallSegment(w.cx, w.cz, w.w, w.d));
+	mazeFishingGate = {
+		x: spotX,
+		z: spotZ,
+		marker,
+		wallHandles,
+		resolved: false
+	};
+	mazeFishingState = "idle";
+}
+/** 釣りゲートが未解決でマーカーが動き続けているか (main.ts の影マップ更新判定用。
+*  マーカーは会話中も毎フレーム上下するため、ゲートがある間は影を止めない) */
+function isMazeFishingGateActive() {
+	return !!mazeFishingGate && !mazeFishingGate.resolved;
+}
+window.isMazeFishingGateActive = isMazeFishingGateActive;
+function updateMazeFishingGate() {
+	if (!mazeFishingGate || mazeFishingGate.resolved) return;
+	// 2026/12/03 修正: キャスト中(放物線アニメーションの550ms)はマーカーのYを書かない。
+	// animateFishingCastArc は rAF 経由で描画の後に走るため、以前はこの上下動が毎フレーム
+	// 描画直前に勝ち、放物線の高さ(+0.9)が一度も画面に出ず、マーカーがプレイヤーの位置へ
+	// 瞬間移動してから水平に滑って見えていた(釣り中の「画面が変」の一因)。
+	if (mazeFishingGate.marker && performance.now() >= mazeFishingCastUntil) {
+		mazeFishingGate.marker.position.y = 1.4 + Math.sin(performance.now() * .0014) * .08;
+	}
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	// 2026/09/01 修正: 宝箱確認は汎用ConfirmDialogに移行したので window.confirmDialogOpen を見る。
+	// 2026/09/03 修正: ゲート確認(ボスの間)も同じく汎用ConfirmDialogへ移行したため、
+	// window.confirmDialogOpen 側のチェックだけで両方カバーされるようになった。
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (typeof window.fishingStartConfirmOpen !== "undefined" && window.fishingStartConfirmOpen) return;
+	if (window.battleState) return;
+	const player = window.player;
+	const keys = window.keys || {};
+	if (!player) return;
+	const dist = Math.hypot(player.position.x - mazeFishingGate.x, player.position.z - mazeFishingGate.z);
+	const near = dist <= 1.9;
+	// 2026/12/03 追加: 待機・アタリ中にゲートから離れたら釣りを中断する（島の桟橋と同じ）。
+	// 島側の updateFishingProximity にはあったのに、迷路側には無かった穴。
+	if ((mazeFishingState === "waiting" || mazeFishingState === "bite") && dist > 2.5) {
+		cancelMazeFishing();
+		if (typeof window.showToast === "function") window.showToast("ゲートから 離れたので 釣りを やめた……");
+		return;
+	}
+	const keyDown = !!(keys["z"] || keys["enter"] || keys[" "]);
+	const justPressed = keyDown && !mazeFishingInteractKeyWasDown;
+	mazeFishingInteractKeyWasDown = keyDown;
+	if (near && mazeFishingState === "idle" && performance.now() > mazeFishingHintUntil) {
+		mazeFishingHintUntil = performance.now() + 2200;
+		if (typeof window.fishingRodTier === "undefined" || window.fishingRodTier <= 0) {
+			if (typeof window.showToast === "function") window.showToast("つりざおがない……島のタケオに 相談してみよう");
+		} else if (!(typeof window.hasAnyFishingBait === "function" ? window.hasAnyFishingBait() : typeof window.baitCount === "number" && window.baitCount > 0)) {
+			if (typeof window.showToast === "function") window.showToast("えさがない……どうぐやで買ってこよう");
+		} else {
+			if (typeof window.showToast === "function") window.showToast(`${interactKeyDeLabel()} つりを する（魚を釣らないと この先へ進めない）`);
+		}
+	}
+	if (mazeFishingState === "bite") {
+		if (justPressed && typeof fishingRingCtrl !== "undefined" && fishingRingCtrl) fishingRingCtrl.press();
+		return;
+	}
+	if (!near || !justPressed) return;
+	if (mazeFishingState === "idle") {
+		// 2026/12/03 追加: クールダウン中にZを押しても何も起きず、壊れたように見えていたので一言出す(島と同じ)
+		if (performance.now() < mazeFishingCooldownUntil) {
+			if (typeof window.showToast === "function") window.showToast("つりの じゅんびちゅう…… もうすこし まってね");
+			return;
+		}
+		requestStartMazeFishing();
+	}
+}
+function requestStartMazeFishing() {
+	if (mazeFishingState !== "idle") return;
+	if (typeof window.fishingRodTier === "undefined" || window.fishingRodTier <= 0) {
+		if (typeof window.showToast === "function") window.showToast("つりざおを 持っていないよ。島の タケオに 相談してみよう！");
+		return;
+	}
+	if (!(typeof window.hasAnyFishingBait === "function" ? window.hasAnyFishingBait() : typeof window.baitCount === "number" && window.baitCount > 0)) {
+		if (typeof window.showToast === "function") window.showToast("えさが ない！ どうぐやで えさを 買ってこよう！");
+		return;
+	}
+	if (typeof window.showFishingStartConfirm !== "function") {
+		startMazeFishing();
+		return;
+	}
+	window.showFishingStartConfirm(startMazeFishing);
+}
+function startMazeFishing() {
+	if (mazeFishingState !== "idle") return;
+	if (typeof window.fishingRodTier === "undefined" || window.fishingRodTier <= 0) {
+		if (typeof window.showToast === "function") window.showToast("つりざおを 持っていないよ。島の タケオに 相談してみよう！");
+		return;
+	}
+	if (!(typeof window.hasAnyFishingBait === "function" ? window.hasAnyFishingBait() : typeof window.baitCount === "number" && window.baitCount > 0)) {
+		if (typeof window.showToast === "function") window.showToast("えさが ない！ どうぐやで えさを 買ってこよう！");
+		return;
+	}
+	// 2026/12/03 修正: えさの消費は spendFishingBait にまとめた。以前は window.baitCount だけを
+	// 減らしており、let の baitCount が古いままになって次に島で釣ったときに消えていた(えさ無料バグ)。
+	if (typeof window.spendFishingBait === "function") {
+		if (!window.spendFishingBait(1)) {
+			if (typeof window.showToast === "function") window.showToast("えさが ない！ どうぐやで えさを 買ってこよう！");
+			return;
+		}
+	} else if (typeof window.baitCount === "number") {
+		window.baitCount--;
+		if (typeof window.saveGame === "function") window.saveGame(false);
+	}
+	const rodTiers = window.FISHING_ROD_TIERS || [];
+	const rodTierIdx = typeof window.fishingRodTier === "number" ? window.fishingRodTier : 1;
+	const rod = rodTiers[rodTierIdx] || {
+		waitMin: 1200,
+		waitMax: 3e3
+	};
+	mazeFishingState = "waiting";
+	// 2026/12/03 追加: 挑戦の通し番号を進める(古い挑戦のタイマーが新しい挑戦を止めないようにする)。
+	const attemptId = ++mazeFishingAttemptId;
+	if (typeof window.showToast === "function") window.showToast("つりざおを なげた……");
+	const player = window.player;
+	if (mazeFishingGate && mazeFishingGate.marker && player && typeof window.animateFishingCastArc === "function") {
+		mazeFishingCastUntil = performance.now() + 550;
+		window.animateFishingCastArc(mazeFishingGate.marker, player.position.x, player.position.z, mazeFishingGate.x, mazeFishingGate.z);
+	}
+	const waitMs = rod.waitMin + Math.random() * (rod.waitMax - rod.waitMin);
+	const biteGeneration = typeof mazeSceneGeneration === "number" ? mazeSceneGeneration : null;
+	setTimeout(() => triggerMazeFishingBite(rod, biteGeneration, attemptId), waitMs);
+}
+function triggerMazeFishingBite(rod, biteGeneration, attemptId) {
+	// 2026/12/03 追加: 古い挑戦のタイマーは何もしない(新しい挑戦を巻き込まない)。
+	if (typeof attemptId === "number" && attemptId !== mazeFishingAttemptId) return;
+	if (mazeFishingState !== "waiting") return;
+	const sceneChanged = biteGeneration !== null && typeof mazeSceneGeneration === "number" && mazeSceneGeneration !== biteGeneration;
+	if (sceneChanged) {
+		mazeFishingState = "idle";
+		return;
+	}
+	// 2026/12/03 追加: 戦闘中・会話中はアタリを出さない。リングが戦闘画面・会話の上に
+	// 割り込む事故を防ぐ(島側は isIslandMenuOpen で待つが、迷路側は戦闘・会話を別に見ていた)。
+	// 終わるまで300msごとに再チェックする(メニュー待ちと同じやり方)。
+	if (typeof window.battleState !== "undefined" && window.battleState) {
+		setTimeout(() => triggerMazeFishingBite(rod, biteGeneration, attemptId), 300);
+		return;
+	}
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) {
+		setTimeout(() => triggerMazeFishingBite(rod, biteGeneration, attemptId), 300);
+		return;
+	}
+	if (typeof window.isFieldMenuOpen === "function" && window.isFieldMenuOpen()) {
+		setTimeout(() => triggerMazeFishingBite(rod, biteGeneration, attemptId), 300);
+		return;
+	}
+	mazeFishingState = "bite";
+	// 2026/12/03 変更: 魚種をあわせの前に抽選し、リングに渡す（島と同じ。レア魚ほど難しい）。
+	const pendingCatch = typeof window.pickFishCatch === "function" ? window.pickFishCatch(typeof window.fishingRodTier === "number" ? window.fishingRodTier : 1) : null;
+	if (typeof window.openFishingRingUI === "function") {
+		window.openFishingRingUI(rod, (success) => landMazeFish(success, pendingCatch), pendingCatch);
+	} else {
+		if (typeof window.showToast === "function") window.showToast(`！！ なにか かかった！ ${interactKeyDeLabel()} あわせろ！`);
+		landMazeFish(true, pendingCatch);
+	}
+}
+function landMazeFish(success, catchInfo) {
+	mazeFishingState = "idle";
+	mazeFishingCooldownUntil = performance.now() + 900;
+	if (!success) {
+		if (typeof window.showToast === "function") window.showToast("……にげられた");
+		return;
+	}
+	if (!mazeFishingGate) return;
+	const gate = mazeFishingGate;
+	gate.resolved = true;
+	gate.wallHandles.forEach((h) => removeRemovableWallSegment(h));
+	if (gate.marker) {
+		if (window.scene) window.scene.remove(gate.marker);
+		stageDecorations = stageDecorations.filter((d) => d !== gate.marker);
+	}
+	// 2026/12/03 修正: 釣った魚を在庫に入れる。以前は window.fishCount++ だけで、
+	// fishStock に入らずカットインも出ず、セーブもローカル fishCount のため
+	// 次に島で釣ると迷路分が消えていた。道を開く役割はそのまま残す。
+	const caught = catchInfo || (typeof window.pickFishCatch === "function" ? window.pickFishCatch(typeof window.fishingRodTier === "number" ? window.fishingRodTier : 1) : null);
+	if (caught && typeof window.addCaughtFishToStock === "function") {
+		window.addCaughtFishToStock(caught);
+	}
+	// 2026/12/03 削除(小バグA-8): 旧フォールバック window.fishCount++ は消す。
+	// window.fishCount は let fishCount のコピー(数値)なので、増やしても直後の
+	// saveGame(let を読む)に反映されず消えていた。addCaughtFishToStock 経由が本筋。
+	if (typeof window.saveGame === "function") window.saveGame(false);
+	// 2026/12/09 修正(実機動画の順序バグ): レシピ通知は addCaughtFishToStock が待ち行列に入れ、
+	// 結果ダイアログを閉じた後に出る。道が開く通知もダイアログの後に出す。
+	const gateOpenedNotice = () => {
+		if (typeof window.showToast === "function") window.showToast("魚が つれた！ 道が ひらけた！");
+		if (typeof window.SFX !== "undefined" && typeof window.SFX.levelUp === "function") window.SFX.levelUp();
+	};
+	if (caught && typeof window.showFishCatchCutin === "function") {
+		window.showFishCatchCutin(caught, gateOpenedNotice);
+	} else {
+		gateOpenedNotice();
+	}
+}
+/** 森の中の雰囲気に切り替える (2026/07/25 追加: ステージ2「わがしのしま」用) */
+function setForestAtmosphere() {
+	const scene = window.scene;
+	const hemi = window.hemi;
+	const sun = window.sun;
+	if (scene && scene.fog) {
+		scene.fog.color.setHex(1320463);
+		scene.fog.near = 7;
+		scene.fog.far = 24;
+		scene.background.setHex(1847318);
+	}
+	// 2026/12/05 底上げ: 床色が暗めで合計 1.04 は低めだったため、森の色味はそのままに
+	// 光だけ少し引き上げた(合計 1.04→1.12)。
+	if (hemi) hemi.intensity = .74;
+	if (sun) sun.intensity = .38;
+	// 時間帯のライティングは weather-time.ts 側の経路で効いている。
+	// (旧 window.applyFieldMood 呼び出しは定義が無く無動作だったため 2026/12/04 判断バッチで削除)
+}
+/** 南国の明るい雰囲気に切り替える (2026/07/28 追加: ステージ3「フルーツパーラーのしま」用) */
+function setBeachAtmosphere() {
+	const scene = window.scene;
+	const hemi = window.hemi;
+	const sun = window.sun;
+	if (scene && scene.fog) {
+		scene.fog.color.setHex(9427168);
+		scene.fog.near = 9;
+		scene.fog.far = 30;
+		scene.background.setHex(7129048);
+	}
+	if (hemi) hemi.intensity = .78;
+	if (sun) sun.intensity = .46;
+	// 時間帯のライティングは weather-time.ts 側の経路で効いている。
+	// (旧 window.applyFieldMood 呼び出しは定義が無く無動作だったため 2026/12/04 判断バッチで削除)
+}
+/** 荒波の海の雰囲気に切り替える (2026/07/28 追加: ステージ4「カニ軍団のしま」用) */
+function setSeaAtmosphere() {
+	const scene = window.scene;
+	const hemi = window.hemi;
+	const sun = window.sun;
+	if (scene && scene.fog) {
+		scene.fog.color.setHex(1854046);
+		scene.fog.near = 8;
+		scene.fog.far = 27;
+		scene.background.setHex(1325128);
+	}
+	if (hemi) hemi.intensity = .74;
+	if (sun) sun.intensity = .4;
+	// 時間帯のライティングは weather-time.ts 側の経路で効いている。
+	// (旧 window.applyFieldMood 呼び出しは定義が無く無動作だったため 2026/12/04 判断バッチで削除)
+}
+/** ステージ4用: 地面をゆらゆら揺れる海面風に見せるための小さな変形を与える */
+function updateSeaStageFloor() {
+	if (currentStageNo !== 4 || !mazeFloorMesh) return;
+	const t = performance.now() * .001;
+	mazeFloorMesh.position.y = .01 + Math.sin(t * 1.7) * .008;
+	mazeFloorMesh.rotation.z = Math.sin(t * .8) * .012;
+	if (mazeFloorMesh.material && mazeFloorMesh.material.map) {
+		mazeFloorMesh.material.map.offset.x = t * .03 % 1;
+	}
+}
+/** 幻想的な修行の場の雰囲気に切り替える (2026/07/28 追加: ステージ5「海の精霊の修行の場」用) */
+function setSpiritAtmosphere() {
+	const scene = window.scene;
+	const hemi = window.hemi;
+	const sun = window.sun;
+	// 2026/09/28 修正: 「ステージがまぶしい」報告を受けて調整。空・霧・環境光強度が揃って
+	// ほぼ白に近い色/最大値になっており、幻想的というより単に画面が白飛びして見えていた。
+	// 色味(氷/水の精霊らしい水色)は保ったまま、白すぎない濃さに寄せてある。
+	if (scene && scene.fog) {
+		scene.fog.color.setHex(0xb8dde6);
+		scene.fog.near = 7;
+		scene.fog.far = 24;
+		scene.background.setHex(0x9ecbdc);
+	}
+	if (hemi) hemi.intensity = .78;
+	if (sun) sun.intensity = .46;
+	// 時間帯のライティングは weather-time.ts 側の経路で効いている。
+	// (旧 window.applyFieldMood 呼び出しは定義が無く無動作だったため 2026/12/04 判断バッチで削除)
+}
+/**
+* プレイヤー/パーティの足元にイカダを表示するかどうかを切り替える (2026/07/28 追加)
+*/
+function setRaftVisual(enabled) {
+	const fieldPartyModels = window.fieldPartyModels || [];
+	const targets = [window.player, ...fieldPartyModels];
+	targets.forEach((m) => {
+		if (!m) return;
+		if (enabled) {
+			if (m.userData.raftMesh) return;
+			const raft = typeof window.buildRaft === "function" ? window.buildRaft() : new THREE.Group();
+			raft.position.y = -.05;
+			m.add(raft);
+			m.userData.raftMesh = raft;
+		} else if (m.userData.raftMesh) {
+			m.remove(m.userData.raftMesh);
+			m.userData.raftMesh = null;
+		}
+	});
+}
+/* =========================================================
+学びの回廊 入口用の鳥居モデル・神社アリーナ
+========================================================= */
+function buildShrineTorii(accentColor = 0xc0392b) {
+	const group = new THREE.Group();
+	const woodMat = new THREE.MeshStandardMaterial({
+		color: accentColor,
+		roughness: .9,
+		flatShading: true
+	});
+	const darkWood = new THREE.MeshStandardMaterial({
+		color: 4004868,
+		roughness: .9,
+		flatShading: true
+	});
+	[-1.8, 1.8].forEach((x) => {
+		const pillar = new THREE.Mesh(new THREE.CylinderGeometry(.2, .2, 4.5, 8), woodMat);
+		pillar.position.set(x, 2.25, 0);
+		pillar.castShadow = true;
+		group.add(pillar);
+	});
+	const kasagi = new THREE.Mesh(new THREE.BoxGeometry(5.2, .35, .4), darkWood);
+	kasagi.position.set(0, 4.5, 0);
+	kasagi.castShadow = true;
+	group.add(kasagi);
+	const shimaki = new THREE.Mesh(new THREE.BoxGeometry(4.8, .25, .35), woodMat);
+	shimaki.position.set(0, 4.2, 0);
+	shimaki.castShadow = true;
+	group.add(shimaki);
+	const nuki = new THREE.Mesh(new THREE.BoxGeometry(4.4, .2, .15), woodMat);
+	nuki.position.set(0, 3.2, 0);
+	nuki.castShadow = true;
+	group.add(nuki);
+	return group;
+}
+function buildShrineHonden() {
+	const group = new THREE.Group();
+	const baseMat = new THREE.MeshStandardMaterial({
+		color: 4004868,
+		roughness: .9
+	});
+	const wallMat = new THREE.MeshStandardMaterial({
+		color: 9139029,
+		roughness: .9
+	});
+	const roofMat = new THREE.MeshStandardMaterial({
+		color: 1713434,
+		roughness: .9
+	});
+	const doorMat = new THREE.MeshStandardMaterial({
+		color: 9109504,
+		roughness: .5
+	});
+	const base = new THREE.Mesh(new THREE.BoxGeometry(6, .5, 5), baseMat);
+	base.position.set(0, .25, 0);
+	base.castShadow = true;
+	base.receiveShadow = true;
+	group.add(base);
+	const body = new THREE.Mesh(new THREE.BoxGeometry(5, 3, 4), wallMat);
+	body.position.set(0, 2, 0);
+	body.castShadow = true;
+	body.receiveShadow = true;
+	group.add(body);
+	const roof = new THREE.Mesh(new THREE.ConeGeometry(4.5, 2, 4), roofMat);
+	roof.rotation.y = Math.PI / 4;
+	roof.position.set(0, 4.5, 0);
+	roof.castShadow = true;
+	group.add(roof);
+	const door = new THREE.Mesh(new THREE.BoxGeometry(1.6, 2.2, .2), doorMat);
+	door.position.set(0, 1.6, 2);
+	group.add(door);
+	group.userData.door = door;
+	return group;
+}
+function setShrineAtmosphere() {
+	const scene = window.scene;
+	const hemi = window.hemi;
+	const sun = window.sun;
+	if (scene) {
+		scene.background.setHex(1841456);
+		if (scene.fog) {
+			scene.fog.color.setHex(1841456);
+			scene.fog.near = 6;
+			scene.fog.far = 26;
+		}
+	}
+	if (typeof wallMat !== "undefined") wallMat.color.setHex(2829117);
+	if (typeof mazeFloorMat !== "undefined") mazeFloorMat.color.setHex(1973802);
+	if (hemi) hemi.intensity = .64;
+	if (sun) sun.intensity = .37;
+}
+let shrineGates = [];
+let shrineGateWasNear = false;
+function setupShrineArena(stageNo) {
+	currentMapMode = "corridor";
+	shrineGateWasNear = false;
+	const bgmPaths = window.BGM_PATHS || {};
+	const getBoss = typeof window.getBossBgm === "function" ? window.getBossBgm(stageNo) : bgmPaths.boss1;
+	if (typeof window.playBgm === "function") window.playBgm(bgmPaths.shrine || bgmPaths.boss2 || getBoss);
+	clearStageObjects();
+	setupMazeFloor();
+	setShrineAtmosphere();
+	if (typeof minimapWrapEl !== "undefined" && minimapWrapEl) minimapWrapEl.style.display = "none";
+	const pathLen = 30;
+	const wallThick = typeof window.WALL_THICKNESS === "number" ? window.WALL_THICKNESS : .5;
+	addWallSegment(4, 0, wallThick, pathLen);
+	addWallSegment(-4, 0, wallThick, pathLen);
+	addWallSegment(0, -pathLen / 2, 8, wallThick);
+	addWallSegment(0, pathLen / 2, 8, wallThick);
+	for (let z = 10; z >= -10; z -= 5) {
+		spawnTorch(3, z);
+		spawnTorch(-3, z);
+	}
+	const honden = buildShrineHonden();
+	honden.position.set(0, 0, -11);
+	if (window.scene) window.scene.add(honden);
+	stageDecorations.push(honden);
+	window.shrineHonden = honden;
+	const gateZPositions = [
+		6,
+		0,
+		-6
+	];
+	shrineGates = [];
+	gateZPositions.forEach((z, i) => {
+		const torii = buildShrineTorii(0xe74c3c);
+		torii.position.set(0, 0, z);
+		if (window.scene) window.scene.add(torii);
+		stageDecorations.push(torii);
+		shrineGates.push({
+			mesh: torii,
+			z,
+			questionIdx: i,
+			answered: false
+		});
+	});
+	const player = window.player;
+	if (player) {
+		player.position.set(0, 0, 13);
+		player.rotation.y = Math.PI;
+	}
+	const fieldPartyModels = window.fieldPartyModels || [];
+	fieldPartyModels.forEach((m, i) => m.position.set(0, 0, 13 + 1.2 * (i + 1)));
+	if (typeof window.initShrineQuizzes === "function") {
+		window.initShrineQuizzes(stageNo);
+	}
+}
+window.setupShrineArena = setupShrineArena;
+function shineShrineHonden() {
+	if (!window.shrineHonden) return;
+	const door = window.shrineHonden.userData.door;
+	if (door) {
+		door.material.emissive.setHex(0xffaa00);
+		door.material.emissiveIntensity = .8;
+	}
+	const light = new THREE.PointLight(0xffaa00, 1.5, 10);
+	light.position.set(0, 2, 3);
+	window.shrineHonden.add(light);
+}
+window.shineShrineHonden = shineShrineHonden;
+function updateShrineGateProximity() {
+	if (currentMapMode !== "corridor" || !shrineGates || shrineGates.length === 0) return;
+	if (typeof window.dialogueOpen !== "undefined" && window.dialogueOpen) return;
+	const gate = shrineGates.filter((g) => !g.answered).sort((a, b) => a.questionIdx - b.questionIdx)[0];
+	if (!gate) {
+		shrineGateWasNear = false;
+		return;
+	}
+	const player = window.player;
+	if (!player) return;
+	const dist = Math.abs(player.position.z - gate.z);
+	const inRange = dist < 2 && Math.abs(player.position.x) < 3;
+	if (inRange && !shrineGateWasNear && typeof window.openShrineQuiz === "function") {
+		window.openShrineQuiz(gate.questionIdx);
+	}
+	shrineGateWasNear = inRange;
+}
+function reloadCurrentStage(stageNo) {
+	currentMapMode = "stage";
+	clearStageObjects();
+	const floorFn = window["setupStage" + stageNo + "Floor1"];
+	const setupFn = typeof floorFn === "function" ? floorFn : window["setupStage" + stageNo];
+	if (typeof setupFn === "function") {
+		setupFn();
+	} else {
+		console.warn("[reloadCurrentStage] setupStage" + stageNo + "（Floor1） が見つかりません。フィールドの雰囲気だけ復元します。");
+		if (typeof window.resetFieldAtmosphere === "function") window.resetFieldAtmosphere();
+	}
+}
+window.reloadCurrentStage = reloadCurrentStage;
+let mazeWarpZones = [];
+let mazeWarpSpawnedForGeneration = -1;
+let mazeWarpCooldownUntil = 0;
+/** 渦の見た目(2重リング+発光コア)を生成する */
+function buildWarpPortal() {
+	const g = new THREE.Group();
+	const ringMat = new THREE.MeshBasicMaterial({
+		color: 0x9a5fff,
+		transparent: true,
+		opacity: .85
+	});
+	const ring = new THREE.Mesh(new THREE.TorusGeometry(.55, .09, 12, 28), ringMat);
+	ring.rotation.x = Math.PI / 2;
+	ring.position.y = .5;
+	g.add(ring);
+	const ring2Mat = new THREE.MeshBasicMaterial({
+		color: 6285567,
+		transparent: true,
+		opacity: .6
+	});
+	const ring2 = new THREE.Mesh(new THREE.TorusGeometry(.36, .05, 10, 24), ring2Mat);
+	ring2.rotation.x = Math.PI / 2;
+	ring2.position.y = .5;
+	g.add(ring2);
+	const coreMat = new THREE.MeshBasicMaterial({ color: 0xf0e6ff });
+	const core = new THREE.Mesh(new THREE.SphereGeometry(.15, 10, 10), coreMat);
+	core.position.y = .5;
+	g.add(core);
+	g.userData.ring = ring;
+	g.userData.ring2 = ring2;
+	g.userData.phase = Math.random() * Math.PI * 2;
+	return g;
+}
+/**
+* 2026/11/11 追加: その座標が「迷路グリッドの内側」か。ふしぎな渦は迷路グリッド(部屋の座標)の世界でしか
+* 成り立たないので、村・入口・回廊など「グリッド外の小さな場所」にいる時は発動させない/行き先にしない。
+*/
+function isInsideMazeGrid(x, z, margin = 1.5) {
+	const minX = cellToWorldX(0) - margin, maxX = cellToWorldX(MAZE_COLS - 1) + margin;
+	const minZ = cellToWorldZ(0) - margin, maxZ = cellToWorldZ(MAZE_ROWS - 1) + margin;
+	return x >= minX && x <= maxX && z >= minZ && z <= maxZ;
+}
+/** 2026/11/11 追加: ゲート(ボスの間・階段)や回廊の入口に近い座標か。渦の設置/着地の候補から外す。 */
+function isNearWarpKeepout(x, z, r = 3) {
+	if (bossGate && bossGate.x !== null && bossGate.z !== null && Math.hypot(x - bossGate.x, z - bossGate.z) < r) return true;
+	return corridorEntrances.some((c) => c.mesh && Math.hypot(x - c.mesh.position.x, z - c.mesh.position.z) < r);
+}
+/**
+* 現在のマップ(部屋が2つ以上あるルーム&コリドー型マップ限定)に、確率で
+* 渦を1箇所だけ出現させる。mazeSceneGeneration(部屋/ステージ切替のたびに
+* clearStageObjects()側でインクリメントされるカウンタ)を見て、同じ生成に
+* つき1回だけ判定するようにしている。
+*/
+function trySpawnMazeWarpPortal() {
+	if (mazeWarpSpawnedForGeneration === mazeSceneGeneration) return;
+	mazeWarpSpawnedForGeneration = mazeSceneGeneration;
+	if (currentMapMode !== "stage" || isCurrentVillage) return;
+	if (!currentMazeRooms || currentMazeRooms.length < 2) return;
+	if (Math.random() > .5) return;
+	// 2026/09/08 修正: 「部屋0番を避ける」は配列の並び順(生成された順)が
+	// スタート地点からの近さと無関係だったため、実際には意図通りに機能していなかった。
+	// (0,0)セルから最も近い部屋を計算して、それだけを避けるようにした。
+	let nearestStartRoom = currentMazeRooms[0];
+	let nearestStartDist = Infinity;
+	currentMazeRooms.forEach((rm) => {
+		const d = Math.hypot(rm.centerC - 0, rm.centerR - 0);
+		if (d < nearestStartDist) {
+			nearestStartDist = d;
+			nearestStartRoom = rm;
+		}
+	});
+	// 2026/11/11 変更: スタート地点の部屋・ゲート/回廊入口の近くの部屋は避ける。候補が無ければ渦は出さない
+	// (以前は候補が無いと currentMazeRooms[0] に無条件で置いていた)。
+	const pool = currentMazeRooms.filter((rm) => rm !== nearestStartRoom && !isNearWarpKeepout(cellToWorldX(rm.centerC), cellToWorldZ(rm.centerR)) && !(typeof currentPlacementLedger !== "undefined" && currentPlacementLedger && currentPlacementLedger.isClaimed(rm.centerR, rm.centerC)));
+	if (!pool.length) return;
+	const room = pool[Math.floor(Math.random() * pool.length)];
+	if (typeof currentPlacementLedger !== "undefined" && currentPlacementLedger) currentPlacementLedger.claim(room.centerR, room.centerC, "warp");
+	const wx = cellToWorldX(room.centerC);
+	const wz = cellToWorldZ(room.centerR);
+	const portal = buildWarpPortal();
+	portal.position.set(wx, 0, wz);
+	if (window.scene) window.scene.add(portal);
+	stageDecorations.push(portal);
+	mazeWarpZones.push({
+		x: wx,
+		z: wz,
+		r: 1.1,
+		mesh: portal
+	});
+}
+/** 渦に踏み込んだプレイヤーを、他の部屋のどこかへランダムに送る */
+function triggerMazeWarp(fromZone) {
+	if (isCurrentVillage) return;
+	if (!currentMazeRooms || currentMazeRooms.length < 2) return;
+	const player = window.player;
+	if (!player) return;
+	// 2026/11/11 追加: 迷路グリッドの外(村・入口の小部屋など)にいる時は飛ばさない
+	if (currentMapMode !== "stage" || !isInsideMazeGrid(player.position.x, player.position.z)) return;
+	// 自分が今いる部屋以外を優先して行き先にする(同じ場所に戻ってきても驚きが無いため)。
+	// 2026/11/11 追加: ゲート/回廊入口の近くの部屋は行き先にしない(着地した瞬間に確認ダイアログが出る事故を防ぐ)。
+	const candidates = currentMazeRooms.filter((rm) => {
+		const wx = cellToWorldX(rm.centerC), wz = cellToWorldZ(rm.centerR);
+		return Math.hypot(wx - fromZone.x, wz - fromZone.z) > 1 && !isNearWarpKeepout(wx, wz);
+	});
+	if (!candidates.length) return;
+	const pool = candidates;
+	const dest = pool[Math.floor(Math.random() * pool.length)];
+	let dx = cellToWorldX(dest.centerC);
+	let dz = cellToWorldZ(dest.centerR);
+	// 安全着地チェック: 壁・丸障害物・立入禁止に重ならない着地点を探す。
+	// 2026/12/12 修正(詰み防止): 以前は壁だけを見ていたため、丸障害物に
+	// めり込んだ着地がありえた。立てる場所が無ければ飛ばない。
+	const safeLanding = findSafeWarpLanding(dx, dz);
+	if (!safeLanding) return;
+	dx = safeLanding.x;
+	dz = safeLanding.z;
+	if (!isInsideMazeGrid(dx, dz)) return;
+	mazeWarpCooldownUntil = performance.now() + 1200;
+	if (typeof window.showToast === "function") window.showToast("ふしぎな渦に すいこまれた……！");
+	if (typeof SFX !== "undefined" && SFX.warp) SFX.warp();
+	player.position.set(dx, 0, dz);
+	if (typeof fieldPartyModels !== "undefined" && fieldPartyModels) {
+		fieldPartyModels.forEach((m, i) => {
+			m.position.set(dx + (Math.random() - .5) * .8, 0, dz + 1 + i * .6);
+		});
+	}
+}
+/** 渦のアニメーション更新+プレイヤーとの接触判定(毎フレーム呼び出す) */
+function updateMazeWarpZones(dt = .016) {
+	if (currentMapMode !== "stage" || isCurrentVillage) {
+		if (mazeWarpZones.length) {
+			mazeWarpZones.forEach((z) => {
+				if (z.mesh && window.scene) window.scene.remove(z.mesh);
+			});
+			mazeWarpZones = [];
+		}
+		return;
+	}
+	trySpawnMazeWarpPortal();
+	if (!mazeWarpZones.length) return;
+	const t0 = performance.now() / 1e3;
+	mazeWarpZones.forEach((z) => {
+		if (!z.mesh) return;
+		z.mesh.rotation.y += dt * 1.4;
+		const pulse = 1 + Math.sin(t0 * 3 + z.mesh.userData.phase) * .12;
+		if (z.mesh.userData.ring) z.mesh.userData.ring.scale.set(pulse, pulse, 1);
+		if (z.mesh.userData.ring2) z.mesh.userData.ring2.scale.set(pulse, pulse, 1);
+	});
+	if (currentMapMode !== "stage") return;
+	if (typeof dialogueOpen !== "undefined" && dialogueOpen) return;
+	if (typeof window.confirmDialogOpen !== "undefined" && window.confirmDialogOpen) return;
+	if (battleState) return;
+	if (performance.now() < mazeWarpCooldownUntil) return;
+	const player = window.player;
+	if (!player) return;
+	if (!isInsideMazeGrid(player.position.x, player.position.z)) return;
+	for (const zone of mazeWarpZones) {
+		const dist = Math.hypot(player.position.x - zone.x, player.position.z - zone.z);
+		if (dist < zone.r) {
+			triggerMazeWarp(zone);
+			return;
+		}
+	}
+}
+window.updateMazeWarpZones = updateMazeWarpZones;

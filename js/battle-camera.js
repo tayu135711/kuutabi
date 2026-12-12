@@ -1,0 +1,1502 @@
+/* =========================================================
+battle-camera.js — バトル: カメラワーク
+(旧 battle.js を分割 / 2026/08/03 リファクタ)
+内容: 「敵に注目」モードと「行動を映す」モードを行き来するバトルカメラ制御
+依存: battle-scene.js (battleCamera, battleState等)
+読み込み順: battle-scene.js → battle-camera.js → battle-effects.js → ...
+========================================================= */
+/* ---------------------------------------------------------
+バトルカメラ: 「敵に注目」モードと「行動を映す」モードを行き来する
+コマンド選択中は敵だけがアップで映り、誰かが行動する瞬間だけ
+カメラが引いて味方も画面に入ってくる。
+--------------------------------------------------------- */
+const BATTLE_CAM_IDLE_POS = new THREE.Vector3(0, 1.75, .6);
+const BATTLE_CAM_IDLE_LOOK = new THREE.Vector3(0, 1.05, -1.6);
+const BATTLE_CAM_ACTION_POS = window.battleCameraBase ? window.battleCameraBase.clone() : new THREE.Vector3(0, 2.5, 4.6);
+const BATTLE_CAM_ACTION_LOOK = window.battleCameraLookAt ? window.battleCameraLookAt.clone() : new THREE.Vector3(0, 1, -1.2);
+// 追加: 技ごとに異なる行動用カメラポジション（wide/close/medium）
+const BATTLE_CAM_ACTION_POS_WIDE = BATTLE_CAM_ACTION_POS.clone().add(new THREE.Vector3(0, 0, 2.4));
+const BATTLE_CAM_ACTION_LOOK_WIDE = BATTLE_CAM_ACTION_LOOK.clone().add(new THREE.Vector3(0, 0, .2));
+const BATTLE_CAM_ACTION_POS_CLOSE = BATTLE_CAM_ACTION_POS.clone().add(new THREE.Vector3(0, -.2, -1.6));
+const BATTLE_CAM_ACTION_LOOK_CLOSE = BATTLE_CAM_ACTION_LOOK.clone().add(new THREE.Vector3(0, 0, .9));
+const BATTLE_CAM_ACTION_POS_MED = BATTLE_CAM_ACTION_POS.clone().add(new THREE.Vector3(0, .1, .6));
+const BATTLE_CAM_ACTION_LOOK_MED = BATTLE_CAM_ACTION_LOOK.clone().add(new THREE.Vector3(0, 0, .1));
+// 追加: 全体攻撃の着弾用。味方の後ろ・上から敵の列を見る広い画(動画の後ろからの広い画)。
+const BATTLE_CAM_ACTION_POS_BACKWIDE = BATTLE_CAM_ACTION_POS.clone().add(new THREE.Vector3(0, .5, 1.2));
+const BATTLE_CAM_ACTION_LOOK_BACKWIDE = BATTLE_CAM_ACTION_LOOK.clone().add(new THREE.Vector3(0, .1, -1.2));
+const BATTLE_CAM_ROOM_POS = new THREE.Vector3(0, 2.2, 5.8);
+const BATTLE_CAM_ROOM_LOOK = new THREE.Vector3(0, .2, 0);
+let battleActionVariant = "default";
+let battleCameraActionLocked = false;
+let skillFocusCasterModel = null;
+let skillCameraFocusStyle = "close";
+let lastCameraInterpolationAt = null;
+const BATTLE_CAM_SKILLFOCUS_POS = new THREE.Vector3();
+const BATTLE_CAM_SKILLFOCUS_LOOK = new THREE.Vector3();
+const BATTLE_CAM_SKILL_BEAT_POS = new THREE.Vector3();
+const BATTLE_CAM_SKILL_BEAT_LOOK = new THREE.Vector3();
+let skillCameraBeatUntil = 0;
+let skillCameraBeatPower = 0;
+const BATTLE_CAMERA_COMMAND_TIME_CONSTANT_MS = 96;
+const BATTLE_CAMERA_DEFAULT_TIME_CONSTANT_MS = 84;
+function cameraInterpolationAlpha(deltaMs, timeConstantMs) {
+	return 1 - Math.exp(-Math.max(0, deltaMs) / Math.max(1, timeConstantMs));
+}
+/** 特技の命中・発動瞬間に、カメラを一拍だけ寄せて攻撃感を出す。 */
+function triggerSkillCameraBeat(power = .18) {
+	skillCameraBeatUntil = battleNow() + 260;
+	skillCameraBeatPower = Math.max(skillCameraBeatPower, power);
+	triggerCameraShake(Math.max(.07, power * .55));
+}
+window.triggerSkillCameraBeat = triggerSkillCameraBeat;
+/** skillFocusCasterModel の現在位置から、単独クローズアップ用のカメラ目標を計算する */
+function updateSkillFocusCameraTarget() {
+	if (!skillFocusCasterModel) return;
+	const p = skillFocusCasterModel.position;
+	const style = skillCameraFocusStyle;
+	const distance = style === "wide" ? 1.85 : style === "medium" ? 1.45 : style === "low" ? 1.05 : 1.2;
+	const height = style === "wide" ? 1.62 : style === "low" ? 1.08 : 1.35;
+	BATTLE_CAM_SKILLFOCUS_POS.set(p.x, height, p.z + distance);
+	BATTLE_CAM_SKILLFOCUS_LOOK.set(p.x, style === "low" ? .88 : 1.05, p.z);
+}
+function setSkillCameraStyle(style = "close") {
+	skillCameraFocusStyle = style;
+	updateSkillFocusCameraTarget();
+}
+window.setSkillCameraStyle = setSkillCameraStyle;
+/** 技の発動者をカメラの注目対象にする。現在のカメラ位置は補間で追従させる。 */
+function focusCameraOnSkill(fighter) {
+	const findModelFn = window.findModelFor;
+	let model = typeof findModelFn === "function" ? findModelFn(fighter) : null;
+	if (!model && fighter && typeof window.enemyMeshFor === "function") {
+		// 敵の場合は enemyMeshFor でモデルを取る(findModelFor は味方だけしか探さない)
+		model = window.enemyMeshFor(fighter);
+	}
+	if (!model) return;
+	skillFocusCasterModel = model;
+	skillCameraFocusStyle = "close";
+	battleActionVariant = "skillFocus";
+	updateSkillFocusCameraTarget();
+}
+window.focusCameraOnSkill = focusCameraOnSkill;
+/**
+* モーションタイプからカメラバリアントを決めるユーティリティ
+*/
+function variantForMotion(motionType) {
+	switch (motionType) {
+		case "spin": return "wide";
+		case "bodyslam": return "close";
+		case "jump": return "medium";
+		case "breath": return "wide";
+		case "bolt": return "wide";
+		case "slash":
+		case "thrust":
+		case "clamp":
+		case "smash": return "close";
+		default: return "default";
+	}
+}
+const NORMAL_ENEMY_HEIGHT_BASELINE = 1.6;
+const NORMAL_ENEMY_SPAN_BASELINE = 2.2;
+const SIZE_PULLBACK_PER_HEIGHT = 1;
+function computeSizePullbackFromEnemyBounds() {
+	let maxPullback = 0;
+	const enemyModels = window.enemyBattleModels || [];
+	enemyModels.forEach((m) => {
+		if (!m) return;
+		const box = new THREE.Box3().setFromObject(m);
+		if (box.isEmpty()) return;
+		const h = box.max.y - box.min.y;
+		const span = Math.max(box.max.x - box.min.x, box.max.z - box.min.z);
+		maxPullback = Math.max(maxPullback, Math.max(0, h - NORMAL_ENEMY_HEIGHT_BASELINE) * SIZE_PULLBACK_PER_HEIGHT, Math.max(0, span - NORMAL_ENEMY_SPAN_BASELINE) * .65);
+	});
+	return maxPullback;
+}
+function updateActionCameraForEnemyScale(sizePullback = 0) {
+	const basePos = window.battleCameraBase || new THREE.Vector3(0, 2.5, 4.6);
+	const baseLook = window.battleCameraLookAt || new THREE.Vector3(0, 1, -1.2);
+	// 2026/12/07 追加: 味方の列が広い・画面比が狭いときは、行動カメラも列が収まる分だけ引く。
+	// 味方が少ない通常の画では 0 になり、従来どおり。
+	const getFightersFn = window.getAllFighters;
+	const allyCount = typeof getFightersFn === "function" ? getFightersFn().length : 1;
+	const camAspect = window.battleCamera && typeof window.battleCamera.aspect === "number" ? window.battleCamera.aspect : 1.78;
+	const allyZ = typeof window.ALLY_BATTLE_Z === "number" ? window.ALLY_BATTLE_Z : -.1;
+	const rowZ = allyZ + battleRequiredAllyPlaneDistance(battleAllyRowExtent(allyCount), 0, camAspect);
+	const rowPullback = Math.max(0, rowZ - basePos.z);
+	sizePullback += rowPullback;
+	const lift = sizePullback * .85;
+	const lookLift = sizePullback * .15;
+	// 2026/12/03 追加: 敵の列が奥へ下がった(z=-2.9〜-3.8)ので、行動カメラの注視点を
+	// 敵側へ 0.5 寄せる。カメラ位置は変えず、画の中心が敵の列に来るようにする
+	// (「距離を空ける代わり、注目は敵に」の要望)。
+	const lookShift = .5;
+	BATTLE_CAM_ACTION_POS.copy(basePos).add(new THREE.Vector3(0, lift, sizePullback));
+	BATTLE_CAM_ACTION_LOOK.copy(baseLook).add(new THREE.Vector3(0, lookLift, -sizePullback * .3 - lookShift));
+	BATTLE_CAM_ACTION_POS_WIDE.copy(basePos).add(new THREE.Vector3(0, lift, 2.4 + sizePullback));
+	BATTLE_CAM_ACTION_LOOK_WIDE.copy(baseLook).add(new THREE.Vector3(0, lookLift, .2 - sizePullback * .3 - lookShift));
+	BATTLE_CAM_ACTION_POS_CLOSE.copy(basePos).add(new THREE.Vector3(0, -.2 + lift, -1.6 + sizePullback));
+	BATTLE_CAM_ACTION_LOOK_CLOSE.copy(baseLook).add(new THREE.Vector3(0, lookLift, .9 - sizePullback * .3 - lookShift));
+	BATTLE_CAM_ACTION_POS_MED.copy(basePos).add(new THREE.Vector3(0, .1 + lift, .6 + sizePullback));
+	BATTLE_CAM_ACTION_LOOK_MED.copy(baseLook).add(new THREE.Vector3(0, lookLift, .1 - sizePullback * .3 - lookShift));
+	BATTLE_CAM_ACTION_POS_BACKWIDE.copy(basePos).add(new THREE.Vector3(0, .5 + lift, 1.2 + sizePullback));
+	BATTLE_CAM_ACTION_LOOK_BACKWIDE.copy(baseLook).add(new THREE.Vector3(0, .1 + lookLift, -1.2 - sizePullback * .3 - lookShift));
+}
+function updateRoomBattleCamera(allyCount, enemyCount) {
+	const totalSpread = Math.max(1, allyCount) + Math.max(1, enemyCount);
+	const distance = totalSpread >= 7 ? 8.2 : totalSpread >= 5 ? 7.4 : totalSpread >= 3 ? 6.6 : 5.8;
+	BATTLE_CAM_ROOM_POS.set(0, 2.2 + Math.max(0, totalSpread - 4) * .08, distance);
+	BATTLE_CAM_ROOM_LOOK.set(0, .2, 0);
+}
+window.updateRoomBattleCamera = updateRoomBattleCamera;
+function updateIdleCameraForEnemyCount(enemyCount, allyCountArg = null, sizePullback = 0) {
+	let allyCount;
+	if (allyCountArg === null) {
+		const getFightersFn = window.getAllFighters;
+		allyCount = typeof getFightersFn === "function" ? getFightersFn().length : 1;
+	} else {
+		allyCount = allyCountArg;
+	}
+	// 敵側と味方側の人数を合算して、画面内に収めるべき総人数で画角を決める。
+	// 以前はMath.maxだったため「味方3人＋敵3体」でも3人分の画角になり、
+	// 横に広がる隊形や複数敵の登場時に端のキャラが見切れやすかった。
+	const totalSpread = Math.max(1, enemyCount) + Math.max(1, allyCount);
+	// 2026/12/03 変更: 敵の列が奥へ下がった分、待機カメラの注視点も敵側へ 0.3 寄せる
+	// (位置はそのまま。画の中心が敵の列に来るようにする)。
+	if (totalSpread >= 7) {
+		// 2026/12/10 追加(協力16体): 味方が2列になる人数では、少し高く・引いて
+		// 奥の列とボスが手前の列に隠れにくい画にする(カメラの流れ自体は従来どおり)。
+		const crowdPull = allyCount >= 13 ? 1.6 : allyCount >= 9 ? .9 : 0;
+		BATTLE_CAM_IDLE_POS.set(0, 3.05 + sizePullback * .62 + crowdPull * .5, 5 + sizePullback + crowdPull);
+		BATTLE_CAM_IDLE_LOOK.set(0, 1.2, -3.3);
+	} else if (totalSpread >= 5) {
+		BATTLE_CAM_IDLE_POS.set(0, 2.75 + sizePullback * .58, 4.15 + sizePullback);
+		BATTLE_CAM_IDLE_LOOK.set(0, 1.18, -3.15);
+	} else if (totalSpread >= 3) {
+		BATTLE_CAM_IDLE_POS.set(0, 2.35 + sizePullback * .55, 3 + sizePullback);
+		BATTLE_CAM_IDLE_LOOK.set(0, 1.12, -2.75);
+	} else {
+		BATTLE_CAM_IDLE_POS.set(0, 1.75 + sizePullback * .6, .6 + sizePullback);
+		BATTLE_CAM_IDLE_LOOK.set(0, 1.05 + sizePullback * .15, -1.9 - sizePullback * .3);
+	}
+	// 2026/12/07 追加: 画面比が狭い(横に余裕が無い)ときは、味方の列が横に収まる距離まで引く。
+	// 広い画面では従来の位置のままになる。
+	const camAspect = window.battleCamera && typeof window.battleCamera.aspect === "number" ? window.battleCamera.aspect : 1.78;
+	const allyZ = typeof window.ALLY_BATTLE_Z === "number" ? window.ALLY_BATTLE_Z : -.1;
+	const rowZ = allyZ + battleRequiredAllyPlaneDistance(battleAllyRowExtent(allyCount), 0, camAspect);
+	if (rowZ > BATTLE_CAM_IDLE_POS.z) {
+		BATTLE_CAM_IDLE_POS.y += (rowZ - BATTLE_CAM_IDLE_POS.z) * .15;
+		BATTLE_CAM_IDLE_POS.z = rowZ;
+	}
+}
+let battleCameraMode = "idle";
+const battleCameraCurrentPos = BATTLE_CAM_IDLE_POS.clone();
+const battleCameraCurrentLook = BATTLE_CAM_IDLE_LOOK.clone();
+const battleCameraCinematicPos = new THREE.Vector3();
+const battleCameraCinematicLook = new THREE.Vector3();
+const BATTLE_CAM_COMMAND_POS = new THREE.Vector3(1.1, 1.55, 1.75);
+const BATTLE_CAM_COMMAND_LOOK = new THREE.Vector3(0, 1.05, -2.1);
+let commandCameraCasterModel = null;
+function updateCommandShoulderCameraTarget() {
+	const m = commandCameraCasterModel;
+	if (!m) {
+		BATTLE_CAM_COMMAND_POS.copy(BATTLE_CAM_IDLE_POS);
+		BATTLE_CAM_COMMAND_LOOK.copy(BATTLE_CAM_IDLE_LOOK);
+		return;
+	}
+	const mx = m.userData && typeof m.userData.baseX === "number" ? m.userData.baseX : m.position.x;
+	const mz = m.userData && typeof m.userData.baseZ === "number" ? m.userData.baseZ : m.position.z;
+	const currentEnemyFn = window.currentEnemy;
+	const enemyMeshFn = window.enemyMeshFor;
+	const targetEnemy = typeof currentEnemyFn === "function" ? currentEnemyFn() : null;
+	const targetMesh = targetEnemy && typeof enemyMeshFn === "function" ? enemyMeshFn(targetEnemy) : null;
+	if (targetMesh && targetMesh.position) {
+		const bounds = new THREE.Box3().setFromObject(targetMesh);
+		const size = bounds.isEmpty() ? new THREE.Vector3(1.6, 1.6, 1.6) : bounds.getSize(new THREE.Vector3());
+		const center = bounds.isEmpty() ? targetMesh.position : bounds.getCenter(new THREE.Vector3());
+		const allyCount = Array.isArray(window.allyModels) ? window.allyModels.length : 1;
+		const camAspect = window.battleCamera && typeof window.battleCamera.aspect === "number" ? window.battleCamera.aspect : 1.78;
+		const frame = calculateBattleCommandCameraTargets(mx, mz, center.x, center.y, center.z, size.y, Math.max(size.x, size.z), battleAllyRowExtent(allyCount), camAspect);
+		BATTLE_CAM_COMMAND_POS.set(frame.position.x, frame.position.y, frame.position.z);
+		BATTLE_CAM_COMMAND_LOOK.set(frame.look.x, frame.look.y, frame.look.z);
+	} else {
+		const allyCount = Array.isArray(window.allyModels) ? window.allyModels.length : 1;
+		const camAspect = window.battleCamera && typeof window.battleCamera.aspect === "number" ? window.battleCamera.aspect : 1.78;
+		const frame = calculateBattleCommandCameraTargets(mx, mz, 0, 1.02, -2.1, NORMAL_ENEMY_HEIGHT_BASELINE, NORMAL_ENEMY_SPAN_BASELINE, battleAllyRowExtent(allyCount), camAspect);
+		BATTLE_CAM_COMMAND_POS.set(frame.position.x, frame.position.y, frame.position.z);
+		BATTLE_CAM_COMMAND_LOOK.set(frame.look.x, frame.look.y, frame.look.z);
+	}
+}
+/**
+* 味方の列が画面の横にどれだけ広がるか(中心0から端のキャラの外側まで、ワールド単位)。
+* 配置側(battle-scene.ts)の間隔 spacing = min(1.05, 4.6/n) と同じ式で求め、
+* 端のキャラの半分の幅として 1.0 を足す。体の半幅は約0.5だが、タケオの釣り竿のように
+* 横へ大きく張り出すパーツがあるため、その分まで収まる余裕を持たせる
+* (2026/12/07 実測: 5人編成でタケオの竿先が NDC 1.19 まで出ていた)。
+*/
+function battleAllyRowExtent(allyCount) {
+	const n = Math.max(1, Math.floor(allyCount) || 1);
+	// 2026/12/10 追加(協力16体): 配置側(battle-scene.ts)の2列配置と同じ式にする。
+	// 奥の列の半間隔ずらし分も端の広がりに含める。
+	if (n >= 7) {
+		const rowCount = Math.ceil(n / 2);
+		const spacing = Math.min(1.05, 6.4 / rowCount);
+		return (rowCount - 1) / 2 * spacing + spacing / 2 + 1;
+	}
+	const spacing = Math.min(1.05, 4.6 / n);
+	return (n - 1) / 2 * spacing + 1;
+}
+/** 横方向の画角の tan(半角)。縦FOV42度を前提に、画面比から求める */
+function battleHorizontalTan(aspect) {
+	const a = typeof aspect === "number" && aspect > .5 ? aspect : 1.78;
+	return Math.tan(42 / 2 * Math.PI / 180) * a;
+}
+/**
+* 味方の列全体が横に収まるために必要な、味方の列(z=allyZ)からカメラまでの距離。
+* カメラの傾きぶんの余裕として 0.92 を掛ける。
+*/
+function battleRequiredAllyPlaneDistance(rowExtent, centerOffsetX, aspect) {
+	return (rowExtent + Math.abs(centerOffsetX)) / (battleHorizontalTan(aspect) * .92);
+}
+function calculateBattleCommandCameraTargets(allyX, allyZ, enemyX, enemyY, enemyZ, enemyHeight, enemySpan, allyRowExtent = 1, aspect = 1.78) {
+	const side = allyX >= 0 ? 1 : -1;
+	const heightPullback = Math.max(0, enemyHeight - NORMAL_ENEMY_HEIGHT_BASELINE) * 1.2;
+	const spanPullback = Math.max(0, enemySpan - NORMAL_ENEMY_SPAN_BASELINE) * .65;
+	const pullback = Math.min(4.5, Math.max(heightPullback, spanPullback));
+	// 2026/12/07 修正: 味方が多いと、肩越しカメラが端の味方を画面の外へ押し出していた。
+	// 列が広いほどカメラの横位置を列の中心寄りにし、列全体が収まるまで後ろへ引く。
+	// 味方が1〜2人のときは従来の肩越しの画のままになる(blend が 1 に近い)。
+	const blend = Math.min(1, Math.max(.3, 1.15 - allyRowExtent * .32));
+	const camX = allyX * blend + side * (.35 + .6 * blend + pullback * .3);
+	const lookX = enemyX * .65 + allyX * .35 * blend;
+	let camZ = allyZ + 1.85 + pullback * 1.65;
+	for (let i = 0; i < 2; i++) {
+		const t = (camZ - allyZ) / Math.max(.5, camZ - enemyZ);
+		const centerAtAllyPlane = camX + (lookX - camX) * t;
+		const needed = allyZ + battleRequiredAllyPlaneDistance(allyRowExtent, centerAtAllyPlane, aspect);
+		if (needed <= camZ) break;
+		camZ = needed;
+	}
+	// 斜めから見るぶん、上の近似だけでは端がわずかに出ることがある(実測 NDC 1.19)。
+	// 列の両端を透視投影で直接確かめ、収まるまで少しずつ引く。
+	{
+		const camY = 1.52 + pullback * .3;
+		const lookY = Math.min(2.4, Math.max(1.02, enemyY));
+		const tanH = battleHorizontalTan(aspect);
+		const edgeNdcX = (z, px) => {
+			const fx = lookX - camX, fy = lookY - camY, fz = enemyZ - z;
+			const fl = Math.hypot(fx, fy, fz) || 1;
+			// right = normalize(cross(forward, up))。up=(0,1,0) なので right.y = 0
+			let rx = -fz / fl, rz = fx / fl;
+			const rl = Math.hypot(rx, rz) || 1;
+			rx /= rl;
+			rz /= rl;
+			const vx = px - camX, vy = 1.3 - camY, vz = allyZ - z;
+			const dotR = vx * rx + vz * rz;
+			const dotF = (vx * fx + vy * fy + vz * fz) / fl;
+			return dotF > 0 ? dotR / (dotF * tanH) : Infinity;
+		};
+		for (let i = 0; i < 12; i++) {
+			if (Math.abs(edgeNdcX(camZ, -allyRowExtent)) <= .98 && Math.abs(edgeNdcX(camZ, allyRowExtent)) <= .98) break;
+			camZ += Math.max(.15, (camZ - allyZ) * .06);
+		}
+	}
+	const spreadLift = Math.max(0, camZ - (allyZ + 3.4)) * .12;
+	return {
+		position: {
+			x: camX,
+			y: 1.52 + pullback * .3 + spreadLift,
+			z: camZ
+		},
+		look: {
+			x: lookX,
+			y: Math.min(2.4, Math.max(1.02, enemyY)),
+			z: enemyZ
+		}
+	};
+}
+function beginBattleCameraCinematic(mesh, distance = 3.8, heightOffset = 1.1) {
+	if (!mesh) return;
+	const bounds = new THREE.Box3().setFromObject(mesh);
+	const targetY = bounds.isEmpty() ? 1.1 : Math.min(3.2, Math.max(.9, bounds.max.y * .58));
+	const size = bounds.isEmpty() ? new THREE.Vector3() : bounds.getSize(new THREE.Vector3());
+	const framingDistance = Math.max(distance, size.y * 1.25, Math.max(size.x, size.z) * 1.1);
+	battleCameraCinematicPos.set(mesh.position.x, targetY + heightOffset, mesh.position.z + framingDistance);
+	battleCameraCinematicLook.set(mesh.position.x, targetY, mesh.position.z);
+	battleCameraMode = "cinematic";
+}
+// 2026/12/03 追加: 巨大ボス(ステージ11のおにぎりロード)戦専用のカメラの引き。
+// 待機・行動カメラは固定位置なので、そのままだと高さ4.3のボスの頭が画面から切れてしまう。
+// battle-scene.ts が window.battleGiantBossHeight に実寸(ワールド高さ)を入れておくので、
+// 基準(2.6)を超えた分だけカメラを後ろ・上へ、視点を上へずらす。
+// コマンドカメラは敵の実寸から自動で引くので対象外。技フォーカスの寄りも対象外。
+const GIANT_BOSS_CAMERA_HEIGHT_BASE = 2.6;
+const BATTLE_CAM_GIANT_POS = new THREE.Vector3();
+const BATTLE_CAM_GIANT_LOOK = new THREE.Vector3();
+function giantBossCameraExcess() {
+	const h = window.battleGiantBossHeight;
+	return typeof h === "number" && h > GIANT_BOSS_CAMERA_HEIGHT_BASE ? h - GIANT_BOSS_CAMERA_HEIGHT_BASE : 0;
+}
+function endBattleCameraCinematic() {
+	battleCameraMode = "action";
+}
+function setBattleCameraMode(mode) {
+	battleCameraMode = mode;
+}
+/**
+* 戦闘を途中終了した場合にも、次の戦闘へカメラ演出を持ち越さない。
+* 通常の攻撃終了時は各演出側が個別に戻すが、リタイアや強制遷移では
+* その後処理を通らないことがあるため、戦闘ライフサイクル用に一括で戻す。
+*/
+function resetBattleCameraState() {
+	battleCameraMode = "idle";
+	battleActionVariant = "default";
+	battleCameraActionLocked = false;
+	skillFocusCasterModel = null;
+	commandCameraCasterModel = null;
+	skillCameraBeatUntil = 0;
+	skillCameraBeatPower = 0;
+	lastCameraInterpolationAt = null;
+	camShakeUntil = 0;
+	camShakeMag = 0;
+	camFovPunchUntil = 0;
+	camFovPunchMag = 0;
+	camFovPunchApplied = 0;
+	cineEnd(true);
+}
+/**
+* 指定した味方を、行動中の主役として強調表示する。
+* 他の味方も3D空間上に常時表示したまま、行動中のキャラだけ少し前に踏み出す。
+*/
+function showAllyModel(fighter, show = true) {
+	resetAllAllyPoses();
+	if (!show || !fighter) return;
+	const findModelFn = window.findModelFor;
+	const m = typeof findModelFn === "function" ? findModelFn(fighter) : null;
+	if (!m) return;
+	const base = m.userData.baseScale || .6;
+	const highlightScale = base * 1.12;
+	m.scale.set(highlightScale, highlightScale, highlightScale);
+	m.position.z = (m.userData.baseZ ?? window.ALLY_BATTLE_Z ?? .2) - .22;
+	m.visible = true;
+	m.userData.highlighted = true;
+}
+/**
+* そうこうげき専用: 参加する味方全員を同時に強調表示する。
+*/
+function highlightAllyModelsForAllOut(fighters) {
+	resetAllAllyPoses();
+	const allyList = window.allyModels || [];
+	allyList.forEach((ally) => {
+		if (ally) ally.visible = false;
+	});
+	const findModelFn = window.findModelFor;
+	fighters.forEach((f) => {
+		const m = typeof findModelFn === "function" ? findModelFn(f) : null;
+		if (!m) return;
+		const base = m.userData.baseScale || .6;
+		const highlightScale = base * 1.18;
+		m.scale.set(highlightScale, highlightScale, highlightScale);
+		m.position.z = (m.userData.baseZ ?? window.ALLY_BATTLE_Z ?? .2) + .55;
+		m.visible = true;
+		m.userData.highlighted = true;
+	});
+}
+/** 全員を待機ポーズ(等身大・定位置)に戻す。 */
+function resetAllAllyPoses() {
+	const allyList = window.allyModels || [];
+	allyList.forEach((m) => {
+		if (!m) return;
+		const s = m.userData.baseScale || .6;
+		m.scale.set(s, s, s);
+		if (m.userData.baseX !== undefined) m.position.x = m.userData.baseX;
+		if (m.userData.baseZ !== undefined) m.position.z = m.userData.baseZ;
+		const baseRotationY = m.userData.baseRotationY ?? Math.PI;
+		if (m.rotation && typeof m.rotation.set === "function") {
+			m.rotation.set(0, baseRotationY, 0);
+		} else if (m.rotation) {
+			// 軽量なテスト用モックや簡易モデルにも対応する。
+			m.rotation.x = 0;
+			m.rotation.y = baseRotationY;
+			m.rotation.z = 0;
+		}
+		m.visible = true;
+		m.userData.highlighted = false;
+		m.userData.isCommandActive = false;
+		m.userData.faceCameraYaw = undefined;
+	});
+}
+/**
+* 2026/11/11 追加: いま行動を選んでいる味方を、カメラの方へ斜めに向けて顔を見せる。
+* 戦闘カメラは味方の背中側にあるため、これまでは主人公もタケオも後ろ姿しか見えなかった。
+* 向きは models-common.ts の updateCharacterPresentation が待機中にゆっくり寄せる。
+* 行動が始まると resetAllAllyPoses が向きを元に戻す(カメラも切り替わる瞬間なので不自然にならない)。
+*/
+function setAllyCommandTurn(fighter) {
+	const findModelFn = window.findModelFor;
+	const m = fighter && typeof findModelFn === "function" ? findModelFn(fighter) : null;
+	commandCameraCasterModel = m || null;
+	if (!m || !m.userData) return;
+	const x = m.userData.baseX ?? m.position.x;
+	// 左の味方は右寄り・右の味方は左寄りに向けて、2人が向き合うような配置にする
+	m.userData.faceCameraYaw = x <= 0 ? .42 : -.42;
+	// 選択中の味方をほんの少しだけ前へ出し、主役感を強める
+	m.position.z = (m.userData.baseZ ?? window.ALLY_BATTLE_Z ?? .2) - .14;
+	m.userData.isCommandActive = true;
+}
+window.setAllyCommandTurn = setAllyCommandTurn;
+function hideAllAllyModels() {
+	// パーティ全員を常に3D空間へ表示し続けるため、待機ポーズに戻すのみにする
+	resetAllAllyPoses();
+}
+const CINE_ELEMENT_COLOR = {
+	fire: "var(--red)",
+	water: "var(--blue)",
+	nature: "var(--c-green-300)",
+	dark: "var(--c-purple-700)",
+	light: "var(--c-amber-100b)"
+};
+// 名前ごとの専用の見せ方(ここに書いたキャラは、自動で決まる値より優先される)
+const CINE_PROFILE_OVERRIDES = {
+	"あなた": {
+		faceHeight: .06,
+		faceSide: .2,
+		tilt: .03,
+		sideDir: 1,
+		impactLow: true,
+		fovFace: 34
+	},
+	"タケオ": {
+		faceHeight: -.02,
+		faceSide: -.22,
+		tilt: -.05,
+		sideDir: -1,
+		impactLow: false,
+		fovFace: 36
+	},
+	// 仲間モンスター: 役割や性格に合わせた見せ方(名前が一致するものだけ有効。ほかは自動で決まる)
+	"プレッツェルの騎士": {
+		faceHeight: -.1,
+		faceSide: .1,
+		tilt: 0,
+		impactLow: true,
+		fovFace: 33
+	},
+	"岩塩の聖騎士プレッツェル": {
+		faceHeight: -.12,
+		faceSide: .08,
+		tilt: 0,
+		impactLow: true,
+		fovFace: 32
+	},
+	"くるくるクロワッサン": {
+		faceHeight: .12,
+		faceSide: .12,
+		tilt: .04,
+		fovFace: 36
+	},
+	"いちごスライム": {
+		faceDist: .85,
+		faceHeight: .05,
+		tilt: .07,
+		fovFace: 37
+	},
+	"たい焼き忍者": {
+		tilt: -.1,
+		sideDir: -1,
+		orbit: .7,
+		faceSide: -.15
+	},
+	"ハンバーグ小僧": {
+		faceDist: .9,
+		impactLow: true,
+		faceHeight: 0
+	},
+	"大福おばけ": {
+		faceHeight: .1,
+		faceSide: 0,
+		tilt: .02,
+		fovFace: 38
+	},
+	"スイートポテト": {
+		faceHeight: .08,
+		tilt: .08,
+		faceSide: .18,
+		fovFace: 36
+	}
+};
+function cineHash(text) {
+	let h = 0x811c9dc5;
+	for (let i = 0; i < text.length; i++) {
+		h ^= text.charCodeAt(i);
+		h = Math.imul(h, 16777619);
+	}
+	return h >>> 0;
+}
+function cineProfileFor(name, motion) {
+	const h = cineHash(name || "?");
+	const pick = (n, shift) => (h >>> shift) % n;
+	const p = {
+		faceDist: 1 + pick(3, 0) * .08,
+		faceHeight: (pick(3, 3) - 1) * .05,
+		faceSide: (pick(5, 5) - 2) * .11,
+		tilt: (pick(5, 8) - 2) * .025,
+		sideDir: pick(2, 11) === 0 ? 1 : -1,
+		sideDist: 2.3 + pick(3, 13) * .2,
+		orbit: .25,
+		impactLow: pick(2, 15) === 0,
+		impactSide: (pick(3, 17) - 1) * .22,
+		fovFace: 33 + pick(3, 19) * 2
+	};
+	// 技の種類による違い: 重い技は下からあおり・大きく寄る、回転技は回り込む、ブレスは遠くから撮る
+	if (motion === "smash" || motion === "bodyslam") {
+		p.impactLow = true;
+		p.faceDist *= .9;
+	} else if (motion === "spin") {
+		p.orbit = 1.05;
+		p.sideDist += .2;
+	} else if (motion === "breath") {
+		p.sideDist += .8;
+		p.orbit = .15;
+	} else if (motion === "jump") {
+		p.impactLow = false;
+	}
+	return Object.assign(p, CINE_PROFILE_OVERRIDES[name] || {});
+}
+const cine = {
+	active: false,
+	shot: null,
+	baseFov: 0,
+	expireAt: 0,
+	fx: false
+};
+const cinePos = new THREE.Vector3();
+const cineLook = new THREE.Vector3();
+let cineTiltNow = 0;
+// ---- 2026/11/17 追加: カットの「緩急」と、敵の体でカメラが隠れるのを避ける仕組み ----
+// ・顔のアップ/横から追う/味方の列は、いまのカメラ位置からなめらかに移る(急にパッと切り替わらない)。
+//   着弾のアップだけは、命中の瞬間を見せたいので今までどおり一瞬で切り替える(急)。
+// ・カットが終わるときも、画角・傾きを一気に戻さず、ゆっくり元に戻す(緩)。
+// ・カメラと映したいもののあいだに別のモデル(特に大きな敵の背中)が入るときは、
+//   回り込む・少し寄る・少し上げるを試して、隠れない位置に置き直す。
+const CINE_BLEND_MS = {
+	face: 420,
+	side: 360,
+	row: 440,
+	impact: 0
+};
+const CINE_RELEASE_FOV_MS = 480;
+const CINE_RETURN_SLOW_MS = 800;
+let cineFovBack = null;
+let cineReturnUntil = 0;
+const cineRay = new THREE.Ray();
+const cineHit = new THREE.Vector3();
+const cineDir = new THREE.Vector3();
+/** カメラの邪魔になりうるモデルの箱(味方・敵のうち、映したいもの以外) */
+function cineCollectOccluders(exclude, lookAt) {
+	const boxes = [];
+	const push = (arr) => {
+		if (!Array.isArray(arr)) return;
+		arr.forEach((m) => {
+			if (!m || m.visible === false || exclude.includes(m)) return;
+			if (typeof m.updateMatrixWorld === "function") m.updateMatrixWorld(true);
+			const b = new THREE.Box3().setFromObject(m);
+			if (b.isEmpty()) return;
+			b.expandByScalar(-.05);
+			if (b.containsPoint(lookAt)) return;
+			boxes.push(b);
+		});
+	};
+	push(window.allyModels);
+	push(window.enemyBattleModels);
+	return boxes;
+}
+/**
+* 2026/12/09 追加(実機動画の指摘対応): カメラが中に入ってはいけないモデルの箱を集める。
+* カットの始点・終点は cineAvoidOcclusion で置き直せるが、いまのカメラ位置から
+* ショットへ移る途中(blend)の直線経路は誰も見ていなかったため、前のカットの位置に
+* よっては主人公の体の中を通り抜け、青い体が画面いっぱいに映る一瞬があった。
+* 映す本人も含めて全モデルの箱(少し広げたもの)を控え、移行中は箱の外へ押し出す。
+*/
+function cineCollectAvoidBoxes(excludeModels) {
+	const boxes = [];
+	const push = (arr) => {
+		if (!Array.isArray(arr)) return;
+		arr.forEach((m) => {
+			if (!m || m.visible === false || excludeModels.includes(m)) return;
+			if (typeof m.updateMatrixWorld === "function") m.updateMatrixWorld(true);
+			const b = new THREE.Box3().setFromObject(m);
+			if (b.isEmpty()) return;
+			// 箱そのままを控え、広げる量は使うときに決める(移行中は広く、終わったらほぼ箱そのもの)
+			boxes.push(b);
+		});
+	};
+	push(window.allyModels);
+	push(window.enemyBattleModels);
+	return boxes;
+}
+/** 1モデルの箱(margin だけ広げたもの)。動く対象は毎フレーム測り直すために使う */
+function cineAvoidBoxFor(model, margin) {
+	if (!model || model.visible === false) return null;
+	if (typeof model.updateMatrixWorld === "function") model.updateMatrixWorld(true);
+	const b = new THREE.Box3().setFromObject(model);
+	if (b.isEmpty()) return null;
+	b.expandByScalar(margin);
+	return b;
+}
+/**
+* カメラ位置が箱の中にあったら、いちばん近い面の外へ押し出す。
+* 2026/12/11 修正(おにぎりロード戦の実機動画対応): 底面(dy1)へは押し出さない。
+* 箱の低い位置に入ったカメラが底面へ出され、地面より下からボスの顎下を
+* 見上げる画(モデル内部のように見えるコマ)になっていたため。底が最も近くても
+* 次に近い面(上面・側面・前後面)へ出す。
+*/
+function cinePushCameraOutOfBoxes(pos, boxes) {
+	for (let pass = 0; pass < 2; pass++) {
+		let moved = false;
+		boxes.forEach((b) => {
+			if (!b || !b.containsPoint(pos)) return;
+			const dx1 = pos.x - b.min.x, dx2 = b.max.x - pos.x;
+			const dy2 = b.max.y - pos.y;
+			const dz1 = pos.z - b.min.z, dz2 = b.max.z - pos.z;
+			const minPen = Math.min(dx1, dx2, dy2, dz1, dz2);
+			if (minPen === dy2) pos.y = b.max.y + .02;
+			else if (minPen === dx1) pos.x = b.min.x - .02;
+			else if (minPen === dx2) pos.x = b.max.x + .02;
+			else if (minPen === dz1) pos.z = b.min.z - .02;
+			else pos.z = b.max.z + .02;
+			moved = true;
+		});
+		if (!moved) break;
+	}
+}
+/**
+* 2026/12/10 追加(モーション証拠の指摘対応): カットの種類ごとに、注視点までの
+* 最小距離を決める。味方の通常攻撃でカメラが敵に寄りすぎ、敵の体で画面が
+* 埋まって攻撃が読めないコマがあったため。寄る→命中→引くの流れと構図の
+* 始点・終点は変えず、下限を割ったときだけ視線方向へ押し戻す。
+* 顔アップは寄りが演出そのものなので下限は低めにし、モデル内部への
+* 入り込みだけを防ぐ。
+*/
+function cineMinLookDistance(kind, targetH, targetW, baseDist) {
+	const h = Math.max(.5, targetH || 0);
+	const w = Math.max(.5, targetW || 0);
+	const base = Math.max(0, baseDist || 0);
+	if (kind === "face") return Math.max(.95, base * .72);
+	if (kind === "side") return Math.max(2.2, base * .85);
+	if (kind === "row") return Math.max(2.6, base * .85);
+	return Math.max(2, h * 1.7, w * 1.45);
+}
+/** カメラが注視点へ minDist より近づいたら、視線方向へ押し戻して距離を保つ */
+function cineEnforceMinLookDistance(pos, look, minDist) {
+	if (!(minDist > 0)) return;
+	const dx = pos.x - look.x, dy = pos.y - look.y, dz = pos.z - look.z;
+	const d = Math.hypot(dx, dy, dz);
+	if (d >= minDist) return;
+	if (d < 1e-4) {
+		pos.z = look.z + minDist;
+		return;
+	}
+	const k = minDist / d;
+	pos.x = look.x + dx * k;
+	pos.y = look.y + dy * k;
+	pos.z = look.z + dz * k;
+}
+/** カメラ→注目点の線が、何個のモデルを横切るか(カメラがモデルの中にあるときは重く数える) */
+function cineCountBlockers(pos, look, boxes) {
+	cineDir.subVectors(look, pos);
+	const len = cineDir.length();
+	if (len < .01) return 0;
+	cineDir.divideScalar(len);
+	cineRay.set(pos, cineDir);
+	let n = 0;
+	boxes.forEach((b) => {
+		if (b.containsPoint(pos)) {
+			n += 2;
+			return;
+		}
+		if (cineRay.intersectBox(b, cineHit) && pos.distanceTo(cineHit) < len - .6) n += 1;
+	});
+	return n;
+}
+/**
+* ショットの始点・終点が隠れるなら、回り込み・寄り・上げを試して隠れにくい位置に置き直す。
+* 隠れないなら何も変えない。見つからなければ元のまま。
+*/
+function cineAvoidOcclusion(fromPos, toPos, look, exclude) {
+	const boxes = cineCollectOccluders(exclude, look);
+	if (!boxes.length) return {
+		from: fromPos,
+		to: toPos,
+		moved: false
+	};
+	const score = (f, t) => cineCountBlockers(f, look, boxes) + cineCountBlockers(t, look, boxes);
+	const base = score(fromPos, toPos);
+	if (base === 0) return {
+		from: fromPos,
+		to: toPos,
+		moved: false
+	};
+	let bestTotal = base;
+	let best = null;
+	const angles = [
+		.3,
+		-.3,
+		.6,
+		-.6,
+		.9,
+		-.9,
+		1.25,
+		-1.25
+	];
+	[
+		1,
+		.75,
+		.55
+	].forEach((pull) => {
+		[0, .7].forEach((lift) => {
+			(pull === 1 && lift === 0 ? angles : [0, ...angles]).forEach((a) => {
+				const c = Math.cos(a), s = Math.sin(a);
+				const xf = (p) => {
+					const dx = (p.x - look.x) * pull, dz = (p.z - look.z) * pull;
+					return new THREE.Vector3(look.x + dx * c - dz * s, p.y + lift, look.z + dx * s + dz * c);
+				};
+				const f = xf(fromPos), t = xf(toPos);
+				if (Math.hypot(f.x - look.x, f.z - look.z) < 1) return;
+				const total = score(f, t) + Math.abs(a) * .2 + lift * .3 + (1 - pull) * .6;
+				if (total < bestTotal - 1e-6) {
+					bestTotal = total;
+					best = {
+						from: f,
+						to: t
+					};
+				}
+			});
+		});
+	});
+	return best ? {
+		from: best.from,
+		to: best.to,
+		moved: true
+	} : {
+		from: fromPos,
+		to: toPos,
+		moved: false
+	};
+}
+/** カット終了後の「余韻」: 画角と傾きを、一気にではなくゆっくり元へ戻す(毎フレーム呼ぶ) */
+function cineUpdateRelease(now) {
+	const cam = window.battleCamera;
+	if (!cam || cine.active) return;
+	if (cineFovBack) {
+		const p = Math.min(1, Math.max(0, (now - cineFovBack.t0) / cineFovBack.dur));
+		const k = p * p * (3 - 2 * p);
+		cam.fov = cineFovBack.from + (cineFovBack.to - cineFovBack.from) * k;
+		cam.updateProjectionMatrix();
+		if (p >= 1) cineFovBack = null;
+	}
+	if (Math.abs(cineTiltNow) > 5e-4) {
+		cineTiltNow *= .86;
+		cam.up.set(Math.sin(cineTiltNow), Math.cos(cineTiltNow), 0);
+	} else if (cineTiltNow !== 0) {
+		cineTiltNow = 0;
+		cam.up.set(0, 1, 0);
+	}
+}
+function cineBounds(objects) {
+	const box = new THREE.Box3();
+	// 2026/12/09 修正: ぼうぎょ中の盾マークは体の前に出るため、構図の基準に含めると
+	// カメラが盾に近づきすぎて味方が隠れる。測るときだけ盾を隠す
+	const hiddenShields = [];
+	objects.forEach((o) => {
+		const shield = o && o.userData ? o.userData.defendFrontShield : null;
+		if (shield && shield.visible !== false) {
+			shield.visible = false;
+			hiddenShields.push(shield);
+		}
+	});
+	objects.forEach((o) => {
+		if (o) box.expandByObject(o);
+	});
+	hiddenShields.forEach((shield) => {
+		shield.visible = true;
+	});
+	return box;
+}
+function calculateCinematicSideCameraDistance(midpointX, midpointZ, casterX, casterZ, sideDistance, reach, casterWidth, casterHeight, casterDepth) {
+	const centerOffset = Math.hypot(casterX - midpointX, casterZ - midpointZ);
+	const casterRadius = Math.hypot(casterWidth, casterHeight, casterDepth) * .5;
+	return Math.max(sideDistance + reach * .55, centerOffset + casterRadius + 1);
+}
+/**
+* 技や攻撃のカメラワークに劇的な「緩急」をもたらすイージングカーブ。
+* ショットの種類(着弾・顔アップ・横追従・全体列)に応じて、
+* 急速な加速(スナップイン)・タメ(静止)・余韻(スムースアウト)のメリハリをつける。
+*/
+function cineEase(t, kind = "default") {
+	const s = Math.min(1, Math.max(0, t));
+	if (kind === "impact") {
+		// 着弾の緩急: 最初の約2割で一気に寄る(急) → ヒットストップ中はほぼ止まる(静) → ゆっくり余韻(緩)
+		if (s < .2) {
+			const p = s / .2;
+			return (1 - Math.pow(1 - p, 3)) * .82;
+		}
+		if (s < .5) {
+			const p = (s - .2) / .3;
+			return .82 + p * .06;
+		}
+		const p = (s - .5) / .5;
+		return .88 + (1 - Math.pow(1 - p, 2)) * .12;
+	}
+	// 顔のアップ・横から追う: ゆっくり動き出して、ゆっくり止まる(2026/11/17: 動き出しの急加速をやめた)
+	if (kind === "face" || kind === "side") return s * s * (3 - 2 * s);
+	// 味方の列: 静かに寄っていき、最後はやわらかく止まる
+	if (kind === "row") return Math.sin(s * Math.PI / 2);
+	return 1 - Math.pow(1 - s, 3);
+}
+/** 味方を敵の方向(基本の向き)へ戻す。操作待ちの「カメラへ向く」向きが残っていても、顔のカットで後頭部が映らないようにする */
+function cineFaceForward(model) {
+	if (!model || !model.userData) return;
+	model.userData.faceCameraYaw = undefined;
+	model.rotation.y = typeof model.userData.baseRotationY === "number" ? model.userData.baseRotationY : Math.PI;
+}
+function cineEnsureFx() {
+	let fx = document.getElementById("cine-fx");
+	if (fx) return fx;
+	const wrap = document.getElementById("battle-stage-wrap");
+	if (!wrap) return null;
+	fx = document.createElement("div");
+	fx.id = "cine-fx";
+	fx.setAttribute("aria-hidden", "true");
+	fx.innerHTML = "<div class=\"cine-bar top\"></div><div class=\"cine-bar bottom\"></div><div class=\"cine-lines\"></div>";
+	wrap.appendChild(fx);
+	return fx;
+}
+/**
+* 2026/12/04 追加: 顔アップの「追従」量。カット開始時の本人の位置から、いまどれだけ動いたか。
+* 敵のとくぎは顔アップ(900ms)と同時に近接モーションが始まり、着弾までに敵が
+* 約2.1〜3.0も前進する。カメラはカット開始位置で固定されていたため、敵がカメラを
+* 通り過ぎて背後に回り、着弾カットまでの間「背景だけが映る」状態になっていた。
+* 本人の移動量をカメラ位置と注視点へそのまま加えれば、カット開始時点の
+* 相対フレーミングが保たれ、突進しても本人が画角から外れない。
+* 本人が動かないカット(味方のとくぎ・ボスのため・補助・アイテム)では常に0で、従来と同じ画になる。
+*/
+function cineFollowOffset(shot) {
+	if (!shot || !shot.followModel || !shot.followBase || !shot.followModel.position) return null;
+	const p = shot.followModel.position;
+	const b = shot.followBase;
+	return {
+		x: p.x - b.x,
+		y: p.y - b.y,
+		z: p.z - b.z
+	};
+}
+/** 画面の傾き・画角も含めて、いまのショットの姿勢を計算する */
+function cineComputePose(now) {
+	const s = cine.shot;
+	if (!s) return;
+	const elapsed = (now - s.t0) / s.dur;
+	const e = cineEase(elapsed, s.kind || "default");
+	cinePos.copy(s.fromPos).lerp(s.toPos, e);
+	cineLook.copy(s.fromLook).lerp(s.toLook, e);
+	// いまのカメラ位置からなめらかに移る(blendMs が 0 のカットは一瞬で切り替え)
+	let b = 1;
+	if ((s.blendMs || 0) > 0 && s.blendPos && s.blendLook) {
+		const p = Math.min(1, Math.max(0, (now - s.t0) / s.blendMs));
+		b = p * p * (3 - 2 * p);
+		cinePos.set(s.blendPos.x + (cinePos.x - s.blendPos.x) * b, s.blendPos.y + (cinePos.y - s.blendPos.y) * b, s.blendPos.z + (cinePos.z - s.blendPos.z) * b);
+		cineLook.set(s.blendLook.x + (cineLook.x - s.blendLook.x) * b, s.blendLook.y + (cineLook.y - s.blendLook.y) * b, s.blendLook.z + (cineLook.z - s.blendLook.z) * b);
+	}
+	// 顔アップ中に本人が動いたら、カメラも同じだけ動いて追いかける(上の cineFollowOffset の説明参照)
+	const follow = cineFollowOffset(s);
+	if (follow) {
+		cinePos.x += follow.x;
+		cinePos.y += follow.y;
+		cinePos.z += follow.z;
+		cineLook.x += follow.x;
+		cineLook.y += follow.y;
+		cineLook.z += follow.z;
+	}
+	// 2026/12/09 追加(実機動画の指摘対応): 移行中(blend)はモデルの上を通るように
+	// 少し持ち上げ、カメラがモデルの中に入ったら箱の外へ押し出す。
+	// 前のカットの位置によっては移行の直線が主人公の体を通り抜け、体が画面いっぱいに
+	// 映る一瞬があったため。移行が終わったあとも、本人が踏み込んでカメラに近づく
+	// 場合に備えて押し出しだけは続ける(構図の始点・終点は従来どおり)。
+	if (b < 1 && s.blendPos) {
+		const travel = Math.hypot(cinePos.x - s.blendPos.x, cinePos.z - s.blendPos.z);
+		cinePos.y += Math.sin(Math.PI * b) * Math.min(.9, travel * .22);
+	}
+	if (s.avoidBoxes && s.avoidBoxes.length || s.avoidModels && s.avoidModels.length) {
+		// 広げる量は移行中だけ大きくする。映す相手・本人(avoidModels)は移行後も
+		// 下限0.30を残す: 箱の表面すれすれ(0.02)だと近クリップ面より手前に体が
+		// 来て画面が埋まるため(2026/12/10、モーション証拠の指摘対応)。
+		// それ以外のモデル(avoidBoxes)は移行中の通過防止だけが目的で、移行後は
+		// 従来どおり0.02に戻す(置き直しで避けた構図を後から動かさないため)。
+		const blendMargin = .02 + .33 * (1 - b);
+		const modelMargin = .3 + .25 * (1 - b);
+		const boxes = (s.avoidBoxes || []).map((bx) => bx.clone().expandByScalar(blendMargin));
+		(s.avoidModels || []).forEach((m) => {
+			const mb = cineAvoidBoxFor(m, modelMargin);
+			if (mb) boxes.push(mb);
+		});
+		if (boxes.length) cinePushCameraOutOfBoxes(cinePos, boxes);
+	}
+	// 注視点への近づきすぎを防ぐ(押し出しのあとに判定し、最後に距離を保証する)
+	cineEnforceMinLookDistance(cinePos, cineLook, s.minLookDist || 0);
+	// 2026/12/11 追加(おにぎりロード戦の実機動画対応): 地面より下へは出さない。
+	// 押し戻し方向が下向きのとき距離保証で地面を割ることがあったため、最後に止める。
+	if (cinePos.y < .25) cinePos.y = .25;
+	// 着弾では味方の列より前という制約を最後に保証する(押し戻しで列を越えたら列の位置で止める。
+	// 距離で稼げない分は画角の広さで補う設計のため、列の制約を優先する)
+	if (typeof s.maxCamZ === "number" && cinePos.z > s.maxCamZ) cinePos.z = s.maxCamZ;
+	// 着弾の瞬間的なズームキック (ヒット時に一瞬画角をキュッと絞り、反動で余韻を残す)
+	let fovKick = 0;
+	if (s.kind === "impact" && elapsed < .5) {
+		const p = elapsed / .5;
+		const power = s.power || 1;
+		fovKick = -Math.sin(p * Math.PI) * (1.8 * Math.min(1.5, power));
+	}
+	const cam = window.battleCamera;
+	if (cam) {
+		const fovTarget = s.fromFov + (s.toFov - s.fromFov) * e + fovKick;
+		const fov = b < 1 && typeof s.blendFov === "number" ? s.blendFov + (fovTarget - s.blendFov) * b : fovTarget;
+		if (Math.abs(cam.fov - fov) > .01) {
+			cam.fov = fov;
+			cam.updateProjectionMatrix();
+		}
+	}
+	cineTiltNow = s.tilt * b;
+}
+/**
+* カメラを切り替える。kind:
+*  'face'   … 技を出す人の顔のアップ(正面から)。opts.caster=モデル, opts.facing=-1(味方・既定)/+1(敵)
+*  'side'   … 技を出す人と相手を横から映す。opts.caster, opts.target
+*  'impact' … 着弾。opts.targets=相手のモデル(複数なら列全体を映す)。会心などで opts.power を上げると強く
+*  'row'    … 味方全員を正面から映す(敵の全体攻撃用)。opts.targets=味方のモデル。opts.soft=true で回復・補助用(衝撃なし)
+* opts.name=キャラ名(見せ方を決める), opts.motion=技の種類, opts.element=属性, opts.dur=ショットの長さ(ms)
+*/
+/**
+* 設定「技のカメラ演出」(なし / かんたん / ふつう)で、このカットを出すか決める。
+*   なし    … 出さない(従来のカメラのまま)
+*   かんたん … 着弾のアップと味方の列だけ(顔のアップ・横から追うカットと、通常こうげきの短いアップは出さない)
+*   ふつう  … すべて
+* opts.basic = 通常こうげき(毎ターン出る)の短いカット。「ふつう」のときだけ出す
+*/
+function cineLevelAllows(kind, opts) {
+	const level = typeof window.getCinemaLevel === "function" ? window.getCinemaLevel() : "normal";
+	if (level === "off") return false;
+	if (level === "weak") return !opts.basic && (kind === "impact" || kind === "row");
+	return true;
+}
+function cineCut(kind, opts = {}) {
+	const cam = window.battleCamera;
+	if (!cam || typeof THREE === "undefined") return;
+	if (!cineLevelAllows(kind, opts)) return;
+	const now = battleNow();
+	const profile = cineProfileFor(String(opts.name || ""), String(opts.motion || ""));
+	const facing = opts.facing === 1 ? 1 : -1;
+	let fromPos, toPos, fromLook, toLook;
+	let fromFov = cam.fov, toFov = cam.fov, dur = opts.dur || 600, lines = false, impact = false;
+	let minLookDist = 0;
+	let impactMaxZ;
+	if (kind === "face" && opts.caster) {
+		if (facing === -1) cineFaceForward(opts.caster);
+		opts.caster.updateMatrixWorld(true);
+		const box = cineBounds([opts.caster]);
+		if (box.isEmpty()) return;
+		const h = Math.max(.5, box.max.y - box.min.y);
+		const cx = (box.min.x + box.max.x) / 2, cz = opts.caster.position.z;
+		let headY = box.min.y + h * .74;
+		let dist = Math.max(1, h * 1.35) * profile.faceDist;
+		// 頭の部品を持つモデル(主人公の3Dモデルなど)は、頭の位置と大きさを基準にする(頭が全身の上の方に小さくあるため)
+		const headNode = opts.caster.userData && opts.caster.userData.cineUseHeadNode ? opts.caster.userData.head : null;
+		if (headNode && headNode.isObject3D) {
+			const hb = cineBounds([headNode]);
+			if (!hb.isEmpty()) {
+				headY = (hb.min.y + hb.max.y) / 2;
+				dist = Math.max(.8, (hb.max.y - hb.min.y) * 5) * profile.faceDist;
+			}
+		}
+		// 2026/12/11 修正(おにぎりロード戦の実機動画対応): 顔アップの距離は高さだけで
+		// 決めていたため、常時武器で奥行きの大きい巨大ボスでは終点(toPos)が武器の
+		// 箱の中に入り、押し出しで武器先端の0.3手前に張り付いて画面が埋まった。
+		// カメラ側の箱の面までの距離(frontOffset)を測り、終点がその面より
+		// clearance だけ手前で止まる距離まで下限を上げる(溜めの拡大1.2倍で
+		// 面が迫る分も clearance に含める)。寄る流れと構図の向きは変えない。
+		const frontOffset = facing === 1 ? box.max.z - cz : cz - box.min.z;
+		if (frontOffset > 0) {
+			const clearance = Math.max(.6, frontOffset * .25);
+			dist = Math.max(dist, (frontOffset + clearance) / .78);
+		}
+		const y = headY + profile.faceHeight * h;
+		const x = cx + profile.faceSide * h * (facing === -1 ? 1 : -1);
+		fromPos = new THREE.Vector3(x, y, cz + facing * dist);
+		toPos = new THREE.Vector3(x * .78 + cx * .22, y, cz + facing * dist * .78);
+		fromLook = new THREE.Vector3(cx, headY - .02 * h, cz);
+		toLook = fromLook.clone();
+		minLookDist = cineMinLookDistance("face", h, h, dist);
+		fromFov = profile.fovFace + 6;
+		toFov = profile.fovFace - 1;
+		dur = opts.dur || 620;
+	} else if (kind === "side" && opts.caster) {
+		const c = opts.caster.position, t = opts.target && opts.target.position ? opts.target.position : {
+			x: c.x,
+			z: c.z - 2.5
+		};
+		const mx = (c.x + t.x) / 2, mz = (c.z + t.z) / 2;
+		const reach = Math.abs(c.z - t.z);
+		const casterBounds = cineBounds([opts.caster]);
+		const casterSize = casterBounds.isEmpty() ? new THREE.Vector3(1.6, 1.6, 1.6) : casterBounds.getSize(new THREE.Vector3());
+		const off = calculateCinematicSideCameraDistance(mx, mz, c.x, c.z, profile.sideDist, reach, casterSize.x, casterSize.y, casterSize.z);
+		const a0 = 0, a1 = profile.orbit * profile.sideDir;
+		const at = (a, y) => new THREE.Vector3(mx + Math.cos(a) * off * profile.sideDir, y, mz + Math.sin(a) * off);
+		fromPos = at(a0, 1.4);
+		toPos = at(a1, 1.55);
+		minLookDist = cineMinLookDistance("side", casterSize.y, casterSize.x, off);
+		fromLook = new THREE.Vector3(mx, .75, mz);
+		toLook = new THREE.Vector3(mx, .8, mz - reach * .1);
+		fromFov = 48;
+		toFov = 42;
+		dur = opts.dur || 520;
+		lines = true;
+	} else if (kind === "impact" && opts.targets && opts.targets.length) {
+		const box = cineBounds(opts.targets);
+		if (box.isEmpty()) return;
+		const h = Math.max(.6, box.max.y - box.min.y), w = Math.max(.6, box.max.x - box.min.x);
+		const cx = (box.min.x + box.max.x) / 2, cz = (box.min.z + box.max.z) / 2;
+		const cy = box.min.y + h * .55;
+		let dist = Math.max(2.3, h * 1.8, w * 1.6);
+		// 味方の列より前(敵側)にカメラを置く。列の中に入ると、手前の味方の体が敵を隠してしまう。
+		// 技を出した本人が踏み込んでいても列の位置は変わらないので、本人の「元の位置(baseZ)」を基準にする
+		let limitZ;
+		if (opts.caster) {
+			const homeZ = opts.caster.userData && typeof opts.caster.userData.baseZ === "number" ? opts.caster.userData.baseZ : opts.caster.position.z;
+			limitZ = homeZ - .55;
+			dist = Math.max(.9, Math.min(dist, limitZ - box.max.z));
+		}
+		minLookDist = cineMinLookDistance("impact", h, w, dist);
+		const lowY = cy - (profile.impactLow ? .28 : -.2) * h;
+		fromPos = new THREE.Vector3(cx + profile.impactSide * w, lowY, box.max.z + dist);
+		toPos = new THREE.Vector3(cx + profile.impactSide * w * .45, lowY + (profile.impactLow ? .06 : -.06) * h, box.max.z + dist * .82);
+		fromLook = new THREE.Vector3(cx, cy, cz);
+		toLook = fromLook.clone();
+		// 2026/12/10 修正(近接ガード): 味方の列より前という制約があるときは、
+		// 列を越えない範囲で注視点までの距離の下限を決める。列を越えて押し戻すと
+		// 手前の味方の体で敵が隠れてしまうため。距離で稼げない分は画角を広げて、
+		// 敵の体で画面が埋まらないようにする(寄る→命中→引くの流れは変えない)。
+		// 始点・終点の両方で頭打ちを計算し、小さい方を採る(途中の姿勢でも列を越えないため)。
+		let effDist = toPos.distanceTo(fromLook);
+		if (limitZ !== undefined) {
+			impactMaxZ = limitZ;
+			const capFor = (p) => {
+				const dz = p.z - fromLook.z;
+				if (dz <= .01) return Infinity;
+				return p.distanceTo(fromLook) * Math.max(0, (limitZ - fromLook.z) / dz);
+			};
+			const cap = Math.min(capFor(fromPos), capFor(toPos)) * .97;
+			if (cap > 0 && isFinite(cap)) minLookDist = Math.min(minLookDist, cap);
+		}
+		effDist = Math.max(effDist, minLookDist);
+		// 近いときは画角を広げて、敵の全身がおさまるようにする(近づくほど広角)
+		fromFov = Math.min(88, Math.max(36, 2 * Math.atan(h * .84 / effDist) * 180 / Math.PI));
+		toFov = fromFov - 5;
+		dur = opts.dur || 700;
+		lines = !opts.basic;
+		impact = true;
+	} else if (kind === "row" && opts.targets && opts.targets.length) {
+		const box = cineBounds(opts.targets);
+		if (box.isEmpty()) return;
+		const w = Math.max(.8, box.max.x - box.min.x), h = Math.max(.6, box.max.y - box.min.y);
+		const cx = (box.min.x + box.max.x) / 2, cz = (box.min.z + box.max.z) / 2;
+		opts.targets.forEach((m) => cineFaceForward(m));
+		opts.targets.forEach((m) => m && m.updateMatrixWorld(true));
+		// 2026/12/09 修正: 列全体が画面に収まる距離にする(以前は近すぎて端の味方と盾で画面が埋まった)
+		const dist = 2.4 + w * .78;
+		minLookDist = cineMinLookDistance("row", h, w, dist);
+		const y = box.min.y + h * .66;
+		fromPos = new THREE.Vector3(cx, y + .08, box.min.z - dist);
+		toPos = new THREE.Vector3(cx, y + .01, box.min.z - dist * .9);
+		fromLook = new THREE.Vector3(cx, y - .08, cz);
+		toLook = fromLook.clone();
+		fromFov = 46;
+		toFov = 41;
+		dur = opts.dur || 900;
+		lines = !opts.soft && !opts.basic;
+		impact = !opts.soft;
+	} else {
+		return;
+	}
+	// 敵の背中などでカメラが隠れるときは、見える位置へ置き直す
+	const excludes = kind === "face" ? [opts.caster] : kind === "side" ? [opts.caster, opts.target] : kind === "impact" ? [...opts.targets || [], opts.caster] : [...opts.targets || []];
+	const avoided = cineAvoidOcclusion(fromPos, toPos, fromLook, excludes.filter(Boolean));
+	fromPos = avoided.from;
+	toPos = avoided.to;
+	// 遮蔽回避の置き直しでも味方の列より後ろへ出ないようにする(着弾のみ)
+	if (impactMaxZ !== undefined) {
+		if (fromPos.z > impactMaxZ) fromPos.z = impactMaxZ;
+		if (toPos.z > impactMaxZ) toPos.z = impactMaxZ;
+	}
+	if (!cine.active) cine.baseFov = cineFovBack ? cineFovBack.to : cam.fov;
+	cineFovBack = null;
+	cine.active = true;
+	cine.expireAt = now + 9e3;
+	cine.shot = {
+		t0: now,
+		dur,
+		fromPos,
+		toPos,
+		fromLook,
+		toLook,
+		fromFov,
+		toFov,
+		tilt: kind === "face" ? profile.tilt : kind === "side" ? -profile.tilt * 1.4 : 0,
+		kind,
+		power: Number(opts.power ?? 1),
+		blendMs: CINE_BLEND_MS[kind] ?? 0,
+		blendPos: battleCameraCurrentPos.clone(),
+		blendLook: battleCameraCurrentLook.clone(),
+		blendFov: cam.fov,
+		// 顔アップだけ、本人の動きにカメラを追従させる(敵のとくぎの突進で本人が画角から外れないように)
+		followModel: kind === "face" ? opts.caster || null : null,
+		followBase: kind === "face" && opts.caster && opts.caster.position && typeof opts.caster.position.clone === "function" ? opts.caster.position.clone() : null,
+		// 2026/12/09 追加(実機動画の指摘対応): 移行中にモデルの中を通らないよう、
+		// 動かないモデルの箱は開始時に控え、動く本人・相手は毎フレーム測り直す。
+		avoidBoxes: cineCollectAvoidBoxes(excludes.filter(Boolean)),
+		avoidModels: excludes.filter(Boolean),
+		minLookDist,
+		maxCamZ: impactMaxZ
+	};
+	cineComputePose(now);
+	// 着弾(blendMs=0)は一瞬で切り替える。着弾の数値ポップアップはこの位置を基準に出るため、すぐ反映する。
+	// 顔・横・列は、いまのカメラ位置から始めてなめらかに移る
+	battleCameraCurrentPos.copy(cinePos);
+	battleCameraCurrentLook.copy(cineLook);
+	cam.position.copy(cinePos);
+	cam.up.set(Math.sin(cineTiltNow), Math.cos(cineTiltNow), 0);
+	cam.lookAt(cineLook);
+	cam.updateMatrixWorld(true);
+	// 画面の演出(黒帯・集中線・衝撃フレーム)。「画面のフラッシュ」設定が0なら集中線/衝撃フレームは出さない
+	const flash = typeof window.getFlashScale === "function" ? window.getFlashScale() : 1;
+	const fx = cineEnsureFx();
+	if (fx) {
+		const color = CINE_ELEMENT_COLOR[String(opts.element || "")] || "var(--white)";
+		fx.style.setProperty("--cine-color", color);
+		fx.classList.toggle("on", !opts.basic);
+		fx.classList.toggle("lines", lines && flash > 0);
+	}
+	if (impact) {
+		const power = Math.max(.3, Math.min(1.6, Number(opts.power ?? 1)));
+		if (typeof triggerHitStop === "function") triggerHitStop(70 + 60 * power);
+		triggerCameraShake(.12 * power);
+		if (flash > 0 && !opts.basic) {
+			const canvasEl = document.getElementById("battle-canvas");
+			if (canvasEl) {
+				canvasEl.classList.add("cine-impact");
+				setTimeout(() => canvasEl.classList.remove("cine-impact"), 85);
+				canvasEl.classList.remove("crit-punch");
+				void canvasEl.offsetWidth;
+				canvasEl.classList.add("crit-punch");
+			}
+		}
+	}
+}
+/**
+* カット割りを終える。カメラはそのまま、通常の戦闘カメラへなめらかに戻る。
+* 画角・傾きもゆっくり元に戻す(immediate=true のときだけ一瞬で戻す。戦闘の終了・リセット用)。
+*/
+function cineEnd(immediate = false) {
+	const wasActive = cine.active;
+	cine.active = false;
+	cine.shot = null;
+	const cam = window.battleCamera;
+	if (cam && wasActive) {
+		const needFov = cine.baseFov > 0 && Math.abs(cam.fov - cine.baseFov) > .01;
+		if (immediate) {
+			if (needFov) {
+				cam.fov = cine.baseFov;
+				cam.updateProjectionMatrix();
+			}
+			cineFovBack = null;
+			cineTiltNow = 0;
+			cineReturnUntil = 0;
+			cam.up.set(0, 1, 0);
+		} else {
+			const now = battleNow();
+			cineFovBack = needFov ? {
+				from: cam.fov,
+				to: cine.baseFov,
+				t0: now,
+				dur: CINE_RELEASE_FOV_MS
+			} : null;
+			cineReturnUntil = now + CINE_RETURN_SLOW_MS;
+		}
+	} else if (immediate) {
+		cineFovBack = null;
+		cineTiltNow = 0;
+		cineReturnUntil = 0;
+	}
+	const fx = document.getElementById("cine-fx");
+	if (fx) {
+		fx.classList.remove("on");
+		fx.classList.remove("lines");
+	}
+	document.getElementById("battle-canvas")?.classList.remove("cine-impact");
+}
+window.cineEnd = cineEnd;
+window.cineIsActive = () => cine.active;
+window.cineProfileFor = cineProfileFor;
+let camShakeUntil = 0;
+let camShakeMag = 0;
+const CAM_SHAKE_DURATION = 220;
+let camFovPunchUntil = 0;
+let camFovPunchMag = 0;
+let camFovPunchApplied = 0;
+const CAM_FOV_PUNCH_DURATION = 190;
+/** 着弾の瞬間に画角(FOV)を一瞬だけ広げて元に戻す「FOVパンチ」演出 */
+function triggerCameraFovPunch(power = 1) {
+	const shakeScale = typeof window.getScreenShakeScale === "function" ? window.getScreenShakeScale() : 1;
+	if (shakeScale <= 0) return;
+	camFovPunchMag = Math.max(1.5, Math.min(7.5, 4.2 * power)) * shakeScale;
+	camFovPunchUntil = battleNow() + CAM_FOV_PUNCH_DURATION;
+}
+window.triggerCameraFovPunch = triggerCameraFovPunch;
+function triggerCameraShake(mag = .1) {
+	// 2026/10/16 追加: 設定の「画面のゆれ」(なし=0 / よわい=0.5 / ふつう=1)を掛ける。画面酔いしやすい人向け
+	const shakeScale = typeof window.getScreenShakeScale === "function" ? window.getScreenShakeScale() : 1;
+	camShakeMag = mag * shakeScale;
+	camShakeUntil = battleNow() + CAM_SHAKE_DURATION;
+}
+function updateCameraShake() {
+	let targetPos, targetLook;
+	// 栄養つき総攻撃の専用カメラ。battle-coop.ts が登録する battleCinematic を
+	// ここで毎フレーム実際のカメラ座標へ反映する(以前は登録だけされていて死んでいた)。
+	const coopCinematic = window.battleCinematic;
+	// 2026/10/20 追加: compute(経過ms)を持つ演出(魔法のフォークなど)は、それで直接カメラ位置を決める
+	if (coopCinematic && coopCinematic.active && typeof coopCinematic.compute === "function") {
+		const pose = coopCinematic.compute(battleNow() - coopCinematic.start);
+		coopCinematic.pos.set(pose.px, pose.py, pose.pz);
+		coopCinematic.look.set(pose.lx, pose.ly, pose.lz);
+		targetPos = coopCinematic.pos;
+		targetLook = coopCinematic.look;
+	} else if (coopCinematic && coopCinematic.active && typeof window.computeCoopCamera === "function") {
+		const pose = window.computeCoopCamera(coopCinematic.ctx, battleNow() - coopCinematic.start);
+		coopCinematic.pos.set(pose.px, pose.py, pose.pz);
+		coopCinematic.look.set(pose.lx, pose.ly, pose.lz);
+		targetPos = coopCinematic.pos;
+		targetLook = coopCinematic.look;
+	} else if (cine.active && cine.shot) {
+		// 技のカット割り(cineCut)中: ショットの姿勢をそのままカメラにする(補間しない)
+		if (battleNow() > cine.expireAt) cineEnd();
+		cineComputePose(battleNow());
+		targetPos = cinePos;
+		targetLook = cineLook;
+	} else if (battleCameraMode === "cinematic") {
+		targetPos = battleCameraCinematicPos;
+		targetLook = battleCameraCinematicLook;
+	} else if (battleCameraMode === "command") {
+		updateCommandShoulderCameraTarget();
+		// コマンド選択中に画面が完全に静止しないよう、ごくわずかなシネマティック呼吸揺らぎを加える
+		const driftT = battleNow() * .0014;
+		BATTLE_CAM_COMMAND_POS.x += Math.sin(driftT) * .035;
+		BATTLE_CAM_COMMAND_POS.y += Math.cos(driftT * 1.35) * .022;
+		targetPos = BATTLE_CAM_COMMAND_POS;
+		targetLook = BATTLE_CAM_COMMAND_LOOK;
+	} else if (battleCameraMode === "action") {
+		if (battleActionVariant === "skillFocus") {
+			updateSkillFocusCameraTarget();
+			targetPos = BATTLE_CAM_SKILLFOCUS_POS;
+			targetLook = BATTLE_CAM_SKILLFOCUS_LOOK;
+		} else if (battleActionVariant === "wide") {
+			targetPos = BATTLE_CAM_ACTION_POS_WIDE;
+			targetLook = BATTLE_CAM_ACTION_LOOK_WIDE;
+		} else if (battleActionVariant === "close") {
+			targetPos = BATTLE_CAM_ACTION_POS_CLOSE;
+			targetLook = BATTLE_CAM_ACTION_LOOK_CLOSE;
+		} else if (battleActionVariant === "medium") {
+			targetPos = BATTLE_CAM_ACTION_POS_MED;
+			targetLook = BATTLE_CAM_ACTION_LOOK_MED;
+		} else if (battleActionVariant === "backWide") {
+			targetPos = BATTLE_CAM_ACTION_POS_BACKWIDE;
+			targetLook = BATTLE_CAM_ACTION_LOOK_BACKWIDE;
+		} else {
+			targetPos = BATTLE_CAM_ACTION_POS;
+			targetLook = BATTLE_CAM_ACTION_LOOK;
+		}
+	} else if (battleCameraMode === "room") {
+		targetPos = BATTLE_CAM_ROOM_POS;
+		targetLook = BATTLE_CAM_ROOM_LOOK;
+	} else {
+		targetPos = BATTLE_CAM_IDLE_POS;
+		targetLook = BATTLE_CAM_IDLE_LOOK;
+	}
+	// 2026/12/03 追加: 巨大ボス戦では、待機・行動(技フォーカス以外)のカメラを少し引いて
+	// ボスの頭が画面に収まるようにする。他の戦闘では excess=0 で何も起きない。
+	const giantExcess = giantBossCameraExcess();
+	if (giantExcess > 0 && (battleCameraMode === "idle" || battleCameraMode === "action" && battleActionVariant !== "skillFocus")) {
+		BATTLE_CAM_GIANT_POS.copy(targetPos);
+		BATTLE_CAM_GIANT_POS.y += giantExcess * .32;
+		BATTLE_CAM_GIANT_POS.z += giantExcess * 2.1;
+		BATTLE_CAM_GIANT_LOOK.copy(targetLook);
+		BATTLE_CAM_GIANT_LOOK.y += giantExcess * .56;
+		targetPos = BATTLE_CAM_GIANT_POS;
+		targetLook = BATTLE_CAM_GIANT_LOOK;
+	}
+	const now = battleNow();
+	const frameDeltaMs = lastCameraInterpolationAt === null ? 1e3 / 60 : Math.max(0, Math.min(100, now - lastCameraInterpolationAt));
+	lastCameraInterpolationAt = now;
+	if (now < skillCameraBeatUntil) {
+		const p = (skillCameraBeatUntil - now) / 260;
+		const kick = Math.sin((1 - p) * Math.PI) * skillCameraBeatPower;
+		if (cine.active && cine.shot) {
+			BATTLE_CAM_SKILL_BEAT_POS.copy(targetPos);
+			BATTLE_CAM_SKILL_BEAT_POS.z -= kick * .7;
+			targetPos = BATTLE_CAM_SKILL_BEAT_POS;
+		} else {
+			BATTLE_CAM_SKILL_BEAT_POS.copy(targetPos);
+			BATTLE_CAM_SKILL_BEAT_POS.z -= kick;
+			BATTLE_CAM_SKILL_BEAT_LOOK.copy(targetLook);
+			BATTLE_CAM_SKILL_BEAT_LOOK.z -= kick * .55;
+			targetPos = BATTLE_CAM_SKILL_BEAT_POS;
+			targetLook = BATTLE_CAM_SKILL_BEAT_LOOK;
+		}
+		if (p < .05) skillCameraBeatPower = 0;
+	}
+	if (cine.active && cine.shot) {
+		battleCameraCurrentPos.copy(targetPos);
+		battleCameraCurrentLook.copy(targetLook);
+	} else {
+		// 経過時間ベースで補間し、フレームレートが違っても同じ速度で追従させる。
+		const timeConstant = battleCameraMode === "command" ? BATTLE_CAMERA_COMMAND_TIME_CONSTANT_MS : BATTLE_CAMERA_DEFAULT_TIME_CONSTANT_MS;
+		const camLerp = cameraInterpolationAlpha(frameDeltaMs, timeConstant);
+		battleCameraCurrentPos.lerp(targetPos, camLerp);
+		battleCameraCurrentLook.lerp(targetLook, camLerp);
+	}
+	const cam = window.battleCamera;
+	if (cam) {
+		if (now < camShakeUntil) {
+			const t = (camShakeUntil - now) / CAM_SHAKE_DURATION;
+			const mag = camShakeMag * t;
+			cam.position.set(battleCameraCurrentPos.x + (Math.random() - .5) * mag, battleCameraCurrentPos.y + (Math.random() - .5) * mag, battleCameraCurrentPos.z + (Math.random() - .5) * mag * .5);
+		} else {
+			cam.position.copy(battleCameraCurrentPos);
+		}
+		// 2026/12/09 修正: カットから通常カメラへ戻るあいだは少し高く弧を描く。
+		// 味方の正面(列カット)から後方へ戻るとき、直線だと味方や盾の中を通って画面が暗くなるため
+		if (!cine.active && now < cineReturnUntil) {
+			const rp = 1 - (cineReturnUntil - now) / CINE_RETURN_SLOW_MS;
+			if (rp > 0 && rp < 1) cam.position.y += Math.sin(rp * Math.PI) * 1.5;
+		}
+		if (cine.active) cam.up.set(Math.sin(cineTiltNow), Math.cos(cineTiltNow), 0);
+		else cineUpdateRelease(now);
+		// FOVパンチ（ベース画角からの一時オフセットとして安全に加算・減衰する）
+		if (camFovPunchApplied !== 0) {
+			cam.fov -= camFovPunchApplied;
+			camFovPunchApplied = 0;
+			cam.updateProjectionMatrix();
+		}
+		if (now < camFovPunchUntil) {
+			const fp = (camFovPunchUntil - now) / CAM_FOV_PUNCH_DURATION;
+			const offset = camFovPunchMag * Math.pow(fp, 2);
+			if (offset > .02) {
+				cam.fov += offset;
+				camFovPunchApplied = offset;
+				cam.updateProjectionMatrix();
+			}
+		}
+		cam.lookAt(battleCameraCurrentLook);
+	}
+}
+/** 被弾フラッシュ (白=通常ヒット、金=こうかばつぐん) */
+function triggerBattleFlash(color = "#ffffff", peak = .45) {
+	const flashEl = document.getElementById("battle-flash");
+	if (!flashEl) return;
+	// 2026/10/16 追加: 設定の「画面のフラッシュ」(なし=0 / よわい=0.5 / ふつう=1)
+	peak *= typeof window.getFlashScale === "function" ? window.getFlashScale() : 1;
+	if (peak <= .005) return;
+	flashEl.style.transition = "none";
+	flashEl.style.background = color;
+	flashEl.style.opacity = String(peak);
+	requestAnimationFrame(() => {
+		flashEl.style.transition = "opacity 0.32s ease-out";
+		flashEl.style.opacity = "0";
+	});
+}
+// 2026/09/16 追加: 「画面切り替えがハードカットで、フェードを挟むだけで演出された感が
+// 出るのでは」との要望を受けて追加。triggerBattleFlashと似ているが目的が違う:
+// battleFlashは「ある瞬間のインパクト」を伝える一瞬の光(peakから0へ即減衰)なのに対し、
+// こちらは「画面の切り替わり自体を隠す」ための黒つぶし→復帰。
+// 呼び出し側は「これを呼ぶ→(同じ関数内で)DOM表示切り替え→処理を続ける」という順で使う。
+// 実際の切り替えはJSが同期的に一瞬で終わるため、非同期化(async/await)はせず、
+// 「一瞬で真っ黒にする(transition:none)→次のフレームでゆっくり透明に戻す」という
+// 片道フェードだけで、体感上は自然な「暗転からの復帰」に見える。
+function triggerSceneFadeReveal(durationMs = 260) {
+	const el = document.getElementById("scene-fade-overlay");
+	if (!el) return;
+	el.style.transition = "none";
+	el.style.opacity = "1";
+	void el.offsetWidth;
+	requestAnimationFrame(() => {
+		el.style.transition = `opacity ${durationMs}ms ease-out`;
+		el.style.opacity = "0";
+	});
+}
+window.triggerSceneFadeReveal = triggerSceneFadeReveal;
+/* ---------------------------------------------------------
+演出: 会心の一撃 (クリティカル) 専用エフェクト (2026/09 追加)
+これまでは赤文字ポップアップとログの「会心の一撃！」だけだったので、
+フラッシュ・カメラの一瞬のズームパンチ・「会心の一撃」カットインスタンプを
+まとめて発火する。showDamagePopup(battle-scene.js)からcrit=trueの時だけ呼ばれる。
+--------------------------------------------------------- */
+function triggerCriticalHitEffect() {
+	triggerBattleFlash("#ff4a30", .55);
+	triggerCameraShake(.2);
+	// 2026/10/16 追加: 会心の一撃は、通常の着弾(55ms)・強い攻撃(90ms)より長く止めて、重さを出す
+	triggerHitStop(150);
+	const canvasEl = document.getElementById("battle-canvas");
+	if (canvasEl) {
+		canvasEl.classList.remove("crit-punch");
+		void canvasEl.offsetWidth;
+		canvasEl.classList.add("crit-punch");
+	}
+	const stampEl = document.getElementById("crit-stamp");
+	if (stampEl) {
+		stampEl.classList.remove("show");
+		void stampEl.offsetWidth;
+		stampEl.classList.add("show");
+	}
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.critHit === "function") window.SFX.critHit();
+}
+window.triggerCriticalHitEffect = triggerCriticalHitEffect;
+window.BATTLE_CAM_IDLE_POS = BATTLE_CAM_IDLE_POS;
+window.BATTLE_CAM_IDLE_LOOK = BATTLE_CAM_IDLE_LOOK;
+window.BATTLE_CAM_ACTION_POS = BATTLE_CAM_ACTION_POS;
+window.BATTLE_CAM_ACTION_LOOK = BATTLE_CAM_ACTION_LOOK;
+window.battleActionVariant = battleActionVariant;
+window.battleCameraActionLocked = battleCameraActionLocked;
+window.battleCameraMode = battleCameraMode;
+window.battleCameraCurrentPos = battleCameraCurrentPos;
+window.battleCameraCurrentLook = battleCameraCurrentLook;
+window.focusCameraOnSkill = focusCameraOnSkill;
+window.variantForMotion = variantForMotion;
+window.computeSizePullbackFromEnemyBounds = computeSizePullbackFromEnemyBounds;
+window.updateActionCameraForEnemyScale = updateActionCameraForEnemyScale;
+window.updateIdleCameraForEnemyCount = updateIdleCameraForEnemyCount;
+window.setBattleCameraMode = setBattleCameraMode;
+window.resetBattleCameraState = resetBattleCameraState;
+window.beginBattleCameraCinematic = beginBattleCameraCinematic;
+window.endBattleCameraCinematic = endBattleCameraCinematic;
+window.showAllyModel = showAllyModel;
+window.highlightAllyModelsForAllOut = highlightAllyModelsForAllOut;
+window.resetAllAllyPoses = resetAllAllyPoses;
+window.hideAllAllyModels = hideAllAllyModels;
+window.triggerCameraShake = triggerCameraShake;
+window.updateCameraShake = updateCameraShake;
+window.triggerBattleFlash = triggerBattleFlash;
+// 2026/08/28 追加: const宣言がwindowに自動で乗らないバグの一括修正(詳細はconfig.ts参照)
+window.BATTLE_CAM_ACTION_POS_WIDE = BATTLE_CAM_ACTION_POS_WIDE;
+window.BATTLE_CAM_ACTION_LOOK_WIDE = BATTLE_CAM_ACTION_LOOK_WIDE;
+window.BATTLE_CAM_ACTION_POS_CLOSE = BATTLE_CAM_ACTION_POS_CLOSE;
+window.BATTLE_CAM_ACTION_LOOK_CLOSE = BATTLE_CAM_ACTION_LOOK_CLOSE;
+window.BATTLE_CAM_ACTION_POS_MED = BATTLE_CAM_ACTION_POS_MED;
+window.BATTLE_CAM_ACTION_LOOK_MED = BATTLE_CAM_ACTION_LOOK_MED;
+window.BATTLE_CAM_ACTION_POS_BACKWIDE = BATTLE_CAM_ACTION_POS_BACKWIDE;
+window.BATTLE_CAM_ACTION_LOOK_BACKWIDE = BATTLE_CAM_ACTION_LOOK_BACKWIDE;

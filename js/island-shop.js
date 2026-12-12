@@ -1,0 +1,1983 @@
+/* ---------------------------------------------------------
+装備インベントリ
+--------------------------------------------------------- */
+/** プレイヤーの所持装備リスト */
+const playerEquipInventory = [];
+// 装備の形容詞マッピング
+const EQUIP_PREFIXES = {
+	1: [
+		"ボロい",
+		"ふつうの",
+		"みならいの"
+	],
+	2: [
+		"がんじょうな",
+		"てつの",
+		"ブロンズ"
+	],
+	3: [
+		"かがやく",
+		"ぎんの",
+		"シルバー"
+	],
+	4: [
+		"まほうの",
+		"きんの",
+		"ゴールド"
+	],
+	5: [
+		"でんせつの",
+		"しんぴの",
+		"プラチナ"
+	]
+};
+/**
+* 指定レア度の装備アイテムをランダムに1つ生成して返す(所持リストへの追加は呼び出し側で行う)
+* @param {number} rarity - 1〜5
+* @returns {object} 装備アイテム
+*/
+function createEquipItem(rarity, specialEffect) {
+	const part = EQUIP_PARTS[Math.floor(Math.random() * EQUIP_PARTS.length)];
+	const prefixes = EQUIP_PREFIXES[rarity];
+	const prefix = prefixes[Math.floor(Math.random() * prefixes.length)];
+	const partName = getEquipPartDisplayName(part, rarity) || EQUIP_PART_NAMES[part];
+	const equipName = `${prefix}${partName}`;
+	const bonus = getEquipStat(part, rarity);
+	return {
+		id: performance.now() + Math.random(),
+		name: equipName,
+		part,
+		rarity,
+		hpBonus: bonus.hp,
+		atkBonus: bonus.atk,
+		specialEffect,
+		equippedTo: null
+	};
+}
+/**
+* 2026/12/06 追加(宝箱見直し Phase 3): ボス報酬箱の固定ドロップ表 (maze-generate.ts の
+* BOSS_FIXED_DROP_TABLE) から、名前・部位・レア度を指定して装備を1つ生成する。
+* 補正値は getEquipStat の部位スケールにそろえる (固定表の数値がスケールを外れないように)。
+* 所持リストへの追加は呼び出し側で行う。
+* 2026/12/06 拡張(Phase 4): 試練のボス報酬箱から特技変更装備を出すため、
+* spec.skillChangeKey をそのままアイテムに載せられるようにした。
+*/
+function createFixedEquipItem(spec) {
+	// 2026/12/06 追加(装備拡充): ボス再戦の星5表 (BOSS_STAR5_DROP_TABLE) の
+	// 効果つき装備は、定義表から生成する (ステータス補正は statRarity で引く)。
+	if (spec.effectEquipKey) {
+		const effectItem = createEffectEquipItem(spec.effectEquipKey);
+		if (effectItem) return effectItem;
+	}
+	const bonus = getEquipStat(spec.part, spec.rarity);
+	return {
+		id: performance.now() + Math.random(),
+		name: spec.name,
+		part: spec.part,
+		rarity: spec.rarity,
+		hpBonus: bonus.hp,
+		atkBonus: bonus.atk,
+		specialEffect: spec.specialEffect,
+		skillChangeKey: spec.skillChangeKey,
+		equippedTo: null
+	};
+}
+window.createFixedEquipItem = createFixedEquipItem;
+/**
+* 2026/12/06 追加(装備拡充): 効果つき装備を1つ生成する。
+* 定義 (config.ts の EFFECT_EQUIP_DEFS) から名前・部位・レア度を引き、
+* ステータス補正は効果の価値ぶんを差し引いた statRarity の部位スケールから出す。
+* アイテムは effectEquipKey と specialEffect (効果ID・表示用) を持つ。
+* 所持リストへの追加は呼び出し側で行う。定義が無ければ null。
+*/
+function createEffectEquipItem(key) {
+	const def = typeof getEffectEquipDef === "function" ? getEffectEquipDef(key) : null;
+	if (!def) return null;
+	const bonus = getEquipStat(def.part, def.statRarity);
+	return {
+		id: performance.now() + Math.random(),
+		name: def.name,
+		part: def.part,
+		rarity: def.rarity,
+		hpBonus: bonus.hp,
+		atkBonus: bonus.atk,
+		specialEffect: def.effectId,
+		effectEquipKey: def.key,
+		equippedTo: null
+	};
+}
+window.createEffectEquipItem = createEffectEquipItem;
+/**
+* 2026/12/06 追加(宝箱見直し Phase 4): 特技変更装備を1つ生成する。
+* 定義 (config.ts の SKILL_CHANGE_EQUIP_DEFS) から名前・部位・レア度を引き、
+* 補正値は固定ドロップと同じく getEquipStat の部位スケールから出す。
+* アイテムは skillChangeKey だけを持ち、技の実体は定義表を参照する。
+* 所持リストへの追加は呼び出し側で行う。定義が無ければ null。
+*/
+function createSkillChangeEquipItem(key) {
+	const def = typeof getSkillChangeEquipDef === "function" ? getSkillChangeEquipDef(key) : null;
+	if (!def) return null;
+	const bonus = getEquipStat(def.part, def.rarity);
+	return {
+		id: performance.now() + Math.random(),
+		name: def.name,
+		part: def.part,
+		rarity: def.rarity,
+		hpBonus: bonus.hp,
+		atkBonus: bonus.atk,
+		specialEffect: undefined,
+		skillChangeKey: def.key,
+		equippedTo: null
+	};
+}
+window.createSkillChangeEquipItem = createSkillChangeEquipItem;
+/* 2026/07/31 追加: 「ガチャ」「パーティ」をまとめたプルダウンメニューの開閉 */
+(() => {
+	const toggleBtn = document.getElementById("btn-island-menu-toggle");
+	const panel = document.getElementById("island-menu-dropdown-panel");
+	if (!toggleBtn || !panel) return;
+	function closeMenu() {
+		panel.classList.remove("open");
+		toggleBtn.classList.remove("open");
+	}
+	function toggleMenu() {
+		const willOpen = !panel.classList.contains("open");
+		// 2026/12/08 追加(重なり不具合): 会話中は島メニューを開けない。
+		// 会話ボックスはモーダルより手前(--z-confirm)にあるため、開いた先の
+		// 入口ボタンが会話に隠れて押せなくなる。閉じる操作は常に許可する。
+		if (willOpen && typeof window.isDialogueOpenNow === "function" && window.isDialogueOpenNow()) return;
+		panel.classList.toggle("open", willOpen);
+		toggleBtn.classList.toggle("open", willOpen);
+	}
+	toggleBtn.addEventListener("click", (e) => {
+		e.stopPropagation();
+		toggleMenu();
+	});
+	// メニュー内のボタンを押したら(ガチャ/パーティが開くので)閉じておく
+	panel.addEventListener("click", () => closeMenu());
+	// メニュー外をタップ/クリックしたら閉じる
+	document.addEventListener("click", (e) => {
+		if (!panel.classList.contains("open")) return;
+		if (e.target === toggleBtn || panel.contains(e.target)) return;
+		closeMenu();
+	});
+})();
+/* 2026/12/06 変更(ガチャ削除): ガチャはすべて廃止した(kani決定)。
+* 栄養の余韻つき星4装備はダイヤショップの直接購入(部位を選んで買う)に置き換え、
+* レアなモンスターは弁当につめる・食材合成で手に入れる形に戻した。 */
+/* ---------------------------------------------------------
+アイテムショップ (どうぐや) — 2026/07/25 追加
+ステージ2クリアで解放。歩いて近づくと自動で入店する。
+(2026/07/27 変更: モーダルポップアップから専用の画面遷移に変更。
+新キャラ「スイートポテト」が売り子として立つ)
+--------------------------------------------------------- */
+const ITEM_SHOP_POS = {
+	x: 6.5,
+	z: -2.6
+};
+const POTION_PRICE = 15;
+const REVIVE_PRICE = 40;
+const MP_POTION_PRICE = 20;
+const DECORATION_ITEM_PRICE = 30;
+const MATERIAL_SHOP_ITEMS = [
+	{
+		kind: "berries",
+		name: "野いちご",
+		price: 20,
+		desc: "仲間にあげると最大HPがのびて、期限も延びるよ"
+	},
+	{
+		kind: "nuts",
+		name: "木の実",
+		price: 20,
+		desc: "仲間にあげるとこうげきがのびて、期限も延びるよ。料理の材料にも"
+	},
+	{
+		kind: "vegetable",
+		name: "やさい",
+		price: 30,
+		desc: "組み合わせ料理の材料になるよ"
+	},
+	{
+		kind: "herb",
+		name: "ハーブ",
+		price: 30,
+		desc: "組み合わせ料理の材料になるよ"
+	},
+	{
+		kind: "melon",
+		name: "星くずメロン",
+		price: 150,
+		desc: "組み合わせ料理の材料。こうげきりょくが大きく上がるよ"
+	}
+];
+window.MATERIAL_SHOP_ITEMS = MATERIAL_SHOP_ITEMS;
+let itemShopCooldownUntil = 0;
+let shopPromptAnswered = false;
+const itemShopListEl = document.getElementById("item-shop-list");
+function renderPurchaseButton(id, price, label, currency = "coins", extraClass = "") {
+	const balance = currency === "diamonds" ? diamonds : coins;
+	const affordable = balance >= price;
+	const unit = currency === "diamonds" ? "ダイヤ" : "コイン";
+	// 2026/12/09 変更(実機指摘): ダイヤは「あと何こ足りないか」まで出す。買えるかどうかが
+	// 所持ダイヤの大きな表示と合わせて一目で分かるようにする。
+	const shortfallNote = affordable ? "" : currency === "diamonds" ? `（あと${price - balance}こ不足）` : `（${unit}不足）`;
+	return `<button class="btn shop-buy-btn ${extraClass}${affordable ? " shop-buy-btn-affordable" : " shop-buy-btn-unaffordable"}" id="${id}"${affordable ? "" : " disabled"}>${label}${shortfallNote}</button>`;
+}
+/* --- 3つの店で共用する3Dシーン (2026/12/03 共用化 cu) ---
+どうぐや・ダイヤショップ・合成屋は同じ構造(円筒の床・後壁・半球光+指向性光+NPC1体)で、
+animate() (main.ts) の if/else で同時に開くことはない。レンダラー・canvas・
+シーン・カメラを1つにまとめ、開く店ごとに canvas の付け替え先・色・NPC・カメラを
+切り替える(方法a: 共用 canvas の付け替え + 方法b: 1つの店シーンで NPC と色を差し替え)。
+店を開くたびにレンダラーを作り直す方法も考えたが、開くたびにシェーダーの再コンパイルが
+走って重くなるうえ、コンテキストの作り直しも増えるため、常駐1個の共用レンダラー+
+テーマ切り替えを選んだ。3つあった WebGL コンテキストが1つになる。
+色・光・カメラの値は、共用化前の3つの店の値をそのままテーマ表に移した(見た目は変えない)。
+2026/12/04 変更: 「作るのは1回だけ・使い回す」はそのままに、作るタイミングを
+読み込み直後から「どれかの店を初めて開くとき」へ遅らせた(遅延生成)。
+読み込み直後に生きているコンテキストを減らして、白い画面(コンテキスト
+ロスト)を予防するため。閉じても破棄はしないので、再入店でシェーダーの
+再コンパイルが走ることもない。
+--------------------------------------------------------- */
+const sharedShopCanvas = document.createElement("canvas");
+sharedShopCanvas.className = "shop-canvas";
+const shopScene = new THREE.Scene();
+const shopCamera = new THREE.PerspectiveCamera(42, 1, .1, 30);
+let shopRenderer = null;
+function ensureShopRenderer() {
+	if (shopRenderer) return shopRenderer;
+	shopRenderer = new THREE.WebGLRenderer({
+		canvas: sharedShopCanvas,
+		antialias: true,
+		alpha: true
+	});
+	// 2026/12/03 追加(cu): 生きているコンテキストの台帳へ登録(ロスト時の数表示用)。
+	if (typeof window.gameRuntime?.registerWebglContext === "function") window.gameRuntime.registerWebglContext("店", sharedShopCanvas);
+	// main.ts の animate() は window 経由で描くため、作った時点で3つの別名すべてへ公開する
+	window.shopRenderer = shopRenderer;
+	window.diamondShopRenderer = shopRenderer;
+	window.fusionShopRenderer = shopRenderer;
+	diamondShopRenderer = shopRenderer;
+	return shopRenderer;
+}
+window.ensureShopRenderer = ensureShopRenderer;
+const shopHemi = new THREE.HemisphereLight(0xfff3d8, 9067066, .9);
+shopScene.add(shopHemi);
+const shopSun = new THREE.DirectionalLight(0xfff0c8, .55);
+shopSun.position.set(3, 6, 4);
+shopScene.add(shopSun);
+// 床・奥の壁・カウンター(色はテーマ切り替えで変えるのでマテリアルを保持する)
+const shopFloorMat = new THREE.MeshStandardMaterial({
+	color: 0xd8b478,
+	roughness: 1
+});
+const shopFloor = new THREE.Mesh(new THREE.CylinderGeometry(4.2, 4.2, .2, 24), shopFloorMat);
+shopFloor.position.y = -.1;
+shopScene.add(shopFloor);
+const shopBackWallMat = new THREE.MeshStandardMaterial({
+	color: 0xf0dcae,
+	roughness: 1
+});
+const shopBackWall = new THREE.Mesh(new THREE.BoxGeometry(9, 4, .3), shopBackWallMat);
+shopBackWall.position.set(0, 1.9, -2.6);
+shopScene.add(shopBackWall);
+const shopCounterMat = new THREE.MeshStandardMaterial({
+	color: 0xb98452,
+	roughness: .9
+});
+const shopCounter = new THREE.Mesh(new THREE.BoxGeometry(3.4, .55, .7), shopCounterMat);
+shopCounter.position.set(0, .275, -1.1);
+shopScene.add(shopCounter);
+// 棚の飾りは店ごとに形と色が違う(どうぐや=箱、ダイヤ=宝石の八面体、合成屋=食材の球)ので、
+// 3組とも作っておき、開いている店の組だけ表示する。
+const SHOP_CRATE_SPECS = {
+	item: [
+		{
+			x: -3,
+			z: -2.35,
+			color: 0xe89858
+		},
+		{
+			x: 3,
+			z: -2.35,
+			color: 9093226
+		},
+		{
+			x: -3.4,
+			z: -2.4,
+			color: 0xd85a5a
+		}
+	],
+	diamond: [
+		{
+			x: -3,
+			z: -2.35,
+			color: 8381439
+		},
+		{
+			x: 3,
+			z: -2.35,
+			color: 0xffb3e6
+		},
+		{
+			x: -3.4,
+			z: -2.4,
+			color: 0xb3ffcf
+		}
+	],
+	fusion: [
+		{
+			x: -3,
+			z: -2.35,
+			color: 0xff6f6f
+		},
+		{
+			x: 3,
+			z: -2.35,
+			color: 0xffd35a
+		},
+		{
+			x: -3.4,
+			z: -2.4,
+			color: 8376575
+		}
+	]
+};
+function buildShopCrateGroup(kind) {
+	const group = new THREE.Group();
+	for (const spec of SHOP_CRATE_SPECS[kind]) {
+		let mesh;
+		if (kind === "item") {
+			mesh = new THREE.Mesh(new THREE.BoxGeometry(.5, .5, .5), new THREE.MeshStandardMaterial({
+				color: spec.color,
+				roughness: .9
+			}));
+			mesh.position.set(spec.x, .25, spec.z);
+		} else if (kind === "diamond") {
+			mesh = new THREE.Mesh(new THREE.OctahedronGeometry(.28), new THREE.MeshStandardMaterial({
+				color: spec.color,
+				flatShading: true,
+				emissive: spec.color,
+				emissiveIntensity: .25
+			}));
+			mesh.position.set(spec.x, .3, spec.z);
+		} else {
+			mesh = new THREE.Mesh(new THREE.SphereGeometry(.24, 10, 10), new THREE.MeshStandardMaterial({
+				color: spec.color,
+				flatShading: true
+			}));
+			mesh.position.set(spec.x, .3, spec.z);
+		}
+		group.add(mesh);
+	}
+	return group;
+}
+const shopCrateGroups = {
+	item: buildShopCrateGroup("item"),
+	diamond: buildShopCrateGroup("diamond"),
+	fusion: buildShopCrateGroup("fusion")
+};
+Object.values(shopCrateGroups).forEach((group) => shopScene.add(group));
+// 売り子NPC3体(カウンターの奥に立つ)。作るのは1回だけにして、開く店の1体だけシーンに置く。
+// 2026/12/08 変更(実機指摘): 売り子がメニューパネルに隠れて見えないため、
+// カウンター奥の踏み台に乗せて上半身が見える高さにする。
+// 待機モーションが position.y を上書きするので、基準の高さはこの定数で足す
+const SHOP_NPC_BASE_Y = .55;
+const sweetPotatoNPC = buildSweetPotatoNPC();
+sweetPotatoNPC.scale.set(.85, .85, .85);
+sweetPotatoNPC.position.set(0, SHOP_NPC_BASE_Y, -1.75);
+const squidMerchantNPC = buildSquidMerchantNPC();
+squidMerchantNPC.scale.set(.85, .85, .85);
+squidMerchantNPC.position.set(0, SHOP_NPC_BASE_Y, -1.75);
+const fusionMerchantNPC = buildFusionMerchantNPC();
+fusionMerchantNPC.scale.set(.85, .85, .85);
+fusionMerchantNPC.position.set(0, SHOP_NPC_BASE_Y, -1.75);
+const shopStep = new THREE.Mesh(new THREE.BoxGeometry(1.5, SHOP_NPC_BASE_Y, .9), new THREE.MeshStandardMaterial({
+	color: 0x9a6a3a,
+	roughness: .9
+}));
+shopStep.position.set(0, SHOP_NPC_BASE_Y / 2, -1.75);
+shopScene.add(shopStep);
+const SHOP_THEMES = {
+	// カメラは2026/08/16の修正値(「lookAtは頭球の中心ではなく実際の顔パーツの中心を狙う」+
+	// 「カメラを少し引いてモデル自体を一回り小さく映す」)を店ごとにそのまま移した。
+	item: {
+		wrapId: "shop-canvas-wrap",
+		hemiSky: 0xfff3d8,
+		hemiGround: 9067066,
+		hemiIntensity: .9,
+		sunColor: 0xfff0c8,
+		sunIntensity: .55,
+		floor: 0xd8b478,
+		wall: 0xf0dcae,
+		counter: 0xb98452,
+		cameraPos: [
+			0,
+			1.55,
+			3.6
+		],
+		cameraLookAt: [
+			0,
+			1.05,
+			-1.55
+		]
+	},
+	// 2026/11/18 修正: イカ商人がメニューパネルに覆いかぶさっていたため、カメラをさらに引いて高くした値をそのまま使う。
+	diamond: {
+		wrapId: "diamond-shop-canvas-wrap",
+		hemiSky: 0xd8e8ff,
+		hemiGround: 3811946,
+		hemiIntensity: .9,
+		sunColor: 0xd8c8ff,
+		sunIntensity: .55,
+		floor: 7033784,
+		wall: 0xa99be0,
+		counter: 4864650,
+		cameraPos: [
+			0,
+			1.8,
+			3.8
+		],
+		cameraLookAt: [
+			0,
+			1.15,
+			-1.55
+		]
+	},
+	fusion: {
+		wrapId: "fusion-shop-canvas-wrap",
+		hemiSky: 0xffe8c8,
+		hemiGround: 5909016,
+		hemiIntensity: .9,
+		sunColor: 0xffd8a8,
+		sunIntensity: .6,
+		floor: 0xb87a48,
+		wall: 0xd9a56c,
+		counter: 9067060,
+		cameraPos: [
+			0,
+			1.5,
+			2.9
+		],
+		cameraLookAt: [
+			0,
+			1.2,
+			-1.55
+		]
+	}
+};
+const SHOP_THEME_NPCS = {
+	item: sweetPotatoNPC,
+	diamond: squidMerchantNPC,
+	fusion: fusionMerchantNPC
+};
+let currentShopNpc = null;
+/** 共用 canvas を開いている店の画面へ付け替える。古い canvas が残っていれば取り除く。 */
+function placeSharedShopCanvas(wrapId) {
+	const wrap = document.getElementById(wrapId);
+	if (!wrap) return;
+	if (sharedShopCanvas.parentElement !== wrap) {
+		wrap.innerHTML = "";
+		wrap.appendChild(sharedShopCanvas);
+	}
+}
+/** 店を開くときに呼ぶ。色・光・棚の飾り・NPC・カメラを開く店のものに切り替える。 */
+function applyShopTheme(kind) {
+	const theme = SHOP_THEMES[kind];
+	if (!theme) return;
+	placeSharedShopCanvas(theme.wrapId);
+	shopHemi.color.setHex(theme.hemiSky);
+	shopHemi.groundColor.setHex(theme.hemiGround);
+	shopHemi.intensity = theme.hemiIntensity;
+	shopSun.color.setHex(theme.sunColor);
+	shopSun.intensity = theme.sunIntensity;
+	shopFloorMat.color.setHex(theme.floor);
+	shopBackWallMat.color.setHex(theme.wall);
+	shopCounterMat.color.setHex(theme.counter);
+	Object.keys(shopCrateGroups).forEach((key) => {
+		shopCrateGroups[key].visible = key === kind;
+	});
+	const npc = SHOP_THEME_NPCS[kind];
+	if (currentShopNpc && currentShopNpc !== npc) shopScene.remove(currentShopNpc);
+	if (npc && !npc.parent) shopScene.add(npc);
+	currentShopNpc = npc;
+	shopCamera.position.set(theme.cameraPos[0], theme.cameraPos[1], theme.cameraPos[2]);
+	shopCamera.lookAt(theme.cameraLookAt[0], theme.cameraLookAt[1], theme.cameraLookAt[2]);
+	resizeSharedShopCanvas();
+}
+window.applyShopTheme = applyShopTheme;
+function resizeSharedShopCanvas() {
+	const w = sharedShopCanvas.clientWidth || 400;
+	const h = sharedShopCanvas.clientHeight || 400;
+	// 2026/12/04: 遅延生成のため、最初の入店まではレンダラーが無い。読み込み直後の
+	// 初期テーマ適用や画面リサイズでは大きさ合わせだけ飛ばし、カメラの縦横比だけ合わせる。
+	if (shopRenderer) shopRenderer.setSize(w, h, false);
+	shopCamera.aspect = w / h;
+	shopCamera.updateProjectionMatrix();
+}
+window.resizeSharedShopCanvas = resizeSharedShopCanvas;
+// 初期状態はどうぐや。画面は隠れているので大きさは仮(400x400)で、開くときに直す。
+applyShopTheme("item");
+let sweetPotatoIdleTime = 0;
+let sweetPotatoBlinkTimer = 3;
+let sweetPotatoBlinkRemaining = 0;
+let sweetPotatoReactionType = "none";
+let sweetPotatoReactionTimer = 0;
+/** スイートポテトのインタラクティブ・リアクションを発動する */
+function triggerSweetPotatoReaction(type) {
+	sweetPotatoReactionType = type;
+	if (type === "happy") {
+		sweetPotatoReactionTimer = .8;
+		if (typeof SFX !== "undefined" && typeof SFX.sweetPotatoHappy === "function") {
+			SFX.sweetPotatoHappy();
+		}
+	} else if (type === "sad") {
+		sweetPotatoReactionTimer = .7;
+		if (typeof SFX !== "undefined" && typeof SFX.sweetPotatoSad === "function") {
+			SFX.sweetPotatoSad();
+		}
+	} else if (type === "talk") {
+		sweetPotatoReactionTimer = .5;
+		if (typeof SFX !== "undefined" && typeof SFX.sweetPotatoChirp === "function") {
+			SFX.sweetPotatoChirp();
+		}
+	}
+}
+/** スイートポテトの待機アニメ (ゆったり呼吸 + 自然なまばたき + 首かしげ + リアクション) */
+function updateSweetPotatoIdle(dt) {
+	sweetPotatoIdleTime += dt;
+	const ud = sweetPotatoNPC.userData;
+	// 1. まばたきタイマー制御
+	if (sweetPotatoBlinkRemaining > 0) {
+		sweetPotatoBlinkRemaining -= dt;
+		if (sweetPotatoBlinkRemaining <= 0) {
+			if (typeof ud.setBlink === "function") ud.setBlink(false);
+		}
+	} else {
+		sweetPotatoBlinkTimer -= dt;
+		if (sweetPotatoBlinkTimer <= 0) {
+			if (typeof ud.setBlink === "function") ud.setBlink(true);
+			sweetPotatoBlinkRemaining = .13;
+			sweetPotatoBlinkTimer = 2.5 + Math.random() * 2.5;
+		}
+	}
+	// 2. リアクション中の専用モーション
+	if (sweetPotatoReactionTimer > 0) {
+		sweetPotatoReactionTimer -= dt;
+		if (sweetPotatoReactionType === "happy") {
+			// 喜んでピョンと跳ねる (2回バウンス + 両手バンザイパタパタ + にっこり笑顔)
+			const phase = (.8 - sweetPotatoReactionTimer) / .8;
+			const hop = Math.abs(Math.sin(phase * Math.PI * 4)) * .12;
+			sweetPotatoNPC.position.y = SHOP_NPC_BASE_Y + hop;
+			if (typeof ud.setBlink === "function") ud.setBlink(true);
+			if (ud.armL) ud.armL.rotation.z = .9 + Math.sin(phase * Math.PI * 6) * .2;
+			if (ud.armR) ud.armR.rotation.z = -.9 - Math.sin(phase * Math.PI * 6) * .2;
+			if (ud.headGroup) ud.headGroup.rotation.z = Math.sin(phase * Math.PI * 4) * .1;
+			return;
+		} else if (sweetPotatoReactionType === "sad") {
+			// しょんぼりうつむく (首を下げて少し傾げる)
+			const phase = (.7 - sweetPotatoReactionTimer) / .7;
+			sweetPotatoNPC.position.y = SHOP_NPC_BASE_Y;
+			if (ud.headGroup) {
+				ud.headGroup.rotation.x = .18 * Math.sin(phase * Math.PI);
+				ud.headGroup.rotation.z = .15 * Math.sin(phase * Math.PI);
+			}
+			if (ud.armL) ud.armL.rotation.z = .2;
+			if (ud.armR) ud.armR.rotation.z = -.2;
+			return;
+		} else if (sweetPotatoReactionType === "talk") {
+			// ぴょこっと小さくお辞儀 + 手を振る
+			const phase = (.5 - sweetPotatoReactionTimer) / .5;
+			sweetPotatoNPC.position.y = SHOP_NPC_BASE_Y + Math.sin(phase * Math.PI) * .05;
+			if (ud.headGroup) ud.headGroup.rotation.x = Math.sin(phase * Math.PI) * .12;
+			if (ud.armR) ud.armR.rotation.x = Math.sin(phase * Math.PI * 2) * .4;
+			return;
+		}
+	}
+	// 3. 通常待機モーション
+	// 上下の優しい呼吸バウンス
+	sweetPotatoNPC.position.y = SHOP_NPC_BASE_Y + Math.sin(sweetPotatoIdleTime * 2) * .02;
+	// 首かしげ (headGroup)
+	if (ud.headGroup) {
+		ud.headGroup.rotation.z = Math.sin(sweetPotatoIdleTime * .9) * .06 + Math.sin(sweetPotatoIdleTime * .35) * .04;
+		ud.headGroup.rotation.x = Math.sin(sweetPotatoIdleTime * 1.8) * .025;
+	}
+	// 腕の自然なゆらめき
+	if (ud.armL) {
+		ud.armL.rotation.z = .4;
+		ud.armL.rotation.x = Math.cos(sweetPotatoIdleTime * 1.3) * .08;
+	}
+	if (ud.armR) {
+		ud.armR.rotation.z = -.4;
+		ud.armR.rotation.x = Math.sin(sweetPotatoIdleTime * 1.6) * .18;
+	}
+}
+function resizeShopCanvas() {
+	// 2026/12/03 共用化(cu): 3つの店のリサイズはすべて共用レンダラーのものに集約した。
+	resizeSharedShopCanvas();
+}
+window.addEventListener("resize", resizeShopCanvas);
+const shopScreenEl = document.getElementById("shop-screen");
+const shopDialogueEl = document.getElementById("shop-dialogue");
+const SWEET_POTATO_LINES = [
+	"いらっしゃい！ ここは なんでも屋の スイートポテトの お店だよ！",
+	"きずぐすり、いる？ たびの おともに どうぞ！",
+	"また きてね〜！"
+];
+function showShopConfirm() {
+	openConfirmDialog({
+		id: "item-shop",
+		message: "どうぐやに 行きますか？",
+		onYes: () => {
+			openItemShop();
+		},
+		onNo: () => {
+			shopPromptAnswered = true;
+		}
+	});
+}
+function hideShopConfirm() {
+	if (typeof closeConfirmDialog === "function") closeConfirmDialog("item-shop");
+}
+// 2026/09/15 追記: 上記デバッグ調査時点(09/14)ではロジック単体を読んでも原因不明だったが、
+// 正体は isIslandMenuOpen() に confirmDialogOpen が入っておらず、ダイアログ表示中もプレイヤーが
+// 移動を続けられてしまい、次のフレームで dist>2.2 と判定されて即座に閉じていた、というものだった
+// (island-stage.ts の isIslandMenuOpen() を参照)。デバッグ用の一時コードは既に撤去済み。
+function updateItemShopProximity() {
+	if (shopScreenEl.style.display === "block") return;
+	// 2026/09/16 修正: 「未解放のショップは建物自体が表示されていないのに、近づくと
+	// 『ステージ2をクリアすると開放されるよ』という説明トーストだけ出るのは、
+	// 何もない場所でポップアップが出て不自然」との指摘を受け、未解放時は判定自体を
+	// 完全にスキップするようにした(建物が無い=そこには何も無い、という扱いに統一)。
+	if (!isItemShopUnlocked()) return;
+	if (performance.now() < itemShopCooldownUntil) return;
+	const dist = Math.hypot(islandPlayer.position.x - ITEM_SHOP_POS.x, islandPlayer.position.z - ITEM_SHOP_POS.z);
+	if (dist > 2.2) {
+		shopPromptAnswered = false;
+		if (typeof confirmDialogOpen !== "undefined" && confirmDialogOpen) hideShopConfirm();
+		return;
+	}
+	// スマホの「はなす」ボタンや決定キー(Z/Enter/Space)が押されたら、いつでもダイアログを開く
+	const keyDown = !!(typeof keys !== "undefined" && (keys["z"] || keys["enter"] || keys[" "]));
+	if (keyDown) {
+		shopPromptAnswered = false;
+	}
+	const isConfirmOpen = typeof confirmDialogOpen !== "undefined" && confirmDialogOpen;
+	if (!isConfirmOpen && !shopPromptAnswered) {
+		showShopConfirm();
+	}
+}
+/** どうぐや画面の現在のタブ('buy'=購入する / 'sell'=売却する。2026/08/13 追加) */
+let itemShopTab = "buy";
+let itemShopCategory = "all";
+function renderItemShopList() {
+	// 買うたびに一覧を作り直すと、パネルのスクロール位置が先頭に戻って
+	// 「下のほうの商品を続けて買えない」状態になっていた。描き直す前に控えて戻す。
+	const shopPanel = document.getElementById("shop-list-panel");
+	const prevScrollTop = shopPanel ? shopPanel.scrollTop : 0;
+	const tabsHtml = `
+    <div class="shop-tab-bar">
+      <button class="shop-tab-btn ${itemShopTab === "buy" ? "active" : ""}" id="btn-item-shop-tab-buy">購入する</button>
+      <button class="shop-tab-btn ${itemShopTab === "sell" ? "active" : ""}" id="btn-item-shop-tab-sell">売却する</button>
+    </div>
+    ${itemShopTab === "buy" ? `<div class="shop-category-bar" aria-label="商品カテゴリ">
+      ${[
+		["all", "すべて"],
+		["recovery", "回復"],
+		["material", "素材"],
+		["fishing", "釣り"],
+		["decoration", "デコ"]
+	].map(([key, label]) => `<button class="shop-category-btn ${itemShopCategory === key ? "active" : ""}" data-category="${key}">${label}</button>`).join("")}
+    </div>` : ""}`;
+	itemShopListEl.innerHTML = tabsHtml + (itemShopTab === "sell" ? renderItemShopSellRows() : renderItemShopBuyRows());
+	const tabBuyBtn = document.getElementById("btn-item-shop-tab-buy");
+	const tabSellBtn = document.getElementById("btn-item-shop-tab-sell");
+	if (tabBuyBtn) tabBuyBtn.addEventListener("click", () => {
+		itemShopTab = "buy";
+		renderItemShopList();
+	});
+	if (tabSellBtn) tabSellBtn.addEventListener("click", () => {
+		itemShopTab = "sell";
+		renderItemShopList();
+	});
+	itemShopListEl.querySelectorAll(".shop-category-btn").forEach((btn) => {
+		btn.addEventListener("click", () => {
+			itemShopCategory = btn.dataset.category || "all";
+			renderItemShopList();
+		});
+	});
+	if (itemShopTab === "sell") {
+		itemShopListEl.querySelectorAll(".btn-sell-equip").forEach((btn) => {
+			btn.addEventListener("click", () => sellEquipItem(Number(btn.dataset.equipId)));
+		});
+		if (shopPanel) shopPanel.scrollTop = prevScrollTop;
+		return;
+	}
+	const buyBtn = document.getElementById("btn-buy-potion");
+	if (buyBtn) buyBtn.addEventListener("click", buyPotion);
+	const reviveBtn = document.getElementById("btn-buy-revive");
+	if (reviveBtn) reviveBtn.addEventListener("click", buyRevive);
+	const mpPotionBtn = document.getElementById("btn-buy-mp-potion");
+	if (mpPotionBtn) mpPotionBtn.addEventListener("click", buyMpPotion);
+	if (typeof POTION_TIERS !== "undefined" && typeof REVIVE_TIERS !== "undefined") {
+		[...POTION_TIERS, ...REVIVE_TIERS].filter((t) => t.price > 0).forEach((t) => {
+			const tierBtn = document.getElementById(`btn-buy-${t.key}`);
+			if (tierBtn) tierBtn.addEventListener("click", () => buyTierItem(t.key));
+		});
+	}
+	itemShopListEl.querySelectorAll(".btn-buy-decoration").forEach((btn) => {
+		btn.addEventListener("click", () => buyDecorationItem(btn.id.replace("btn-buy-decoration-", "")));
+	});
+	itemShopListEl.querySelectorAll(".btn-buy-material").forEach((btn) => {
+		btn.addEventListener("click", () => buyMaterialItem(btn.id.replace("btn-buy-material-", "")));
+	});
+	bindFishingGearShopButtons();
+	// カテゴリの振り分けは行のクラスで行う(以前は品名の文字列で判定していたため、
+	// 名前に「くすり」等を含む別カテゴリの商品が混ざると誤判定する作りだった)
+	itemShopListEl.querySelectorAll(".shop-item-row").forEach((row) => {
+		const category = row.classList.contains("shop-recovery-row") ? "recovery" : row.classList.contains("shop-material-row") ? "material" : row.classList.contains("shop-fishing-row") ? "fishing" : row.classList.contains("shop-decoration-row") ? "decoration" : "all";
+		row.classList.toggle("shop-category-hidden", itemShopCategory !== "all" && category !== itemShopCategory);
+	});
+	if (shopPanel) shopPanel.scrollTop = prevScrollTop;
+}
+// 2026/12/09 追加(店の品揃えパワーアップ): ステージの節目(5・9・13・16)で品揃えが増える。
+// seenShopAssortmentTier は「新入荷を見た節目」でセーブに残す(save.ts)。
+// shopNewArrivalFloor は入店時に控えた既読の節目で、その入店中だけ新入荷の印を出すために使う。
+let seenShopAssortmentTier = 0;
+let shopNewArrivalFloor = 0;
+/** 今着いている節目(0/5/9/13/16)。到達判定は上位の薬と同じ isStageReachedNo を使う */
+function currentShopAssortmentTier() {
+	const tiers = typeof SHOP_ASSORTMENT_TIERS !== "undefined" && Array.isArray(SHOP_ASSORTMENT_TIERS) ? SHOP_ASSORTMENT_TIERS : [
+		5,
+		9,
+		13,
+		16
+	];
+	let current = 0;
+	tiers.forEach((t) => {
+		if (typeof isStageReachedNo === "function" && isStageReachedNo(t)) current = Math.max(current, t);
+	});
+	return current;
+}
+/** 新しく並んだ商品への「新入荷」の印(入店時に控えた既読より後の節目の商品だけ) */
+function shopNewBadge(unlockStage) {
+	if (!unlockStage || unlockStage <= shopNewArrivalFloor) return "";
+	return " <span class=\"shop-new-badge\">新入荷</span>";
+}
+/** 入店時に新入荷を判定する。新しい節目に着いていれば true を返し、既読を進めて保存する */
+function markShopAssortmentSeen() {
+	shopNewArrivalFloor = seenShopAssortmentTier;
+	const current = currentShopAssortmentTier();
+	if (current <= seenShopAssortmentTier) return false;
+	seenShopAssortmentTier = current;
+	if (typeof saveGame === "function") saveGame(false);
+	return true;
+}
+/**
+* 上位の薬の行(2026/10/02 追加)。きずぐすり・ふっかつのくすりの強い版を、そのステージに着いたら並べる。
+* 並べる条件・回復量・値段は battle-commands.ts の POTION_TIERS / REVIVE_TIERS が持つ(村のどうぐやと共通)。
+*/
+function renderTierShopRows(family) {
+	if (typeof POTION_TIERS === "undefined" || typeof REVIVE_TIERS === "undefined") return "";
+	const tiers = family === "potion" ? POTION_TIERS : REVIVE_TIERS;
+	return tiers.filter((t) => t.price > 0 && isStageReachedNo(t.unlockStage)).map((t) => {
+		const desc = family === "potion" ? t.full ? "HPを ぜんぶ かいふく" : `HP+${t.heal} かいふく` : `たおれた なかまが HP${Math.round(t.pct * 100)}%で ふっかつ`;
+		return `
+    <div class="shop-item-row shop-recovery-row">
+      <div>
+        <div class="shop-item-name">${t.name}</div>
+        <div class="shop-item-desc">${desc} (のこり ${consumableCount(t.key)}こ)</div>
+      </div>
+      ${renderPurchaseButton(`btn-buy-${t.key}`, t.price, `${t.price}コインで買う`)}
+    </div>`;
+	}).join("");
+}
+/** 上位の薬を1個買う(きずぐすり系・ふっかつのくすり系 共通) */
+function buyTierItem(key) {
+	const tier = [...POTION_TIERS, ...REVIVE_TIERS].find((t) => t.key === key);
+	if (!tier || !tier.price || !isStageReachedNo(tier.unlockStage)) return;
+	if (coins < tier.price) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= tier.price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	consumables[tier.key]++;
+	updateCurrencyUI();
+	showToast(`${tier.name}を 買った！`);
+	if (shopDialogueEl) shopDialogueEl.textContent = "とっておきの品だよ。ここぞという時に つかってね！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+function renderItemShopBuyRows() {
+	const potionCount = typeof consumables !== "undefined" ? consumables.potion : 0;
+	const reviveCount = typeof consumables !== "undefined" ? consumables.revive : 0;
+	const mpPotionCount = typeof consumables !== "undefined" ? consumables.mpPotion : 0;
+	const coinCount = typeof coins === "number" ? coins : 0;
+	return `
+    <div class="shop-wallet-note">所持コイン：<strong>${coinCount}</strong> コイン</div>
+    <div class="shop-item-row shop-recovery-row">
+      <div>
+        <div class="shop-item-name">きずぐすり</div>
+        <div class="shop-item-desc">HP+${typeof POTION_HEAL !== "undefined" ? POTION_HEAL : 50} かいふく (のこり ${potionCount}こ)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-potion", POTION_PRICE, `${POTION_PRICE}コインで買う`)}
+    </div>
+    ${renderTierShopRows("potion")}
+    <div class="shop-item-row shop-recovery-row">
+      <div>
+        <div class="shop-item-name">MPのくすり</div>
+        <div class="shop-item-desc">なかま1体の MPを 全回復 (のこり ${mpPotionCount}こ)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-mp-potion", MP_POTION_PRICE, `${MP_POTION_PRICE}コインで買う`)}
+    </div>
+    <div class="shop-item-row shop-recovery-row">
+      <div>
+        <div class="shop-item-name">ふっかつのくすり</div>
+        <div class="shop-item-desc">たおれた なかまが HP${Math.round((typeof REVIVE_HEAL_PCT !== "undefined" ? REVIVE_HEAL_PCT : .5) * 100)}%で ふっかつ (のこり ${reviveCount}こ)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-revive", REVIVE_PRICE, `${REVIVE_PRICE}コインで買う`)}
+    </div>
+    ${renderTierShopRows("revive")}
+    ${renderMaterialShopRows()}
+    ${renderFishingGearShopRows()}
+    ${renderDecorationShopRows()}`;
+}
+/** 料理の素材の購入欄 (2026/12/06 追加・畑削除)。在庫は素材ストックから出す */
+function renderMaterialShopRows() {
+	const counts = typeof window.getFieldHarvestCounts === "function" ? window.getFieldHarvestCounts() : {
+		vegetable: 0,
+		herb: 0,
+		berries: 0,
+		nuts: 0,
+		melon: 0
+	};
+	const stock = {
+		berries: counts.berries || 0,
+		nuts: counts.nuts || 0,
+		vegetable: counts.vegetable || 0,
+		herb: counts.herb || 0,
+		melon: counts.melon || 0
+	};
+	const rows = MATERIAL_SHOP_ITEMS.map((item) => `
+    <div class="shop-item-row shop-material-row">
+      <div>
+        <div class="shop-item-name">${item.name}</div>
+        <div class="shop-item-desc">${item.desc} (のこり ${stock[item.kind]}こ)</div>
+      </div>
+      ${renderPurchaseButton(`btn-buy-material-${item.kind}`, item.price, `${item.price}コインで買う`, "coins", "btn-buy-material")}
+    </div>`).join("");
+	return `<div class="shop-item-row shop-section-title shop-material-row">料理の素材</div>${rows}`;
+}
+/** 素材を1個買う (2026/12/06 追加・畑削除)。素材ストックが増える */
+function buyMaterialItem(kind) {
+	const item = MATERIAL_SHOP_ITEMS.find((m) => m.kind === kind);
+	if (!item) return;
+	if (coins < item.price) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= item.price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (item.kind === "berries") {
+		if (typeof window.addCompostBerries === "function") window.addCompostBerries(1);
+	} else if (typeof window.grantFieldHarvest === "function") {
+		window.grantFieldHarvest(item.kind, 1);
+	}
+	updateCurrencyUI();
+	showToast(`${item.name}を 買った！`);
+	if (shopDialogueEl) shopDialogueEl.textContent = "料理の材料だね。おいしく作ってね！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+window.buyMaterialItem = buyMaterialItem;
+/**
+* かざりもの単品売り (2026/09/01 追加)
+* デコレーションはフェーズB/C到達報酬で各1個ずつしか手に入らず、「同じアイテムを
+* 複数箇所に飾る」ができない設計だったため、コインで1個ずつ買い足せる小さな枠を追加。
+* まだデコレーションモード自体に触れていない(フェーズAの)うちは出さない。
+*/
+function renderDecorationShopRows() {
+	if (typeof getCurrentIslandRadius !== "function" || typeof DECORATION_ITEM_DEFS === "undefined") return "";
+	const radius = getCurrentIslandRadius();
+	if (radius < ISLAND_RADIUS_PHASE_B) return "";
+	// 2026/12/03 変更(cz): どうぐやで売るのは source='shop' の種類だけ。
+	// 宝箱・ダイヤショップ限定の家具はここには出さない。値段は種類ごとに違う。
+	// 2026/12/09 追加(店の品揃えパワーアップ): 節目の家具(unlockStage付き)はその節目に着いてから並べる
+	const rows = DECORATION_ITEM_DEFS.filter((def) => (def.source === "shop" || typeof def.source === "undefined") && (!def.unlockStage || typeof isStageReachedNo === "function" && isStageReachedNo(def.unlockStage))).map((def) => {
+		const owned = typeof decorationInventory !== "undefined" ? decorationInventory[def.key] || 0 : 0;
+		const price = typeof def.price === "number" && def.price > 0 ? def.price : DECORATION_ITEM_PRICE;
+		return `
+    <div class="shop-item-row shop-decoration-row">
+      <div>
+        <div class="shop-item-name">${def.icon ? def.icon + " " : ""}${def.label}${shopNewBadge(def.unlockStage)}</div>
+        <div class="shop-item-desc">島に かざれる家具 (のこり ${owned}こ)</div>
+      </div>
+      ${renderPurchaseButton(`btn-buy-decoration-${def.key}`, price, `${price}コインで買う`, "coins", "btn-buy-decoration")}
+    </div>`;
+	}).join("");
+	return `<div class="shop-item-row shop-section-title shop-decoration-row">かざりもの</div>${rows}`;
+}
+/** かざりものアイテムを1個購入する */
+function buyDecorationItem(itemKey) {
+	if (typeof decorationInventory === "undefined") return;
+	const itemDef = DECORATION_ITEM_DEFS.find((d) => d.key === itemKey);
+	if (!itemDef) return;
+	// 2026/12/08 追加(全図鑑達成報酬): どうぐやで売るのは source='shop' だけ(黄金の図鑑台などを買えなくする)
+	if (itemDef.source && itemDef.source !== "shop") return;
+	// 2026/12/03 変更(cz): 値段は種類ごと(既存7種は30コインのまま、新家具は50〜100コイン)
+	const price = typeof itemDef.price === "number" && itemDef.price > 0 ? itemDef.price : DECORATION_ITEM_PRICE;
+	if (coins < price) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	decorationInventory[itemKey] = (decorationInventory[itemKey] || 0) + 1;
+	updateCurrencyUI();
+	showToast(`${itemDef.label}を 買った！`);
+	if (shopDialogueEl) shopDialogueEl.textContent = "島の かざりつけ、たのしんでね！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof checkDecorationCollectionMilestones === "function") checkDecorationCollectionMilestones();
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+/**
+* 売却するタブの中身 (2026/08/13 追加)
+* 手持ち装備(playerEquipInventory)のうち、誰にも装備されていないものだけを売却対象にする。
+* 装備中のものは先にパーティ編成画面で外してから来てね、という案内を出す。
+*/
+/**
+* 2026/12/11 追加(入手経路監査): 売ると二度と手に入らない一回限り装備かどうか。
+* しんかいのくつ (無限の島30階層の初回制覇のみ)・おうごんのゲートマント
+* (ボスラッシュ初回制覇のみ)・旅人の守り (難破船3回クリアで1回だけ) が対象。
+* 他の名前つき装備は未所持判定の抽選・固定表で再入手できるため対象にしない。
+*/
+function isUnsellableEquip(eq) {
+	if (!eq) return false;
+	if (eq.effectEquipKey === "abyssShoes" || eq.effectEquipKey === "gateMantle") return true;
+	return eq.name === "しんかいのくつ" || eq.name === "おうごんのゲートマント" || eq.name === "旅人の守り";
+}
+window.isUnsellableEquip = isUnsellableEquip;
+function renderItemShopSellRows() {
+	const sellable = playerEquipInventory.filter((eq) => !eq.equippedTo && !isUnsellableEquip(eq));
+	const unsellable = playerEquipInventory.filter((eq) => !eq.equippedTo && isUnsellableEquip(eq));
+	const equippedCount = playerEquipInventory.length - sellable.length - unsellable.length;
+	if (sellable.length === 0 && unsellable.length === 0) {
+		return `
+      <div class="shop-item-row">
+        <div>
+          <div class="shop-item-name">売れる そうびが 無いよ</div>
+          <div class="shop-item-desc">${equippedCount > 0 ? "いま持っているそうびは 全部だれかに装備されてるみたい。パーティ編成画面ではずしてから来てね" : "宝箱やお店でそうびを手に入れると、ここで売れるようになるよ"}</div>
+        </div>
+      </div>`;
+	}
+	const sellableRows = sellable.map((eq) => {
+		const price = EQUIP_SELL_PRICE_BY_RARITY[eq.rarity] || 5;
+		const stars = "★".repeat(eq.rarity);
+		return `
+      <div class="shop-item-row">
+        <div>
+          <div class="shop-item-name">${eq.name}</div>
+          <div class="shop-item-desc">${stars} HP+${eq.hpBonus} 攻撃力+${eq.atkBonus}</div>
+        </div>
+        <button class="btn shop-buy-btn btn-sell-equip" data-equip-id="${eq.id}">${price}コインで売る</button>
+      </div>`;
+	}).join("");
+	// 一回限り装備は売れないことを見せて、理由も添える (ボタンは無効表示)
+	const unsellableRows = unsellable.map((eq) => {
+		const stars = "★".repeat(eq.rarity);
+		return `
+      <div class="shop-item-row">
+        <div>
+          <div class="shop-item-name">${eq.name}</div>
+          <div class="shop-item-desc">${stars} HP+${eq.hpBonus} 攻撃力+${eq.atkBonus}（限定品のため売れないよ）</div>
+        </div>
+        <button class="btn shop-buy-btn" disabled>売れない</button>
+      </div>`;
+	}).join("");
+	return sellableRows + unsellableRows;
+}
+/** 装備1個を売却してコインに変える */
+function sellEquipItem(equipId) {
+	const idx = playerEquipInventory.findIndex((eq) => String(eq.id) === String(equipId));
+	if (idx === -1) return;
+	const eq = playerEquipInventory[idx];
+	if (eq.equippedTo) return;
+	// 2026/12/11 追加(入手経路監査): 一回限り装備は売ると再入手できないため売らない
+	const unsellable = typeof isUnsellableEquip === "function" ? isUnsellableEquip(eq) : eq.name === "旅人の守り" || eq.effectEquipKey === "abyssShoes" || eq.effectEquipKey === "gateMantle";
+	if (unsellable) {
+		if (typeof showToast === "function") showToast(`${eq.name} は限定品のため売れないよ`);
+		return;
+	}
+	const price = EQUIP_SELL_PRICE_BY_RARITY[eq.rarity] || 5;
+	const doSell = () => {
+		// 確認中に装備状態が変わっていたら売らない(再チェック)
+		const at = playerEquipInventory.findIndex((e) => String(e.id) === String(equipId));
+		if (at === -1 || playerEquipInventory[at].equippedTo) return;
+		if (typeof isUnsellableEquip === "function" && isUnsellableEquip(playerEquipInventory[at])) return;
+		playerEquipInventory.splice(at, 1);
+		coins += price;
+		if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+		if (typeof updateCurrencyUI === "function") updateCurrencyUI();
+		showToast(`${eq.name} を 売って ${price}コイン手に入れた！`);
+		if (shopDialogueEl) shopDialogueEl.textContent = "まいど！ また 何か持ってきてね";
+		if (typeof saveGame === "function") saveGame(false);
+		renderItemShopList();
+	};
+	// 2026/12/10 誤タップ点検: 売却は取り返しがつかない(★5でも数コインで消える)ため確認を挟む。
+	// 確認UIが無い環境では従来どおり即売却する(テスト環境の互換)。
+	if (typeof openConfirmDialog !== "function") {
+		doSell();
+		return;
+	}
+	const stars = "★".repeat(eq.rarity);
+	const opened = openConfirmDialog({
+		id: "equip-sell-confirm",
+		message: `${eq.name}（${stars}）を ${price}コインで売りますか？\n売った装備は もどってきません。${eq.rarity >= 4 ? "\nレアな装備だよ。本当に いい？" : ""}`,
+		yesLabel: "売る",
+		noLabel: "やめる",
+		initialFocus: "no",
+		keyboardFollowsFocus: true,
+		onYes: doSell
+	});
+	if (!opened && typeof showToast === "function") showToast("いま 確認中だよ");
+}
+/**
+* 豆知識クイズ (2026/08/05 追加 / 2026/08/13 移設)。
+* 元は「豆知識の門」というそうびガチャの必須ゲートだったが、学びの回廊(各ステージ入口)が
+* 同じ役割を果たすようになったため、任意のミニゲームとして再利用している。
+* 正解するとコイン少量 or えさ1個をランダムでもらえる(ペナルティ無し)。
+* 1日(ゲーム内時間。鮮度システムと同じHOUR_MS=1ゲーム内日の換算)に数回までの制限あり。
+* 2026/08/13: どうぐや(スイートポテト)に置いていたが、「情報屋」っぽいクイズ出題が
+* スイートポテトのキャラクター性に合っていなかったため、ダイヤショップのイカ商人に移設。
+* 雑学・小ネタを振ってくる物知りキャラという方が「イカしてるねぇ」のノリとも噛み合う。
+*/
+const QUIZ_DAILY_LIMIT = 3;
+let dailyQuizCount = 0;
+// 2026/12/03 追加(小バグS9): 豆知識クイズのリセット日(JSTの日付)。経過時間(1時間=1日)から
+// 日付キーへ統一し、表示の「きょうの のこり」と同じ意味にする。
+let dailyQuizDayKey = "";
+/** 挑戦できる残り回数を返す。Asia/Tokyo の日付が変わっていたら自動でリセットする */
+function getRemainingQuizAttempts() {
+	const todayKey = typeof getGameDayKey === "function" ? getGameDayKey() : new Date().toDateString();
+	// 2026/12/09 変更(監視監査): 時計を戻して日付を往復させても回数が戻らないよう、
+	// 前進したときだけリセットする(日付キーは辞書順=日付順)。
+	if (dailyQuizDayKey === "" || todayKey > dailyQuizDayKey) {
+		dailyQuizCount = 0;
+		dailyQuizDayKey = todayKey;
+	}
+	return Math.max(0, QUIZ_DAILY_LIMIT - dailyQuizCount);
+}
+function renderShopQuizRow() {
+	const remaining = getRemainingQuizAttempts();
+	return `
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">豆知識クイズ</div>
+        <div class="shop-item-desc">正解すると コインか えさを もらえるよ (きょうの のこり ${remaining}かい)</div>
+      </div>
+      <button class="btn shop-buy-btn" id="btn-shop-quiz-start" ${remaining > 0 ? "" : "disabled"}>いどむ</button>
+    </div>`;
+}
+/** 答え合わせに添える豆知識の本文(まなびの鳥居と同じ見せ方。2026/10/14 追加) */
+function shopQuizContentHtml(content) {
+	return typeof quizContentHtml === "function" ? quizContentHtml(content) : "";
+}
+/** クイズを開始する。問題は既存の豆知識バンクから自動生成(getRandomQuizQuestion)をそのまま使う */
+function openShopQuiz() {
+	if (getRemainingQuizAttempts() <= 0) {
+		showToast("きょうは もう挑戦したよ。また 明日ためそう！");
+		return;
+	}
+	const quiz = typeof getRandomQuizQuestion === "function" ? getRandomQuizQuestion() : null;
+	if (!quiz) return;
+	dailyQuizCount++;
+	if (typeof saveGame === "function") saveGame(false);
+	const modal = document.getElementById("shop-quiz-modal");
+	const titleEl = document.getElementById("shop-quiz-title");
+	const qEl = document.getElementById("shop-quiz-question");
+	const optsEl = document.getElementById("shop-quiz-options");
+	const resultEl = document.getElementById("shop-quiz-result");
+	const closeBtn = document.getElementById("btn-shop-quiz-close");
+	if (!modal || !qEl || !optsEl) return;
+	titleEl.textContent = "豆知識クイズ";
+	// 2026/12/03 追加(co): 問題文の前に問いかけ行を出す(回廊と同じ。問題文自体は説明文のまま)。
+	qEl.innerHTML = typeof quizQuestionHtml === "function" ? quizQuestionHtml(quiz.question) : escapeHtml(quiz.question);
+	resultEl.style.display = "none";
+	closeBtn.style.display = "none";
+	optsEl.style.display = "grid";
+	optsEl.innerHTML = quiz.options.map((opt, i) => `<button class="btn quiz-option-btn" data-idx="${i}">${escapeHtml(opt)}</button>`).join("");
+	modal.style.display = "flex";
+	optsEl.querySelectorAll("button[data-idx]").forEach((btn) => {
+		btn.addEventListener("click", () => {
+			const chosen = quiz.options[Number(btn.dataset.idx)];
+			optsEl.style.display = "none";
+			resultEl.style.display = "block";
+			closeBtn.style.display = "inline-block";
+			if (chosen === quiz.correctAnswer) {
+				// ランダムでコイン少量 or えさ1個 (2026/08/05: 本人の希望で「ランダムでどちらか」に決定)
+				if (Math.random() < .5) {
+					const coinReward = 15;
+					coins += coinReward;
+					if (typeof updateCurrencyUI === "function") updateCurrencyUI();
+					resultEl.innerHTML = `せいかい！「${escapeHtml(quiz.correctTitle)}」<br><span style="color:var(--green); font-weight:800;">コイン +${coinReward}</span>${shopQuizContentHtml(quiz.correctContent)}`;
+				} else {
+					baitCount += 1;
+					window.baitCount = baitCount;
+					resultEl.innerHTML = `せいかい！「${escapeHtml(quiz.correctTitle)}」<br><span style="color:var(--green); font-weight:800;">えさ +1</span>${shopQuizContentHtml(quiz.correctContent)}`;
+				}
+				if (typeof SFX !== "undefined" && typeof SFX.quizCorrect === "function") SFX.quizCorrect();
+			} else {
+				resultEl.innerHTML = `ざんねん……正解は「${escapeHtml(quiz.correctAnswer)}」だったよ<br>` + `<span style="font-size:var(--fs-xs); opacity:0.8;">${escapeHtml(quiz.correctTitle)}</span>${shopQuizContentHtml(quiz.correctContent)}`;
+				if (typeof SFX !== "undefined" && typeof SFX.quizWrong === "function") SFX.quizWrong();
+			}
+			if (typeof saveGame === "function") saveGame(false);
+		}, { once: true });
+	});
+	closeBtn.onclick = () => {
+		modal.style.display = "none";
+		renderDiamondShopList();
+	};
+}
+const SQUID_CHAT_QUIZ_QUESTIONS = [
+	{
+		prompt: "魚に多くて、ごはんに少ない栄養はどっち？",
+		correct: "たんぱく質",
+		wrong: "炭水化物",
+		explain: "魚はたんぱく質が豊富。ごはんは炭水化物が中心なんだ。"
+	},
+	{
+		prompt: "野菜や果物に多くて、お肉に少ない栄養はどっち？",
+		correct: "ビタミン",
+		wrong: "たんぱく質",
+		explain: "野菜や果物はビタミンたっぷり。お肉はビタミンCが少なめなんだ。"
+	},
+	{
+		prompt: "お豆腐に多くて、ごはんに少ない栄養はどっち？",
+		correct: "たんぱく質",
+		wrong: "ビタミン",
+		explain: "お豆腐は大豆からできていて、たんぱく質が豊富だよ。"
+	}
+];
+window.SQUID_CHAT_QUIZ_QUESTIONS = SQUID_CHAT_QUIZ_QUESTIONS;
+/** イカ商人の会話内クイズの会話行を組み立てる(選ぶまで会話が止まる選択肢行を含む) */
+function getSquidMerchantChatQuizLines() {
+	const q = SQUID_CHAT_QUIZ_QUESTIONS[Math.floor(Math.random() * SQUID_CHAT_QUIZ_QUESTIONS.length)];
+	const answers = Math.random() < .5 ? [q.correct, q.wrong] : [q.wrong, q.correct];
+	const answerOptions = answers.map((ans) => {
+		const isCorrect = ans === q.correct;
+		return {
+			label: ans,
+			correct: isCorrect,
+			onChoose: () => {
+				// 挑戦回数は豆知識クイズと共用(答えた時点で1回消費)。「また今度」は消費しない
+				dailyQuizCount++;
+				if (typeof saveGame === "function") saveGame(false);
+				if (isCorrect) {
+					baitCount += 1;
+					window.baitCount = baitCount;
+				}
+			},
+			lines: isCorrect ? [{
+				name: "イカ商人",
+				text: `せいかい！ ${q.explain}`
+			}, {
+				name: "イカ商人",
+				text: "物知りだねぇ。ご褒美に えさを1つ あげよう。イカしてるねぇ！"
+			}] : [{
+				name: "イカ商人",
+				text: `ざんねん、正解は「${q.correct}」。${q.explain}`
+			}, {
+				name: "イカ商人",
+				text: "覚えておくと、戦いの弱点さがしにも役立つよ。"
+			}]
+		};
+	});
+	return [{
+		name: "イカ商人",
+		text: "そうだ、来てくれた記念に クイズを1問 出そう。栄養の比べっこだよ。"
+	}, {
+		choiceTitle: "イカ商人の クイズ",
+		choicePrompt: q.prompt,
+		choice: [...answerOptions, {
+			label: "また今度",
+			lines: [{
+				name: "イカ商人",
+				text: "おっと、また今度ね。クイズはいつでも ここで待ってるよ。"
+			}]
+		}]
+	}];
+}
+window.getSquidMerchantChatQuizLines = getSquidMerchantChatQuizLines;
+/** ショップを開いたときの声かけ判定: 初回紹介済み・その日未実施・挑戦回数が残っているときだけ出す */
+function maybeOfferSquidChatQuiz() {
+	if (typeof showDialogue !== "function" || typeof STORY === "undefined") return;
+	if (typeof storyFlags === "undefined" || !storyFlags || !storyFlags.seenDiamondShopMerchantIntro) return;
+	const todayKey = typeof getGameDayKey === "function" ? getGameDayKey() : new Date().toDateString();
+	if ((storyFlags.squidChatQuizOfferedDay || "") >= todayKey && storyFlags.squidChatQuizOfferedDay) return;
+	if (getRemainingQuizAttempts() <= 0) return;
+	storyFlags.squidChatQuizOfferedDay = todayKey;
+	showDialogue(getSquidMerchantChatQuizLines());
+}
+/**
+* つりざお(3段階)・えさの購入欄を組み立てる (2026/08/04 追加)。
+* つりざおは持っている最高段階の1つ上だけを「つぎの段階」として表示し、
+* 買うと今の段階を置き換える(下位互換のえさ・釣果はそのまま)。
+* 2026/12/09 変更(ユーザー決定): 1段階目はタケオのプレゼントで入手するため店では売らない。
+* 2・3段階目は料金(600/2500コイン)とステージクリア条件(9/14)つきで、未解放の間は
+* 条件だけを表示して買えなくする。
+*/
+function renderFishingGearShopRows() {
+	let rows = "";
+	const nextTier = fishingRodTier + 1;
+	// 2026/12/09 追加: 効果は数値で明記する(ユーザー承認「釣りの効果もしっかり書いておいてほしい」)
+	const effectTextOf = (t) => typeof window.getFishingRodEffectText === "function" ? window.getFishingRodEffectText(t) : "";
+	if (fishingRodTier <= 0) {
+		rows += `
+      <div class="shop-item-row shop-fishing-row">
+        <div>
+          <div class="shop-item-name">つりざお(はじめての)</div>
+          <div class="shop-item-desc">最初のつりざおはタケオにもらえるよ。島でタケオに相談してみてね<br>効果：${effectTextOf(1)}</div>
+        </div>
+      </div>`;
+	} else if (nextTier < FISHING_ROD_TIERS.length) {
+		const rod = FISHING_ROD_TIERS[nextTier];
+		const unlocked = typeof isFishingRodTierUnlocked === "function" ? isFishingRodTierUnlocked(nextTier) : true;
+		if (unlocked) {
+			rows += `
+      <div class="shop-item-row shop-fishing-row">
+        <div>
+          <div class="shop-item-name">${rod.name}</div>
+          <div class="shop-item-desc">効果：${effectTextOf(nextTier)}（えさ${rod.bundledBait}こ 付属）</div>
+        </div>
+        ${renderPurchaseButton("btn-buy-rod", rod.price, `${rod.price}コインで買う`)}
+      </div>`;
+		} else {
+			rows += `
+      <div class="shop-item-row shop-fishing-row">
+        <div>
+          <div class="shop-item-name">${rod.name}</div>
+          <div class="shop-item-desc">ステージ${rod.unlockStage}クリア後に買えるよ（${rod.price}コイン・えさ${rod.bundledBait}こ 付属）<br>効果：${effectTextOf(nextTier)}</div>
+        </div>
+        <button class="btn shop-buy-btn shop-buy-btn-unaffordable" id="btn-buy-rod" disabled>ステージ${rod.unlockStage}クリア後</button>
+      </div>`;
+		}
+	} else {
+		rows += `
+      <div class="shop-item-row shop-fishing-row">
+        <div>
+          <div class="shop-item-name">つりざお(でんせつの)</div>
+          <div class="shop-item-desc">もう さいこう段階の つりざおを 持っているよ！<br>効果：${effectTextOf(fishingRodTier)}</div>
+        </div>
+      </div>`;
+	}
+	if (fishingRodTier > 0) {
+		rows += `
+      <div class="shop-item-row shop-fishing-row">
+        <div>
+          <div class="shop-item-name">えさ (${BAIT_REFILL_AMOUNT}こ入り)</div>
+          <div class="shop-item-desc">釣りに使うえさ (のこり ${baitCount}こ)</div>
+        </div>
+        ${renderPurchaseButton("btn-buy-bait", BAIT_REFILL_PRICE, `${BAIT_REFILL_PRICE}コインで買う`)}
+      </div>`;
+		// 2026/12/09 追加(店の品揃えパワーアップ): ステージ9に着いたら「とくせいえさ」も並べる。
+		// つりざおの段階表示(戦闘UI担当)には触れない。
+		if (typeof isStageReachedNo === "function" && isStageReachedNo(9)) {
+			const premiumCount = typeof consumables !== "undefined" ? consumables.premiumBait || 0 : 0;
+			rows += `
+      <div class="shop-item-row shop-fishing-row">
+        <div>
+          <div class="shop-item-name">とくせいえさ (${PREMIUM_BAIT_REFILL_AMOUNT}こ入り)${shopNewBadge(9)}</div>
+          <div class="shop-item-desc">レアな魚(ブリ・マグロ)が出やすくなる えさ。持っていると先に使うよ (のこり ${premiumCount}こ)</div>
+        </div>
+        ${renderPurchaseButton("btn-buy-premium-bait", PREMIUM_BAIT_REFILL_PRICE, `${PREMIUM_BAIT_REFILL_PRICE}コインで買う`)}
+      </div>`;
+		}
+	}
+	return rows;
+}
+function bindFishingGearShopButtons() {
+	const rodBtn = document.getElementById("btn-buy-rod");
+	if (rodBtn) rodBtn.addEventListener("click", buyFishingRod);
+	const baitBtn = document.getElementById("btn-buy-bait");
+	if (baitBtn) baitBtn.addEventListener("click", buyBait);
+	const premiumBaitBtn = document.getElementById("btn-buy-premium-bait");
+	if (premiumBaitBtn) premiumBaitBtn.addEventListener("click", buyPremiumBait);
+}
+function buyFishingRod() {
+	const nextTier = fishingRodTier + 1;
+	const rod = FISHING_ROD_TIERS[nextTier];
+	if (!rod) return;
+	// 2026/12/09 変更: 1段階目はタケオのプレゼント専用。2・3段階目はステージクリア条件つき。
+	if (nextTier <= 1) {
+		showToast("最初のつりざおはタケオにもらえるよ！");
+		return;
+	}
+	if (typeof isFishingRodTierUnlocked === "function" && !isFishingRodTierUnlocked(nextTier)) {
+		showToast(`ステージ${rod.unlockStage}クリア後に買えるようになるよ！`);
+		if (shopDialogueEl) shopDialogueEl.textContent = `その竿は、ステージ${rod.unlockStage}をクリアしたら売れるようになるよ。`;
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	if (coins < rod.price) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	const doBuyRod = () => {
+		// 確認中に条件が変わっていたら買わない(再チェック)
+		if (fishingRodTier !== nextTier - 1 || coins < rod.price) return;
+		coins -= rod.price;
+		if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+		fishingRodTier = nextTier;
+		baitCount += rod.bundledBait;
+		window.fishingRodTier = fishingRodTier;
+		window.baitCount = baitCount;
+		updateCurrencyUI();
+		// 2026/12/09 追加(ユーザー承認): ランクアップの瞬間。購入が成立した時だけ、
+		// ファンファーレとスイートポテトの反応で「ランクアップ！」を伝える。
+		// 失敗・条件未達では出さない(上の分岐で return 済み)。既に上位竿を持つセーブでも出ない。
+		if (typeof SFX !== "undefined" && typeof SFX.fanfare === "function") SFX.fanfare();
+		if (typeof window.applyFishingRodTierVisual === "function") window.applyFishingRodTierVisual(fishingRodTier);
+		if (typeof updateFishUI === "function") updateFishUI();
+		showToast(`🎣 ランクアップ！ ${rod.name} を 手に入れた！`, { duration: 3600 });
+		if (shopDialogueEl) shopDialogueEl.textContent = nextTier >= 3 ? "ランクアップだね！ でんせつの竿だよ……！ 虹色に光る糸で、すごい魚が つれそうだね！" : "ランクアップだね！ 青い竿に銀のリール、その竿なら いい魚が つれそうだね！";
+		triggerSweetPotatoReaction("happy");
+		if (typeof saveGame === "function") saveGame(false);
+		renderItemShopList();
+	};
+	// 2026/12/10 誤タップ点検: 600/2500コインの大きな買い物は確認を挟む(消耗品の即買いは従来どおり)。
+	// 確認UIが無い環境では従来どおり即購入する(テスト環境の互換)。
+	if (typeof openConfirmDialog !== "function") {
+		doBuyRod();
+		return;
+	}
+	const opened = openConfirmDialog({
+		id: "rod-buy-confirm",
+		message: `${rod.name}を ${rod.price}コインで買いますか？\n（所持金 ${coins}コイン → ${coins - rod.price}コイン）`,
+		yesLabel: "買う",
+		noLabel: "やめる",
+		initialFocus: "no",
+		keyboardFollowsFocus: true,
+		onYes: doBuyRod
+	});
+	if (!opened && typeof showToast === "function") showToast("いま 確認中だよ");
+}
+function buyBait() {
+	if (coins < BAIT_REFILL_PRICE) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= BAIT_REFILL_PRICE;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	baitCount += BAIT_REFILL_AMOUNT;
+	window.baitCount = baitCount;
+	updateCurrencyUI();
+	showToast(`えさを ${BAIT_REFILL_AMOUNT}こ 手に入れた！`);
+	if (shopDialogueEl) shopDialogueEl.textContent = "新鮮なえさだよ、釣れるといいね！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+// 2026/12/09 追加(店の品揃えパワーアップ): とくせいえさを買う(ステージ9〜)
+function buyPremiumBait() {
+	if (typeof isStageReachedNo === "function" && !isStageReachedNo(9)) return;
+	if (coins < PREMIUM_BAIT_REFILL_PRICE) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= PREMIUM_BAIT_REFILL_PRICE;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.premiumBait = (consumables.premiumBait || 0) + PREMIUM_BAIT_REFILL_AMOUNT;
+	updateCurrencyUI();
+	showToast(`とくせいえさを ${PREMIUM_BAIT_REFILL_AMOUNT}こ 手に入れた！`);
+	if (shopDialogueEl) shopDialogueEl.textContent = "レアな魚が よってくる えさだよ。いい釣果を期待してるね！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+function buyPotion() {
+	if (coins < POTION_PRICE) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= POTION_PRICE;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.potion++;
+	updateCurrencyUI();
+	showToast("きずぐすりを 買った！");
+	if (shopDialogueEl) shopDialogueEl.textContent = "まいど！ だいじに つかってね！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+function buyRevive() {
+	if (coins < REVIVE_PRICE) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= REVIVE_PRICE;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.revive++;
+	updateCurrencyUI();
+	showToast("ふっかつのくすりを 買った！");
+	if (shopDialogueEl) shopDialogueEl.textContent = "いざという時のお守りだよ。持っておいて損はないさ！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+/** MPのくすりを購入する (2026/08/14 追加: 「みんなMP回復もほしい」との要望から) */
+function buyMpPotion() {
+	if (coins < MP_POTION_PRICE) {
+		showToast("コインが たりないよ！");
+		if (shopDialogueEl) shopDialogueEl.textContent = "あちゃー、コインが たりないみたいだね……";
+		triggerSweetPotatoReaction("sad");
+		return;
+	}
+	coins -= MP_POTION_PRICE;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.mpPotion++;
+	updateCurrencyUI();
+	showToast("MPのくすりを 買った！");
+	if (shopDialogueEl) shopDialogueEl.textContent = "とくぎを たくさん つかいたい時に どうぞ！";
+	triggerSweetPotatoReaction("happy");
+	if (typeof saveGame === "function") saveGame(false);
+	renderItemShopList();
+}
+function openItemShop() {
+	ensureShopRenderer();
+	document.getElementById("island-overlay").style.display = "none";
+	shopScreenEl.style.display = "block";
+	applyShopTheme("item");
+	resizeShopCanvas();
+	itemShopTab = "buy";
+	// 2026/12/09 追加(店の品揃えパワーアップ): 節目に着いた直後の入店では新入荷を一言添える
+	const hasNewArrivals = markShopAssortmentSeen();
+	renderItemShopList();
+	shopDialogueEl.textContent = hasNewArrivals ? "新しい品が入ったよ！「新入荷」の印がついてるから見てみて！" : (() => {
+		const entry = SWEET_POTATO_LINES.filter((l) => !l.startsWith("また きてね"));
+		return entry[Math.floor(Math.random() * entry.length)] ?? "";
+	})();
+	triggerSweetPotatoReaction("talk");
+	if (typeof playBgm === "function") playBgm(BGM_PATHS.shop);
+	// 2026/08/11 追加: dpad/はなすボタンがショップ画面の上にも浮いて出てしまうため隠す
+	const mc = document.getElementById("mobile-controls");
+	if (mc) mc.style.display = "none";
+	const ma = document.getElementById("mobile-action");
+	if (ma) ma.style.display = "none";
+	// 2026/08/17 追加: 3Dシーンのカメラ任せだと環境差で顔が隠れることがあるため、
+	// 確実に見える顔アイコンを別途セットする(「顔が隠れる」問題の根本対応)
+	setShopNpcPortrait("shop-npc-portrait-img", "sweetpotato", typeof buildSweetPotatoNPC === "function" ? buildSweetPotatoNPC : null);
+	// 2026/08/14 追加: どうぐやに初めて入ったときだけ、スイートポテトが自己紹介+お店の説明をしてくれる
+	if (typeof storyFlags !== "undefined" && !storyFlags.seenItemShopMerchantIntro && typeof showDialogueOnce === "function" && typeof STORY !== "undefined") {
+		showDialogueOnce("seenItemShopMerchantIntro", STORY.itemShopMerchantIntro);
+	}
+	if (typeof storyFlags !== "undefined" && storyFlags.sweetPotatoJoined && !storyFlags.seenSweetPotatoIslandAfterJoin && typeof showDialogueOnce === "function" && typeof STORY !== "undefined" && STORY.sweetPotatoIslandAfterJoin) {
+		showDialogueOnce("seenSweetPotatoIslandAfterJoin", STORY.sweetPotatoIslandAfterJoin);
+	}
+}
+/**
+* ショップNPCの顔アイコンを固定表示の<img>にセットする共通ヘルパー (2026/08/17 追加)。
+* 既存のgetPortraitIconUrl()(会話ウィンドウの顔アイコンと同じ仕組み)をそのまま流用し、
+* 3Dシーンのカメラ位置に関係なく確実に顔が見えるようにする。
+* @param {string} imgId - 対象<img>のid
+* @param {string} cacheKey - getPortraitIconUrlのキャッシュキー
+* @param {function|null} buildModelFn - NPCモデルを作る関数
+*/
+function setShopNpcPortrait(imgId, cacheKey, buildModelFn) {
+	const imgEl = document.getElementById(imgId);
+	if (!imgEl || typeof getPortraitIconUrl !== "function" || !buildModelFn) return;
+	try {
+		const url = getPortraitIconUrl(cacheKey, buildModelFn);
+		if (url) {
+			imgEl.src = url;
+			imgEl.style.display = "block";
+		}
+	} catch (e) {}
+}
+function closeItemShop() {
+	shopScreenEl.style.display = "none";
+	// 2026/12/10 修正: 島を出たあとに閉じ処理が走っても島オーバーレイを再表示しない
+	if (typeof islandOverlayOpen === "undefined" || islandOverlayOpen) {
+		document.getElementById("island-overlay").style.display = "block";
+	}
+	itemShopCooldownUntil = performance.now() + 1500;
+	if (typeof playBgm === "function") playBgm(BGM_PATHS.island);
+	const mc = document.getElementById("mobile-controls");
+	if (mc) mc.style.removeProperty("display");
+	const ma = document.getElementById("mobile-action");
+	if (ma) ma.style.removeProperty("display");
+}
+document.getElementById("btn-shop-exit").addEventListener("click", closeItemShop);
+window.shopRenderer = shopRenderer;
+window.shopScene = shopScene;
+window.shopCamera = shopCamera;
+window.updateSweetPotatoIdle = updateSweetPotatoIdle;
+/* ---------------------------------------------------------
+ダイヤショップ (2026/08/02 追加。ステージ4クリアで解放。
+イカ商人が、ダイヤ限定の特別なアイテムを売っている。
+2026/12/02 刷新: ダイヤを高額な特別な通貨にするため値上げし、商品を5つにした
+2026/12/03 追加(cz): 限定かざりもの「ウィルオウィスプ」を1つ追加し、商品は6つになった)
+--------------------------------------------------------- */
+const DIAMOND_SHOP_POS = {
+	x: 0,
+	z: -6.6
+};
+let diamondShopCooldownUntil = 0;
+let diamondShopPromptAnswered = false;
+const diamondShopListEl = document.getElementById("diamond-shop-list");
+const diamondShopScreenEl = document.getElementById("diamond-shop-screen");
+const diamondShopDialogueEl = document.getElementById("diamond-shop-dialogue");
+const btnDiamondShopExit = document.getElementById("btn-diamond-shop-exit");
+const diamondShopCanvas = document.getElementById("diamond-shop-canvas");
+const diamondShopUiReady = !!(diamondShopCanvas && diamondShopListEl && diamondShopScreenEl && diamondShopDialogueEl && btnDiamondShopExit);
+// 2026/12/03 共用化(cu): ダイヤショップ専用のレンダラー・シーンは作らない。
+// どうぐやと共用のレンダラー・シーン・カメラを使い、開くときに applyShopTheme('diamond') で
+// 色・NPC・カメラを切り替える(テーマ表はファイル上部の SHOP_THEMES)。
+// window への公開は main.ts の animate() が使うため残す。
+let diamondShopScene = shopScene;
+let diamondShopCamera = shopCamera;
+// 2026/12/04: レンダラーの遅延生成に合わせ、読み込み直後は null。ensureShopRenderer() が作った時点で入る。
+let diamondShopRenderer = null;
+let squidMerchantIdleTime = 0;
+/** イカ商人の待機アニメ (ぷかぷか浮くように上下+触腕をゆらす) */
+function updateSquidMerchantIdle(dt) {
+	if (!diamondShopScene || !diamondShopUiReady) return;
+	squidMerchantIdleTime += dt;
+	const squidMerchantNPC = diamondShopScene.children.find((child) => child.userData && child.userData.isSquidMerchant);
+	if (!squidMerchantNPC) return;
+	squidMerchantNPC.position.y = SHOP_NPC_BASE_Y + Math.max(0, Math.sin(squidMerchantIdleTime * 1.2)) * .06;
+	if (squidMerchantNPC.userData.legL) squidMerchantNPC.userData.legL.rotation.z = Math.sin(squidMerchantIdleTime * 1.6) * .15;
+	if (squidMerchantNPC.userData.legR) squidMerchantNPC.userData.legR.rotation.z = -Math.sin(squidMerchantIdleTime * 1.6) * .15;
+}
+function resizeDiamondShopCanvas() {
+	// 2026/12/03 共用化(cu): 3つの店のリサイズはすべて共用レンダラーのものに集約した。
+	resizeSharedShopCanvas();
+}
+window.addEventListener("resize", resizeDiamondShopCanvas);
+// イカ商人のセリフ (ダジャレ気味のキャラ付け。2026/08/02 追加)
+const SQUID_MERCHANT_LINES = [
+	"いらっしゃい〜！ここは ダイヤ専門の ちょっと特別な お店だよ！",
+	"youの買い物、イカしてるねぇ〜！",
+	"ダイヤは なかなか手に入らない から、ここぞという時に つかってね！",
+	"暇な時は 豆知識クイズにでも 挑戦してって！イカした 雑学、仕入れてあるよ〜！",
+	"また きてね〜、イカ商人でした！"
+];
+function showDiamondShopConfirm() {
+	if (!diamondShopUiReady) return;
+	openConfirmDialog({
+		id: "diamond-shop",
+		message: "ダイヤのお店に 行きますか？",
+		onYes: () => {
+			openDiamondShop();
+		},
+		onNo: () => {
+			diamondShopPromptAnswered = true;
+		}
+	});
+}
+function hideDiamondShopConfirm() {
+	if (typeof closeConfirmDialog === "function") closeConfirmDialog("diamond-shop");
+}
+function updateDiamondShopProximity() {
+	if (!diamondShopUiReady) return;
+	if (diamondShopScreenEl.style.display === "block") return;
+	// 2026/09/16 修正: どうぐやと同様、未解放時は判定自体をスキップする。
+	if (!isDiamondShopUnlocked()) return;
+	if (performance.now() < diamondShopCooldownUntil) return;
+	const dist = Math.hypot(islandPlayer.position.x - DIAMOND_SHOP_POS.x, islandPlayer.position.z - DIAMOND_SHOP_POS.z);
+	if (dist > 2.2) {
+		diamondShopPromptAnswered = false;
+		if (typeof confirmDialogOpen !== "undefined" && confirmDialogOpen) hideDiamondShopConfirm();
+		return;
+	}
+	// スマホの「はなす」ボタンや決定キー(Z/Enter/Space)が押されたら、いつでもダイアログを開く
+	const keyDown = !!(typeof keys !== "undefined" && (keys["z"] || keys["enter"] || keys[" "]));
+	if (keyDown) {
+		diamondShopPromptAnswered = false;
+	}
+	const isConfirmOpen = typeof confirmDialogOpen !== "undefined" && confirmDialogOpen;
+	if (!isConfirmOpen && !diamondShopPromptAnswered) {
+		showDiamondShopConfirm();
+	}
+}
+/**
+* ダイヤショップの画面 (2026/10/23 変更)
+* どうぐやと同じ「タブ → 所持金 → 見出し → 商品の行」の並びにそろえた。以前は見出しの形(青い線)がどうぐやと違い、
+* 買い物とおまけのクイズが1枚に混ざっていた。いまは「買う」と「豆知識クイズ」をタブで分ける。
+*/
+let diamondShopTab = "buy";
+/**
+* ダイヤで買う前の確認 (2026/12/03 追加)。
+* ダイヤは貴重な通貨なのに、これまで1タップで即購入だったため、誤タップで
+* 取り返しがつかなかった。共通の確認ダイアログで「買う/やめる」を挟む。
+* コインの買い物は従来どおり確認なし(安価で、連打で買い足す使い方を妨げない)。
+* (2026/12/06 ガチャ削除により、ダイヤの買い物はすべてここで確認する)
+*/
+function confirmDiamondPurchase(message, yesLabel, onYes) {
+	if (typeof openConfirmDialog === "function") {
+		// 2026/12/03 修正(QA第1周・C): openConfirmDialog は既に開いているとき false を返す
+		// (M3)。汎用ダイアログには全面の暗幕が無く、店のボタンが裏から押せてしまうため、
+		// ダイアログ表示中に別のダイヤ商品をタップしても購入だけが黙って消えていた。
+		// 購入が二重になることはないが、何も起きないのは分かりにくいので一言出す。
+		const opened = openConfirmDialog({
+			id: "diamond-shop-buy",
+			message,
+			yesLabel,
+			noLabel: "やめる",
+			initialFocus: "no",
+			keyboardFollowsFocus: true,
+			onYes
+		});
+		if (!opened && typeof showToast === "function") showToast("いま 確認中だよ");
+	} else {
+		onYes();
+	}
+}
+function renderDiamondShopList() {
+	if (!diamondShopUiReady) return;
+	// どうぐやと同じく、買い直すたびにスクロールが先頭へ戻らないよう位置を保つ
+	const diamondPanel = document.getElementById("diamond-shop-list-panel");
+	const prevScrollTop = diamondPanel ? diamondPanel.scrollTop : 0;
+	const insuranceCount = typeof consumables !== "undefined" ? consumables.catchInsurance : 0;
+	// 2026/12/02 追加(ダイヤショップ刷新): けいけんブーストの残り戦数・あまい香りの残り回数
+	const expBoostCount = typeof consumables !== "undefined" ? consumables.expBoostBattles || 0 : 0;
+	const sweetScentCount = typeof consumables !== "undefined" ? consumables.sweetScent || 0 : 0;
+	const remaining = getRemainingQuizAttempts();
+	const tabsHtml = `
+    <div class="shop-tab-bar">
+      <button class="shop-tab-btn ${diamondShopTab === "buy" ? "active" : ""}" id="btn-diamond-shop-tab-buy">ダイヤで買う</button>
+      <button class="shop-tab-btn ${diamondShopTab === "quiz" ? "active" : ""}" id="btn-diamond-shop-tab-quiz">豆知識クイズ</button>
+    </div>`;
+	// 2026/12/09 変更(実機指摘): 所持ダイヤはタブの上に大きく常時表示する (walletHtml)。
+	// 2026/12/09 変更(装備レア度の段階分け): 星4装備はステージ10に進んでから買える
+	const nutritionEquipUnlocked = typeof isStageCleared === "function" && isStageCleared(9);
+	const nutritionEquipButton = (id) => nutritionEquipUnlocked ? renderPurchaseButton(id, DIAMOND_NUTRITION_EQUIP_PRICE, `ダイヤ${DIAMOND_NUTRITION_EQUIP_PRICE}こで買う`, "diamonds") : `<button class="shop-buy-btn" disabled>ステージ10で買えるよ</button>`;
+	const buyHtml = `
+    <div class="shop-item-row shop-section-title">特別装備</div>
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">栄養の余韻の帽子（星4・頭）</div>
+        <div class="shop-item-desc">固有効果「栄養の余韻」と弱点ダメージアップがつく装備。部位を選んで買えるよ</div>
+      </div>
+      ${nutritionEquipButton("btn-buy-nutrition-equip-head")}
+    </div>
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">栄養の余韻の服（星4・服）</div>
+        <div class="shop-item-desc">固有効果「栄養の余韻」とHP自動回復がつく装備。部位を選んで買えるよ</div>
+      </div>
+      ${nutritionEquipButton("btn-buy-nutrition-equip-body")}
+    </div>
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">栄養の余韻のくつ（星4・足）</div>
+        <div class="shop-item-desc">固有効果「栄養の余韻」とMP自動回復がつく装備。部位を選んで買えるよ</div>
+      </div>
+      ${nutritionEquipButton("btn-buy-nutrition-equip-feet")}
+    </div>
+    <div class="shop-item-row shop-section-title">けいけんアップ</div>
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">けいけんブースト</div>
+        <div class="shop-item-desc">次の3戦だけ、けいけんちが2倍になる (のこり ${expBoostCount}戦ぶん)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-exp-boost", DIAMOND_EXP_BOOST_PRICE, `ダイヤ${DIAMOND_EXP_BOOST_PRICE}こで買う`, "diamonds")}
+    </div>${typeof isStageReachedNo === "function" && isStageReachedNo(13) ? `
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">けいけんブースト・ゴールド${shopNewBadge(13)}</div>
+        <div class="shop-item-desc">次の5戦だけ、けいけんちが3倍になる (のこり ${typeof consumables !== "undefined" ? consumables.expBoostGoldBattles || 0 : 0}戦ぶん)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-exp-boost-gold", DIAMOND_EXP_BOOST_GOLD_PRICE, `ダイヤ${DIAMOND_EXP_BOOST_GOLD_PRICE}こで買う`, "diamonds")}
+    </div>` : ""}
+    <div class="shop-item-row shop-section-title">弁当につめるサポート</div>
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">もういっかい！</div>
+        <div class="shop-item-desc">弁当につめるのに しっぱいしたとき、その場でもう一度 なげなおせる (のこり ${insuranceCount}こ)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-catch-insurance", DIAMOND_CATCH_INSURANCE_PRICE, `ダイヤ${DIAMOND_CATCH_INSURANCE_PRICE}こで買う`, "diamonds")}
+    </div>${typeof isStageReachedNo === "function" && isStageReachedNo(13) ? `
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">もういっかい！ゴールド${shopNewBadge(13)}</div>
+        <div class="shop-item-desc">弁当につめるのに しっぱいしたとき、成功率が15ポイント上がって なげなおせる (のこり ${typeof consumables !== "undefined" ? consumables.catchInsuranceGold || 0 : 0}こ)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-catch-insurance-gold", DIAMOND_CATCH_INSURANCE_GOLD_PRICE, `ダイヤ${DIAMOND_CATCH_INSURANCE_GOLD_PRICE}こで買う`, "diamonds")}
+    </div>` : ""}
+    <div class="shop-item-row">
+      <div>
+        <div class="shop-item-name">あまい香り</div>
+        <div class="shop-item-desc">次の1回だけ、つめる成功率が上がる (のこり ${sweetScentCount}回ぶん)</div>
+      </div>
+      ${renderPurchaseButton("btn-buy-sweet-scent", DIAMOND_SWEET_SCENT_PRICE, `ダイヤ${DIAMOND_SWEET_SCENT_PRICE}こで買う`, "diamonds")}
+    </div>
+    <!-- 2026/12/06 変更(宝箱レア度): 家具「ウィルオウィスプ」は金の宝箱入手に移行したため、ダイヤショップの掲載を外した -->`;
+	const quizHtml = `
+    <div class="shop-wallet-note">きょうの のこり：<strong>${remaining}</strong> かい</div>
+    <div class="shop-item-row shop-section-title">おまけの豆知識</div>
+    ${renderShopQuizRow()}`;
+	const walletHtml = `
+    <div class="diamond-wallet-bar">
+      <span class="diamond-wallet-icon" aria-hidden="true">💎</span>
+      <span class="diamond-wallet-label">所持ダイヤ</span>
+      <strong class="diamond-wallet-count">${typeof diamonds === "number" ? diamonds : 0}</strong>
+      <span class="diamond-wallet-unit">こ</span>
+    </div>`;
+	diamondShopListEl.innerHTML = walletHtml + tabsHtml + (diamondShopTab === "quiz" ? quizHtml : buyHtml);
+	const tabBuyBtn = document.getElementById("btn-diamond-shop-tab-buy");
+	const tabQuizBtn = document.getElementById("btn-diamond-shop-tab-quiz");
+	if (tabBuyBtn) tabBuyBtn.addEventListener("click", () => {
+		diamondShopTab = "buy";
+		renderDiamondShopList();
+	});
+	if (tabQuizBtn) tabQuizBtn.addEventListener("click", () => {
+		diamondShopTab = "quiz";
+		renderDiamondShopList();
+	});
+	const insuranceBtn = document.getElementById("btn-buy-catch-insurance");
+	if (insuranceBtn) insuranceBtn.addEventListener("click", () => confirmDiamondPurchase(`「もういっかい！」を ダイヤ${DIAMOND_CATCH_INSURANCE_PRICE}こで 買いますか？`, "買う", buyCatchInsurance));
+	// 2026/12/02 追加(ダイヤショップ刷新): 新商品3つのボタン
+	const expBoostBtn = document.getElementById("btn-buy-exp-boost");
+	if (expBoostBtn) expBoostBtn.addEventListener("click", () => confirmDiamondPurchase(`「けいけんブースト」を ダイヤ${DIAMOND_EXP_BOOST_PRICE}こで 買いますか？`, "買う", buyExpBoost));
+	// 2026/12/06 変更(ガチャ削除): 栄養の余韻つき星4装備は部位を選んで直接買う形にした
+	const nutritionEquipBtns = [
+		[
+			"btn-buy-nutrition-equip-head",
+			"頭",
+			"栄養の余韻の帽子"
+		],
+		[
+			"btn-buy-nutrition-equip-body",
+			"服",
+			"栄養の余韻の服"
+		],
+		[
+			"btn-buy-nutrition-equip-feet",
+			"足",
+			"栄養の余韻のくつ"
+		]
+	];
+	nutritionEquipBtns.forEach(([id, part, name]) => {
+		const btn = document.getElementById(id);
+		if (btn) btn.addEventListener("click", () => confirmDiamondPurchase(`「${name}」を ダイヤ${DIAMOND_NUTRITION_EQUIP_PRICE}こで 買いますか？`, "買う", () => buyNutritionEquip(part, name)));
+	});
+	// 2026/12/09 追加(店の品揃えパワーアップ): ゴールド系のボタン(ステージ13〜でだけ出る)
+	const expBoostGoldBtn = document.getElementById("btn-buy-exp-boost-gold");
+	if (expBoostGoldBtn) expBoostGoldBtn.addEventListener("click", () => confirmDiamondPurchase(`「けいけんブースト・ゴールド」を ダイヤ${DIAMOND_EXP_BOOST_GOLD_PRICE}こで 買いますか？`, "買う", buyExpBoostGold));
+	const insuranceGoldBtn = document.getElementById("btn-buy-catch-insurance-gold");
+	if (insuranceGoldBtn) insuranceGoldBtn.addEventListener("click", () => confirmDiamondPurchase(`「もういっかい！ゴールド」を ダイヤ${DIAMOND_CATCH_INSURANCE_GOLD_PRICE}こで 買いますか？`, "買う", buyCatchInsuranceGold));
+	const sweetScentBtn = document.getElementById("btn-buy-sweet-scent");
+	if (sweetScentBtn) sweetScentBtn.addEventListener("click", () => confirmDiamondPurchase(`「あまい香り」を ダイヤ${DIAMOND_SWEET_SCENT_PRICE}こで 買いますか？`, "買う", buySweetScent));
+	// 2026/12/06 変更(宝箱レア度・ガチャ削除): ウィルオウィスプは金の宝箱入手に移行し、
+	// 特技装備ガチャも廃止したため、どちらの購入ボタンも置かない。
+	const quizBtn = document.getElementById("btn-shop-quiz-start");
+	if (quizBtn) quizBtn.addEventListener("click", openShopQuiz);
+	if (diamondPanel) diamondPanel.scrollTop = prevScrollTop;
+}
+// 2026/12/09 追加(店の品揃えパワーアップ): けいけんブースト・ゴールド(ステージ13〜)
+function buyExpBoostGold() {
+	if (!diamondShopUiReady) return;
+	if (typeof isStageReachedNo === "function" && !isStageReachedNo(13)) return;
+	const price = typeof DIAMOND_EXP_BOOST_GOLD_PRICE === "number" ? DIAMOND_EXP_BOOST_GOLD_PRICE : 8;
+	const battles = typeof EXP_BOOST_GOLD_BATTLES === "number" ? EXP_BOOST_GOLD_BATTLES : 5;
+	if (diamonds < price) {
+		showToast("ダイヤが たりないよ！");
+		if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "おっと、ダイヤが たりないみたいだね……";
+		return;
+	}
+	diamonds -= price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.expBoostGoldBattles = (consumables.expBoostGoldBattles || 0) + battles;
+	updateCurrencyUI();
+	showToast(`けいけんブースト・ゴールドを 買った！ 次の${battles}戦だけ けいけんち3倍！`);
+	if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "つぎの戦いから、けいけんちが3倍だよ！";
+	if (typeof saveGame === "function") saveGame(false);
+	renderDiamondShopList();
+}
+// 2026/12/09 追加(店の品揃えパワーアップ): もういっかい！ゴールド(ステージ13〜)
+function buyCatchInsuranceGold() {
+	if (!diamondShopUiReady) return;
+	if (typeof isStageReachedNo === "function" && !isStageReachedNo(13)) return;
+	const price = typeof DIAMOND_CATCH_INSURANCE_GOLD_PRICE === "number" ? DIAMOND_CATCH_INSURANCE_GOLD_PRICE : 5;
+	if (diamonds < price) {
+		showToast("ダイヤが たりないよ！");
+		if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "おっと、ダイヤが たりないみたいだね……";
+		return;
+	}
+	diamonds -= price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.catchInsuranceGold = (consumables.catchInsuranceGold || 0) + 1;
+	updateCurrencyUI();
+	showToast("「もういっかい！ゴールド」を 買った！");
+	if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "成功率が上がって投げなおせる、上位の保険だよ！";
+	if (typeof saveGame === "function") saveGame(false);
+	renderDiamondShopList();
+}
+function buyCatchInsurance() {
+	if (!diamondShopUiReady) return;
+	if (diamonds < DIAMOND_CATCH_INSURANCE_PRICE) {
+		showToast("ダイヤが たりないよ！");
+		if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "おっと、ダイヤが たりないみたいだね……";
+		return;
+	}
+	diamonds -= DIAMOND_CATCH_INSURANCE_PRICE;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.catchInsurance++;
+	updateCurrencyUI();
+	showToast("「もういっかい！」を 買った！");
+	if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "レアな子を逃したくない時にどうぞ！";
+	if (typeof saveGame === "function") saveGame(false);
+	renderDiamondShopList();
+}
+// 2026/12/02 追加(ダイヤショップ刷新): けいけんブースト。買うと次の3戦ぶん、けいけんち2倍になる。
+function buyExpBoost() {
+	if (!diamondShopUiReady) return;
+	const price = typeof DIAMOND_EXP_BOOST_PRICE === "number" ? DIAMOND_EXP_BOOST_PRICE : 5;
+	const battles = typeof EXP_BOOST_BATTLES === "number" ? EXP_BOOST_BATTLES : 3;
+	if (diamonds < price) {
+		showToast("ダイヤが たりないよ！");
+		if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "おっと、ダイヤが たりないみたいだね……";
+		return;
+	}
+	diamonds -= price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.expBoostBattles = (consumables.expBoostBattles || 0) + battles;
+	updateCurrencyUI();
+	showToast(`けいけんブーストを 買った！ 次の${battles}戦だけ けいけんち2倍！`);
+	if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "つぎの戦いから、けいけんちが2倍だよ！";
+	if (typeof saveGame === "function") saveGame(false);
+	renderDiamondShopList();
+}
+// 2026/12/02 追加(ダイヤショップ刷新): あまい香り。買うと次の1回の捕獲だけ成功率が上がる。
+function buySweetScent() {
+	if (!diamondShopUiReady) return;
+	const price = typeof DIAMOND_SWEET_SCENT_PRICE === "number" ? DIAMOND_SWEET_SCENT_PRICE : 5;
+	if (diamonds < price) {
+		showToast("ダイヤが たりないよ！");
+		if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "おっと、ダイヤが たりないみたいだね……";
+		return;
+	}
+	diamonds -= price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	if (typeof consumables !== "undefined") consumables.sweetScent = (consumables.sweetScent || 0) + 1;
+	updateCurrencyUI();
+	showToast("あまい香りを 買った！ つぎの1回だけ つめる成功率アップ！");
+	if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "つぎにおべんとう箱を投げるとき、成功しやすくなるよ！";
+	if (typeof saveGame === "function") saveGame(false);
+	renderDiamondShopList();
+}
+// 2026/12/06 廃止(宝箱レア度): 家具「ウィルオウィスプ」は金の宝箱入手に移行したため、
+// ダイヤショップでの販売 (buyWillOWispDecoration) は外した。
+// 2026/12/06 変更(ガチャ削除): 栄養の余韻つき星4装備の直接購入。
+// 旧プレミアムそうびガチャ(ダイヤ20で星4・栄養の余韻を抽選)の置き換えで、
+// 部位を選んで確定で買える。価格は旧ガチャと同じ20ダイヤで、ダイヤの使い道を保つ。
+function buyNutritionEquip(part, name) {
+	if (!diamondShopUiReady) return;
+	// 2026/12/09 変更(装備レア度の段階分け): 星4装備はステージ10に進んでから
+	if (!(typeof isStageCleared === "function" && isStageCleared(9))) {
+		showToast("この装備は ステージ10に進むと 買えるようになるよ！");
+		return;
+	}
+	const price = typeof DIAMOND_NUTRITION_EQUIP_PRICE === "number" ? DIAMOND_NUTRITION_EQUIP_PRICE : 20;
+	if (diamonds < price) {
+		showToast("ダイヤが たりないよ！");
+		if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = "おっと、ダイヤが たりないみたいだね……";
+		return;
+	}
+	diamonds -= price;
+	if (typeof SFX !== "undefined" && typeof SFX.coin === "function") SFX.coin();
+	const newEquip = createFixedEquipItem({
+		name,
+		part,
+		rarity: 4,
+		specialEffect: "nutritionEcho"
+	});
+	playerEquipInventory.push(newEquip);
+	updateCurrencyUI();
+	showToast(`「${name}」を 買った！`);
+	// 旧ガチャ結果表示と同じく、購入直後に効果ラベルを見せる
+	const effectLabels = typeof getEquipEffectLabels === "function" ? getEquipEffectLabels(newEquip) : [];
+	const skillChangeLabel = typeof getEquipSkillChangeLabel === "function" ? getEquipSkillChangeLabel(newEquip) : "";
+	const labelText = [...effectLabels, skillChangeLabel].filter(Boolean).join(" / ");
+	if (diamondShopDialogueEl) diamondShopDialogueEl.textContent = labelText ? `「${labelText}」つきの特別な装備だよ！パーティ編成で付けてみてね！` : "栄養の余韻つきの特別な装備だよ！パーティ編成で付けてみてね！";
+	if (typeof saveGame === "function") saveGame(false);
+	renderDiamondShopList();
+}
+function openDiamondShop() {
+	if (!diamondShopUiReady) return;
+	ensureShopRenderer();
+	document.getElementById("island-overlay").style.display = "none";
+	diamondShopScreenEl.style.display = "block";
+	applyShopTheme("diamond");
+	resizeDiamondShopCanvas();
+	diamondShopTab = "buy";
+	// 2026/12/09 追加(店の品揃えパワーアップ): 新入荷の印はどうぐやと共通の既読で出す
+	const hasNewArrivalsDiamond = markShopAssortmentSeen();
+	renderDiamondShopList();
+	diamondShopDialogueEl.textContent = hasNewArrivalsDiamond ? "おっ、新しい品が入ったよ！「新入荷」の印を見てみな！" : (() => {
+		const entry = SQUID_MERCHANT_LINES.filter((l) => !l.startsWith("また きてね"));
+		return entry[Math.floor(Math.random() * entry.length)] ?? "";
+	})();
+	if (typeof playBgm === "function") playBgm(BGM_PATHS.shop);
+	// 2026/08/11 追加: dpad/はなすボタンがダイヤショップ画面の上にも浮いて出てしまうため隠す
+	const mc = document.getElementById("mobile-controls");
+	if (mc) mc.style.display = "none";
+	const ma = document.getElementById("mobile-action");
+	if (ma) ma.style.display = "none";
+	// 2026/08/17 追加: 顔が隠れる問題の根本対応(どうぐやと同じ仕組み)
+	setShopNpcPortrait("diamond-shop-npc-portrait-img", "squidmerchant", typeof buildSquidMerchantNPC === "function" ? buildSquidMerchantNPC : null);
+	// 2026/08/14 追加: ダイヤショップに初めて入ったときだけ、イカ商人が自己紹介+お店の説明をしてくれる
+	if (typeof storyFlags !== "undefined" && !storyFlags.seenDiamondShopMerchantIntro && typeof showDialogueOnce === "function" && typeof STORY !== "undefined") {
+		showDialogueOnce("seenDiamondShopMerchantIntro", STORY.diamondShopMerchantIntro);
+	} else {
+		// 2026/12/05 追加(会話選択肢パイロット⑤): 紹介済みの日は、1日1回だけ会話内クイズで声をかける
+		maybeOfferSquidChatQuiz();
+	}
+}
+function closeDiamondShop() {
+	if (!diamondShopUiReady) return;
+	diamondShopScreenEl.style.display = "none";
+	// 2026/12/10 修正: 島を出たあとに閉じ処理が走っても島オーバーレイを再表示しない
+	if (typeof islandOverlayOpen === "undefined" || islandOverlayOpen) {
+		document.getElementById("island-overlay").style.display = "block";
+	}
+	diamondShopCooldownUntil = performance.now() + 1500;
+	if (typeof playBgm === "function") playBgm(BGM_PATHS.island);
+	const mc = document.getElementById("mobile-controls");
+	if (mc) mc.style.removeProperty("display");
+	const ma = document.getElementById("mobile-action");
+	if (ma) ma.style.removeProperty("display");
+}
+if (btnDiamondShopExit) {
+	btnDiamondShopExit.addEventListener("click", closeDiamondShop);
+}
+window.renderPurchaseButton = renderPurchaseButton;
+window.diamondShopRenderer = diamondShopRenderer;
+window.diamondShopScene = diamondShopScene;
+window.diamondShopCamera = diamondShopCamera;
+window.fusionShopRenderer = shopRenderer;
+window.fusionShopScene = shopScene;
+window.fusionShopCamera = shopCamera;
+window.updateSquidMerchantIdle = updateSquidMerchantIdle;
+// 2026/08/28 追加: const宣言がwindowに自動で乗らないバグの一括修正(詳細はconfig.ts参照)
+window.playerEquipInventory = playerEquipInventory;

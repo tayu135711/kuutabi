@@ -1,0 +1,1222 @@
+/**
+* 対戦のラウンド上限 (2026/12/05 追加: 膠着対策)。
+* 両者とも「ぼうぎょ」を選び続けると、対戦には回復もデバフも無いため
+* ダメージが一切発生せず試合が永遠に終わらなかった。上限に達しても
+* 全滅が付いていない場合は、両チームの「残HP割合の合計」が高い側の勝ち、
+* 同点なら引き分けとして決着させる (両クライアントが同じ状態から
+* 同じ計算をするため、判定は必ず一致する)。
+* 50 は「攻撃し合えばまず届かない長さ」で、ぼうぎょ合戦だけを止める値。
+*/
+const PVP_MAX_ROUNDS = 50;
+function pvpBuildModelDescriptor(fighter) {
+	if (fighter.isTrainer) {
+		return {
+			kind: "trainer",
+			appearance: fighter.appearance,
+			gender: fighter.gender,
+			skin: fighter.skin,
+			form: fighter.form,
+			// 2026/12/06 作り直し: モンスター形態は本人の色に固定なので、送信値も 0 に寄せる
+			formColor: !fighter.form || fighter.form === "human" ? fighter.formColor : 0
+		};
+	}
+	const typeName = fighter.typeRef?.name || fighter.typeName;
+	if (typeName) return {
+		kind: "monster",
+		typeName,
+		evolved: Boolean(fighter.evolved)
+	};
+	return {
+		kind: "generic",
+		color: Number.isInteger(fighter.color) ? fighter.color : undefined
+	};
+}
+function pvpCloneTeam(team) {
+	return {
+		name: team.name,
+		fighters: team.fighters.map((fighter) => ({
+			...fighter,
+			skills: fighter.skills.map((skill) => ({ ...skill }))
+		}))
+	};
+}
+/**
+* 対戦の1体(PvpFighter)の「戦闘中だけの状態」を元に戻す。(2026/12/04 追加・段階4 C-2)
+*
+* 本編の戦闘開始リセット(味方 resetFighterBattleStatus / 敵 resetEnemyBattleStatus)に
+* 対応する、対戦専用の集約先。PvpFighter の戦闘中だけの状態は defending だけで、
+* ラウンド終了時に resolvePvpRound が戻している。チームは対戦のたびに作り直される
+* (pvpReset で破棄され、入室時に再構築される)ため通常は何も付いていないが、
+* 「開始時に必ず戻す」を入口で保証するため、pvpStartBattle(online-room.ts)から
+* 両チーム全員に呼ばれる。本編とは型が別のため、集約関数もこちら専用になる。
+*/
+function resetPvpFighterBattleStatus(fighter) {
+	fighter.defending = false;
+	fighter.atkBuffMult = 1;
+	fighter.atkBuffTurns = 0;
+	fighter.defBuffMult = 1;
+	fighter.defBuffTurns = 0;
+	fighter.spdBuffMult = 1;
+	fighter.spdBuffTurns = 0;
+	fighter.critBuffPct = 0;
+	fighter.critBuffTurns = 0;
+	fighter.atkDebuffMult = 1;
+	fighter.atkDebuffTurns = 0;
+	fighter.tauntTurns = 0;
+	fighter.bound = false;
+	fighter.confuseTurns = 0;
+	fighter.angerTurns = 0;
+	fighter.glareTurns = 0;
+	fighter.dotTurns = 0;
+	fighter.dotPctPerTurn = 0;
+	fighter.dotLabel = undefined;
+	fighter.defDebuffMult = 1;
+	fighter.defDebuffTurns = 0;
+	fighter.boundTurns = 0;
+	fighter.counterStanceTurns = 0;
+	fighter.counterMult = .7;
+	fighter.counterUsedThisRound = false;
+	fighter.coverTurns = 0;
+	fighter.coverMult = .7;
+	fighter.chargingSkillId = undefined;
+	fighter.chargeTargetIdx = undefined;
+}
+/** おこり中の攻撃力倍率 (通常戦闘の angerAtkMult 既定値と同じ) */
+const PVP_ANGER_ATK_MULT = 1.3;
+/** バフ・デバフ・おこりを反映した攻撃力倍率 */
+function pvpAtkMult(fighter) {
+	let mult = 1;
+	if ((fighter.atkBuffTurns || 0) > 0) mult *= fighter.atkBuffMult ?? 1;
+	if ((fighter.atkDebuffTurns || 0) > 0) mult *= fighter.atkDebuffMult ?? 1;
+	if ((fighter.angerTurns || 0) > 0) mult *= PVP_ANGER_ATK_MULT;
+	return mult;
+}
+/** バフを反映した被ダメージ倍率 */
+function pvpDefMult(fighter) {
+	const buff = (fighter.defBuffTurns || 0) > 0 ? fighter.defBuffMult ?? 1 : 1;
+	const debuff = (fighter.defDebuffTurns || 0) > 0 ? fighter.defDebuffMult ?? 1 : 1;
+	return buff * debuff;
+}
+/** バフを反映したすばやさ (行動順の決定に使う) */
+function pvpEffSpd(fighter) {
+	return fighter.spd * ((fighter.spdBuffTurns || 0) > 0 ? fighter.spdBuffMult ?? 1 : 1);
+}
+/** バフを反映した会心率 (上限1.0は従来どおり) */
+function pvpEffCritChance(fighter, skill) {
+	const buff = (fighter.critBuffTurns || 0) > 0 ? fighter.critBuffPct || 0 : 0;
+	return Math.max(0, Math.min(1, fighter.critChance + (skill?.critChance || 0) + buff));
+}
+function pvpRandom(seed) {
+	let value = seed >>> 0;
+	if (value === 0) value = 0x9e3779b9;
+	return () => {
+		value ^= value << 13;
+		value ^= value >>> 17;
+		value ^= value << 5;
+		return (value >>> 0) / 4294967296;
+	};
+}
+function pvpRoundSeed(parentNonce, childNonce, round) {
+	return (parentNonce ^ childNonce) + round >>> 0;
+}
+function pvpValidateActions(team, opponent, actions, side) {
+	if (!Array.isArray(actions)) throw new Error(`${side} actions must be an array`);
+	const livingFighters = team.fighters.map((fighter, fighterIdx) => ({
+		fighter,
+		fighterIdx
+	})).filter(({ fighter }) => fighter.hp > 0);
+	if (actions.length !== livingFighters.length) throw new Error(`${side} must submit one action per living fighter`);
+	const submitted = new Set();
+	actions.forEach((action) => {
+		if (!action || !Number.isInteger(action.fighterIdx) || submitted.has(action.fighterIdx)) {
+			throw new Error(`${side} contains an invalid or duplicate fighter index`);
+		}
+		const fighter = team.fighters[action.fighterIdx];
+		if (!fighter || fighter.hp <= 0) throw new Error(`${side} action belongs to a non-living fighter`);
+		submitted.add(action.fighterIdx);
+		if (action.type === "defend") return;
+		if (action.type !== "attack" && action.type !== "skill") throw new Error(`${side} action type is invalid`);
+		// 対象の検証は技の対象モードごとに行う (2026/12/07 補助技対応)。
+		// 検証はラウンド開始時点の状態で行う。解決の途中で対象が倒れたり復活したり
+		// した場合の扱いは resolvePvpRound 側で通常戦闘と同じに寄せる。
+		const targetIdx = action.targetIdx;
+		const validTarget = (pool, wantAlive) => typeof targetIdx === "number" && Number.isInteger(targetIdx) && !!pool[targetIdx] && (wantAlive ? pool[targetIdx].hp > 0 : pool[targetIdx].hp <= 0);
+		if (action.type === "attack") {
+			if (!validTarget(opponent.fighters, true)) throw new Error(`${side} action target is invalid`);
+			return;
+		}
+		const skill = fighter.skills.find((candidate) => candidate.id === action.skillId);
+		if (!skill) throw new Error(`${side} selected an unavailable skill`);
+		// ため攻撃の発動はMPを再消費しないため、MP不足チェックを免除する
+		const isChargeFire = !!skill.chargeMult && fighter.chargingSkillId === skill.id;
+		if (!isChargeFire && fighter.mp < skill.mpCost) throw new Error(`${side} does not have enough MP`);
+		switch (skill.targetMode) {
+			case "enemy":
+				if (!validTarget(opponent.fighters, true)) throw new Error(`${side} action target is invalid`);
+				break;
+			case "ally":
+				if (!validTarget(team.fighters, true)) throw new Error(`${side} action target is invalid`);
+				break;
+			case "fainted":
+				if (!validTarget(team.fighters, false)) throw new Error(`${side} action target is invalid`);
+				break;
+			case "enemyAll":
+			case "allyAll":
+			case "faintedAll":
+			case "self": break;
+			default: throw new Error(`${side} skill target mode is invalid`);
+		}
+	});
+	if (livingFighters.some(({ fighterIdx }) => !submitted.has(fighterIdx))) {
+		throw new Error(`${side} omitted a living fighter`);
+	}
+}
+function pvpAffinity(attacker, defender) {
+	const affinity = ELEMENT_AFFINITY[attacker];
+	return affinity && typeof affinity[defender] === "number" ? affinity[defender] : 1;
+}
+function resolvePvpRound(state, parentActions, childActions, seed) {
+	if (state.winner) throw new Error("The PvP battle has already ended");
+	const parent = pvpCloneTeam(state.parent);
+	const child = pvpCloneTeam(state.child);
+	pvpValidateActions(parent, child, parentActions, "parent");
+	pvpValidateActions(child, parent, childActions, "child");
+	const actionEntries = [...parentActions.map((action) => ({
+		side: "parent",
+		action
+	})), ...childActions.map((action) => ({
+		side: "child",
+		action
+	}))];
+	const teamFor = (side) => side === "parent" ? parent : child;
+	const opposingTeamFor = (side) => side === "parent" ? child : parent;
+	const otherSide = (side) => side === "parent" ? "child" : "parent";
+	// ぼうぎょの構えは行動順の前に全員へ付ける (従来どおり)。
+	// 足止め・にらみで動けない者は構えも取れない。
+	for (const { side, action } of actionEntries) {
+		if (action.type !== "defend") continue;
+		const fighter = teamFor(side).fighters[action.fighterIdx];
+		if (fighter.bound || (fighter.boundTurns || 0) > 0 || (fighter.glareTurns || 0) > 0) continue;
+		if (fighter.chargingSkillId) continue;
+		fighter.defending = true;
+	}
+	// 行動順はバフ込みのすばやさで決める (ラウンド開始時点の状態で固定)
+	actionEntries.sort((a, b) => {
+		const aFighter = teamFor(a.side).fighters[a.action.fighterIdx];
+		const bFighter = teamFor(b.side).fighters[b.action.fighterIdx];
+		return pvpEffSpd(bFighter) - pvpEffSpd(aFighter) || (a.side === b.side ? a.action.fighterIdx - b.action.fighterIdx : a.side === "parent" ? -1 : 1);
+	});
+	const random = pvpRandom(seed);
+	const events = [];
+	// まねる用: 陣営ごとに直前に使われたとくぎ (ラウンドをまたいで持ち越す)
+	const lastSkillBySide = {
+		parent: state.lastSkillBySide?.parent ? {
+			skill: { ...state.lastSkillBySide.parent.skill },
+			fighterIdx: state.lastSkillBySide.parent.fighterIdx
+		} : undefined,
+		child: state.lastSkillBySide?.child ? {
+			skill: { ...state.lastSkillBySide.child.skill },
+			fighterIdx: state.lastSkillBySide.child.fighterIdx
+		} : undefined
+	};
+	/** 通常攻撃・攻撃技のダメージ計算と反映 (倍率の数値は従来どおり。バフ・デバフは倍率として掛ける) */
+	const applyDamage = (side, actorIdx, targetSide, targetIdx, skill, forced, opts) => {
+		const actor = teamFor(side).fighters[actorIdx];
+		// 2026/12/11 追加(キャラ強さ調整): かばう(全員型)。挑発中がいないときだけ、
+		// 敵からの単体攻撃をかばう側が代わりに受ける(こんらん攻撃は別経路で対象外)。
+		let recipientIdx = targetIdx;
+		let covered = false;
+		if (side !== targetSide) {
+			const targetTeam = teamFor(targetSide).fighters;
+			const hasTaunter = targetTeam.some((x) => x.hp > 0 && (x.tauntTurns || 0) > 0);
+			if (!hasTaunter) {
+				const ci = targetTeam.findIndex((x, i) => i !== targetIdx && x.hp > 0 && (x.coverTurns || 0) > 0);
+				if (ci >= 0) {
+					recipientIdx = ci;
+					covered = true;
+				}
+			}
+		}
+		const target = teamFor(targetSide).fighters[recipientIdx];
+		if (covered) {
+			// targetIdx は かばわれた味方の番号(飛び出しの再生用)
+			events.push({
+				type: "buff",
+				side: targetSide,
+				fighterIdx: recipientIdx,
+				targetIdx,
+				stat: "cover",
+				moveName: "かばう"
+			});
+		}
+		const baseDamage = Math.max(1, Math.round(actor.atk + random() * 5));
+		const affinity = skill ? pvpAffinity(skill.element, target.element) : 1;
+		// 倍率は通常戦闘と共通の SKILL_ATTACK_POWER_BONUS (config.ts)。
+		// 対戦ではこれに ELEMENT_ATK_STAB (1.25) も掛けるのが仕様 (2026/12/05 監査で確認)。
+		// 通常戦闘では STAB は属性こうげき側の式にだけ付くが、対戦のとくぎは
+		// 属性こうげきを兼ねる1本の技なので、とくぎ側にも意図的に STAB を掛けている。
+		// そのぶん対戦のとくぎは通常戦闘より相対的に 25% 強い。数値は変えない。
+		// 2026/12/11 追加(キャラ強さ調整): 背水の一撃はHP割合で倍率が変わり、
+		// ため攻撃の発動は chargeMult を倍率にする。
+		const hpRatio = actor.maxHp > 0 ? actor.hp / actor.maxHp : 1;
+		const baseMult = skill ? opts?.chargeFire ? skill.chargeMult || skill.dmgMult : skill.desperate ? 1.2 + (1 - hpRatio) * 1.8 : skill.dmgMult : 1;
+		const skillMultiplier = skill ? baseMult * SKILL_ATTACK_POWER_BONUS * ELEMENT_ATK_STAB : 1;
+		let damage = Math.max(1, Math.round(baseDamage * affinity * skillMultiplier * pvpAtkMult(actor)));
+		const critical = random() < pvpEffCritChance(actor, skill);
+		if (critical) damage = Math.round(damage * 1.7);
+		if (target.defending) {
+			damage = Math.max(1, Math.round(damage * DEFEND_DAMAGE_REDUCTION));
+		}
+		damage = Math.max(1, Math.round(damage * pvpDefMult(target)));
+		if (covered) damage = Math.max(1, Math.round(damage * (target.coverMult ?? .7)));
+		target.hp = Math.max(0, target.hp - damage);
+		events.push({
+			type: "damage",
+			side,
+			fighterIdx: actorIdx,
+			targetIdx: recipientIdx,
+			targetSide,
+			damage,
+			critical,
+			affinity,
+			moveName: skill?.name || "こうげき",
+			actionType: skill ? "skill" : "attack",
+			mpCost: skill ? opts?.chargeFire ? 0 : skill.mpCost : 0,
+			...covered ? { coveredFromIdx: targetIdx } : {},
+			...forced ? { forced } : {}
+		});
+		if (target.hp === 0) {
+			target.chargingSkillId = undefined;
+			target.chargeTargetIdx = undefined;
+			events.push({
+				type: "faint",
+				side: targetSide,
+				fighterIdx: recipientIdx
+			});
+		}
+		// 2026/12/11 追加(キャラ強さ調整): 攻撃技の吸収(与ダメージ割合を回復)
+		if (skill?.lifestealPct && actor.hp > 0 && actor.hp < actor.maxHp) {
+			const before = actor.hp;
+			actor.hp = Math.min(actor.maxHp, actor.hp + Math.max(1, Math.round(damage * skill.lifestealPct)));
+			if (actor.hp > before) events.push({
+				type: "heal",
+				side,
+				fighterIdx: actorIdx,
+				amount: actor.hp - before,
+				moveName: skill.name
+			});
+		}
+		// 2026/12/11 追加(キャラ強さ調整): 反撃の構え。直接攻撃を受けて生き残ったら
+		// 攻撃×counterMult で反撃する(1ラウンド1回まで、乱数は使わない)。
+		if (side !== targetSide && target.hp > 0 && actor.hp > 0 && (target.counterStanceTurns || 0) > 0 && !target.counterUsedThisRound) {
+			target.counterUsedThisRound = true;
+			let cdmg = Math.max(1, Math.round(target.atk * pvpAtkMult(target) * (target.counterMult ?? .7)));
+			cdmg = Math.max(1, Math.round(cdmg * pvpDefMult(actor)));
+			actor.hp = Math.max(0, actor.hp - cdmg);
+			events.push({
+				type: "damage",
+				side: targetSide,
+				fighterIdx: recipientIdx,
+				targetIdx: actorIdx,
+				targetSide: side,
+				damage: cdmg,
+				critical: false,
+				affinity: 1,
+				moveName: "反撃",
+				actionType: "attack",
+				mpCost: 0
+			});
+			if (actor.hp === 0) {
+				actor.chargingSkillId = undefined;
+				actor.chargeTargetIdx = undefined;
+				events.push({
+					type: "faint",
+					side,
+					fighterIdx: actorIdx
+				});
+			}
+		}
+		// 2026/12/10 追加(うに大王のとげの反撃): 攻撃を受けて生き残ったうに大王は、
+		// 攻撃者にその最大HPの2%のダメージを返す。乱数を使わないので両クライアントで一致する。
+		if (target.hp > 0 && actor.hp > 0 && target.model?.typeName === "うに大王") {
+			const thorn = Math.max(1, Math.round(actor.maxHp * .02));
+			actor.hp = Math.max(0, actor.hp - thorn);
+			events.push({
+				type: "damage",
+				side: targetSide,
+				fighterIdx: recipientIdx,
+				targetIdx: actorIdx,
+				targetSide: side,
+				damage: thorn,
+				critical: false,
+				affinity: 1,
+				moveName: "とげの反撃",
+				actionType: "attack",
+				mpCost: 0
+			});
+			if (actor.hp === 0) {
+				actor.chargingSkillId = undefined;
+				actor.chargeTargetIdx = undefined;
+				events.push({
+					type: "faint",
+					side,
+					fighterIdx: actorIdx
+				});
+			}
+		}
+	};
+	/** こんらん中の味方攻撃 (通常戦闘の executeConfusedAllyAttack と同じ計算: 会心・ぼうぎょ軽減なし) */
+	const applyConfusedDamage = (side, actorIdx, targetIdx) => {
+		const actor = teamFor(side).fighters[actorIdx];
+		const target = teamFor(side).fighters[targetIdx];
+		const damage = Math.max(1, Math.round((actor.atk + random() * 5) * pvpAtkMult(actor)));
+		target.hp = Math.max(0, target.hp - damage);
+		events.push({
+			type: "damage",
+			side,
+			fighterIdx: actorIdx,
+			targetIdx,
+			targetSide: side,
+			damage,
+			critical: false,
+			affinity: 1,
+			moveName: "こうげき",
+			actionType: "attack",
+			forced: "confuse"
+		});
+		if (target.hp === 0) {
+			events.push({
+				type: "faint",
+				side,
+				fighterIdx: targetIdx
+			});
+		}
+	};
+	/** 挑発: 敵の通常攻撃を挑発中の者へ向ける (通常戦闘と同じく通常攻撃だけが対象) */
+	const tauntRedirect = (side, targetIdx) => {
+		const taunters = opposingTeamFor(side).fighters.map((fighter, idx) => ({
+			fighter,
+			idx
+		})).filter(({ fighter }) => fighter.hp > 0 && (fighter.tauntTurns || 0) > 0);
+		if (taunters.length === 0 || taunters.some(({ idx }) => idx === targetIdx)) return targetIdx;
+		return taunters[Math.floor(random() * taunters.length)].idx;
+	};
+	/** 状態異常の付与抽選 (対象ごとに確率で判定。通常戦闘の applySkillStatusEffects と同じ既定値) */
+	const rollAilments = (targetSide, targetIdx, skill) => {
+		const target = teamFor(targetSide).fighters[targetIdx];
+		if (target.hp <= 0) return;
+		if ((skill.confuseChance || 0) > 0 && random() < skill.confuseChance) {
+			target.confuseTurns = skill.confuseTurns || 2;
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "confuse",
+				moveName: skill.name
+			});
+		}
+		if ((skill.angerChance || 0) > 0 && random() < skill.angerChance) {
+			target.angerTurns = skill.angerTurns || 2;
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "anger",
+				moveName: skill.name
+			});
+		}
+		if ((skill.glareChance || 0) > 0 && random() < skill.glareChance) {
+			target.glareTurns = skill.glareTurns || 1;
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "glare",
+				moveName: skill.name
+			});
+		}
+		if ((skill.poisonChance || 0) > 0 && random() < skill.poisonChance) {
+			target.dotTurns = skill.poisonTurns || 3;
+			target.dotPctPerTurn = skill.poisonPct || .06;
+			target.dotLabel = "どく";
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "poison",
+				moveName: skill.name
+			});
+		}
+		if ((skill.burnChance || 0) > 0 && random() < skill.burnChance) {
+			target.dotTurns = skill.burnTurns || 3;
+			target.dotPctPerTurn = skill.burnPct || .06;
+			target.dotLabel = "やけど";
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "burn",
+				moveName: skill.name
+			});
+		}
+	};
+	/** デバフ系効果 (攻撃力低下・足止め・状態異常) を命中した対象へ付ける */
+	const applyDebuffEffects = (targetSide, targetIdx, skill) => {
+		const target = teamFor(targetSide).fighters[targetIdx];
+		if (skill.atkDebuffMult) {
+			const mergedPvpAtkDown = typeof mergeBuffMultState === "function" ? mergeBuffMultState(target.atkDebuffMult, target.atkDebuffTurns, skill.atkDebuffMult, skill.debuffTurns || 2, "lower") : {
+				mult: skill.atkDebuffMult,
+				turns: skill.debuffTurns || 2
+			};
+			target.atkDebuffMult = mergedPvpAtkDown.mult;
+			target.atkDebuffTurns = mergedPvpAtkDown.turns;
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "atkDown",
+				moveName: skill.name
+			});
+		}
+		if (skill.defDebuffMult) {
+			const mergedPvpDefDown = typeof mergeBuffMultState === "function" ? mergeBuffMultState(target.defDebuffMult, target.defDebuffTurns, skill.defDebuffMult, skill.debuffTurns || 2, "higher") : {
+				mult: skill.defDebuffMult,
+				turns: skill.debuffTurns || 2
+			};
+			target.defDebuffMult = mergedPvpDefDown.mult;
+			target.defDebuffTurns = mergedPvpDefDown.turns;
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "defDown",
+				moveName: skill.name
+			});
+		}
+		if (skill.spdDebuffMult) {
+			const mergedPvpSpdDown = typeof mergeSharedBuffMultState === "function" ? mergeSharedBuffMultState(target.spdBuffMult, target.spdBuffTurns, skill.spdDebuffMult, skill.debuffTurns || 2) : {
+				mult: skill.spdDebuffMult,
+				turns: skill.debuffTurns || 2
+			};
+			target.spdBuffMult = mergedPvpSpdDown.mult;
+			target.spdBuffTurns = mergedPvpSpdDown.turns;
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "spdDown",
+				moveName: skill.name
+			});
+		}
+		if (skill.bindTarget) {
+			target.bound = true;
+			target.boundTurns = Math.max(target.boundTurns || 0, skill.bindTurns || 1);
+			events.push({
+				type: "debuff",
+				side: targetSide,
+				fighterIdx: targetIdx,
+				stat: "bind",
+				moveName: skill.name
+			});
+		}
+		rollAilments(targetSide, targetIdx, skill);
+	};
+	const hasDebuffRiders = (skill) => Boolean(skill.bindTarget || skill.atkDebuffMult || skill.defDebuffMult || skill.spdDebuffMult || skill.confuseChance || skill.angerChance || skill.glareChance || skill.poisonChance || skill.burnChance);
+	/**
+	* 技の実行。敵単体対象の技は、対象が倒れていたら通常戦闘と同じく次の生存者へ流れる
+	* (2026/12/07 仕様合わせ。生存者がいなければ空振りでMPも消費しない)。
+	* 味方対象(回復・蘇生)は対象の保存どおりで、流れない。
+	*/
+	const executeSkill = (side, action, actor, skill) => {
+		const own = teamFor(side);
+		const opp = opposingTeamFor(side);
+		const oppSide = otherSide(side);
+		// 2026/12/11 追加(キャラ強さ調整): 発酵のめぐみは対戦では使えない(MP消費なし)。
+		if (skill.nutritionGain) {
+			events.push({
+				type: "skill",
+				side,
+				fighterIdx: action.fighterIdx,
+				moveName: skill.name,
+				mpCost: 0
+			});
+			events.push({
+				type: "miss",
+				side,
+				fighterIdx: action.fighterIdx,
+				moveName: skill.name
+			});
+			return;
+		}
+		// 2026/12/11 追加(キャラ強さ調整): まねる。同じ陣営で直前に使われたとくぎを
+		// そのまま実行する。MPはまねた技のコスト。もとが無ければMP消費なしで不発。
+		if (skill.mimic) {
+			const rec = lastSkillBySide[side];
+			if (!rec || actor.mp < rec.skill.mpCost) {
+				events.push({
+					type: "skill",
+					side,
+					fighterIdx: action.fighterIdx,
+					moveName: skill.name,
+					mpCost: 0
+				});
+				events.push({
+					type: "miss",
+					side,
+					fighterIdx: action.fighterIdx,
+					moveName: skill.name
+				});
+				return;
+			}
+			const eff = rec.skill;
+			let effTargetIdx = action.targetIdx;
+			if (eff.targetMode === "ally") {
+				const living = own.fighters.map((x, i) => ({
+					x,
+					i
+				})).filter(({ x }) => x.hp > 0).sort((a, b) => a.x.hp / a.x.maxHp - b.x.hp / b.x.maxHp);
+				effTargetIdx = living.length ? living[0].i : action.fighterIdx;
+			} else if (eff.targetMode === "fainted") {
+				const fi = own.fighters.findIndex((x) => x.hp <= 0);
+				effTargetIdx = fi >= 0 ? fi : action.fighterIdx;
+			}
+			events.push({
+				type: "skill",
+				side,
+				fighterIdx: action.fighterIdx,
+				moveName: skill.name,
+				mpCost: 0
+			});
+			executeSkill(side, {
+				fighterIdx: action.fighterIdx,
+				type: "skill",
+				targetIdx: effTargetIdx,
+				skillId: eff.id
+			}, actor, eff);
+			return;
+		}
+		// 2026/12/11 追加(キャラ強さ調整): ため攻撃。ためたターンはMPを消費して構えるだけ、
+		// 次のラウンドにMP再消費なしで発動する(対象はためた時点の控え)。
+		const chargeFire = !!skill.chargeMult && actor.chargingSkillId === skill.id;
+		let enemyTargetIdx = chargeFire ? actor.chargeTargetIdx ?? action.targetIdx : action.targetIdx;
+		if (skill.targetMode === "enemy") {
+			if ((opp.fighters[enemyTargetIdx]?.hp ?? 0) <= 0) {
+				enemyTargetIdx = opp.fighters.findIndex((fighter) => fighter.hp > 0);
+			}
+			if (enemyTargetIdx === -1) return;
+		}
+		if (skill.targetMode === "enemyAll" && !opp.fighters.some((fighter) => fighter.hp > 0)) return;
+		// 2026/12/10 修正: 味方対象(回復・蘇生・バフ)は実行時点で対象が無効ならMPを消費しない。
+		// 別の味方への自動振り替えはしない(通常戦闘と同じ)。技イベントは消費MP 0 で出し、
+		// 対象がいなかった旨は miss イベントで伝える。
+		const allyTargetInvalid = () => {
+			if (skill.targetMode === "ally") {
+				const t = own.fighters[action.targetIdx];
+				return !t || t.hp <= 0;
+			}
+			if (skill.targetMode === "fainted") {
+				const t = own.fighters[action.targetIdx];
+				return !t || t.hp > 0;
+			}
+			if (skill.targetMode === "faintedAll") return !own.fighters.some((fighter) => fighter.hp <= 0);
+			return false;
+		};
+		if (allyTargetInvalid()) {
+			events.push({
+				type: "skill",
+				side,
+				fighterIdx: action.fighterIdx,
+				moveName: skill.name,
+				mpCost: 0
+			});
+			events.push({
+				type: "miss",
+				side,
+				fighterIdx: action.fighterIdx,
+				moveName: skill.name
+			});
+			return;
+		}
+		if (skill.chargeMult && !chargeFire) {
+			actor.mp -= skill.mpCost;
+			actor.chargingSkillId = skill.id;
+			actor.chargeTargetIdx = action.targetIdx;
+			events.push({
+				type: "skill",
+				side,
+				fighterIdx: action.fighterIdx,
+				moveName: skill.name,
+				mpCost: skill.mpCost
+			});
+			events.push({
+				type: "buff",
+				side,
+				fighterIdx: action.fighterIdx,
+				stat: "charge",
+				moveName: skill.name
+			});
+			return;
+		}
+		if (chargeFire) {
+			actor.chargingSkillId = undefined;
+			actor.chargeTargetIdx = undefined;
+		} else {
+			actor.mp -= skill.mpCost;
+		}
+		// まねるの記録(必殺・復活系・ため攻撃・まねる自体・発酵のめぐみは記録しない)
+		if (!skill.mimic && !skill.chargeMult && skill.role !== "revive" && !skill.nutritionGain) {
+			lastSkillBySide[side] = {
+				skill: { ...skill },
+				fighterIdx: action.fighterIdx
+			};
+		}
+		if (skill.role === "attack") {
+			applyDamage(side, action.fighterIdx, oppSide, enemyTargetIdx, skill, undefined, { chargeFire });
+			const target = opp.fighters[enemyTargetIdx];
+			// 2026/12/11 追加(ユーザー決定): 爆発系の技は使用者も反動を受ける。
+			// 使用1回につき1回だけ。自傷では倒れずHP1で残る。乱数を使わないため
+			// 両クライアントで結果が一致する。とげの反撃で倒れた場合は受けない。
+			if (typeof skill.selfDamagePct === "number" && skill.selfDamagePct > 0 && actor.hp > 1) {
+				const selfDmg = Math.min(Math.max(1, Math.round(actor.maxHp * skill.selfDamagePct)), actor.hp - 1);
+				if (selfDmg > 0) {
+					actor.hp = Math.max(1, actor.hp - selfDmg);
+					events.push({
+						type: "damage",
+						side,
+						fighterIdx: action.fighterIdx,
+						targetIdx: action.fighterIdx,
+						targetSide: side,
+						damage: selfDmg,
+						critical: false,
+						affinity: 1,
+						moveName: "ばくはつの反動",
+						actionType: "attack",
+						mpCost: 0
+					});
+				}
+			}
+			// 攻撃技についたデバフ効果は1回の命中抽選でまとめて決まる (通常戦闘と同じ)
+			if (target.hp > 0 && hasDebuffRiders(skill)) {
+				if (random() < (skill.hitRate ?? 1)) applyDebuffEffects(oppSide, enemyTargetIdx, skill);
+				else events.push({
+					type: "miss",
+					side: oppSide,
+					fighterIdx: enemyTargetIdx,
+					moveName: skill.name
+				});
+			}
+			if (skill.cleanseSelf) {
+				own.fighters.forEach((fighter, idx) => {
+					if ((fighter.atkDebuffTurns || 0) > 0 || fighter.bound) {
+						fighter.atkDebuffTurns = 0;
+						fighter.atkDebuffMult = 1;
+						fighter.bound = false;
+						events.push({
+							type: "buff",
+							side,
+							fighterIdx: idx,
+							stat: "cleanse",
+							moveName: skill.name
+						});
+					}
+				});
+			}
+			return;
+		}
+		events.push({
+			type: "skill",
+			side,
+			fighterIdx: action.fighterIdx,
+			moveName: skill.name,
+			mpCost: skill.mpCost
+		});
+		switch (skill.targetMode) {
+			case "enemy": {
+				if (random() < (skill.hitRate ?? 1)) {
+					applyDebuffEffects(oppSide, enemyTargetIdx, skill);
+					if (skill.lifestealPct && actor.hp > 0 && actor.hp < actor.maxHp) {
+						const before = actor.hp;
+						actor.hp = Math.min(actor.maxHp, actor.hp + Math.max(1, Math.round(actor.maxHp * skill.lifestealPct)));
+						if (actor.hp > before) events.push({
+							type: "heal",
+							side,
+							fighterIdx: action.fighterIdx,
+							amount: actor.hp - before,
+							moveName: skill.name
+						});
+					}
+				} else events.push({
+					type: "miss",
+					side: oppSide,
+					fighterIdx: enemyTargetIdx,
+					moveName: skill.name
+				});
+				break;
+			}
+			case "enemyAll": {
+				let hitAny = false;
+				opp.fighters.forEach((target, targetIdx) => {
+					if (target.hp <= 0) return;
+					if (random() < (skill.hitRate ?? 1)) {
+						hitAny = true;
+						applyDebuffEffects(oppSide, targetIdx, skill);
+					} else events.push({
+						type: "miss",
+						side: oppSide,
+						fighterIdx: targetIdx,
+						moveName: skill.name
+					});
+				});
+				if (hitAny && skill.lifestealPct && actor.hp > 0 && actor.hp < actor.maxHp) {
+					const before = actor.hp;
+					actor.hp = Math.min(actor.maxHp, actor.hp + Math.max(1, Math.round(actor.maxHp * skill.lifestealPct)));
+					if (actor.hp > before) events.push({
+						type: "heal",
+						side,
+						fighterIdx: action.fighterIdx,
+						amount: actor.hp - before,
+						moveName: skill.name
+					});
+				}
+				break;
+			}
+			case "ally":
+			case "allyAll": {
+				const targetIdxs = skill.targetMode === "ally" ? [action.targetIdx] : own.fighters.map((_, idx) => idx).filter((idx) => own.fighters[idx].hp > 0);
+				if (skill.healPct) {
+					let healedAny = false;
+					targetIdxs.forEach((targetIdx) => {
+						const target = own.fighters[targetIdx];
+						if (target.hp <= 0) return;
+						healedAny = true;
+						const before = target.hp;
+						target.hp = Math.min(target.maxHp, target.hp + Math.max(1, Math.round(target.maxHp * (skill.healPct || 0))));
+						events.push({
+							type: "heal",
+							side,
+							fighterIdx: targetIdx,
+							amount: target.hp - before,
+							moveName: skill.name
+						});
+					});
+					if (!healedAny) events.push({
+						type: "miss",
+						side,
+						fighterIdx: action.fighterIdx,
+						moveName: skill.name
+					});
+				}
+				const turns = skill.buffTurns || 3;
+				targetIdxs.forEach((targetIdx) => {
+					const target = own.fighters[targetIdx];
+					if (skill.atkBuffMult) {
+						const mergedPvpAtkBuff = typeof mergeBuffMultState === "function" ? mergeBuffMultState(target.atkBuffMult, target.atkBuffTurns, skill.atkBuffMult, turns, "higher") : {
+							mult: skill.atkBuffMult,
+							turns
+						};
+						target.atkBuffMult = mergedPvpAtkBuff.mult;
+						target.atkBuffTurns = mergedPvpAtkBuff.turns;
+						events.push({
+							type: "buff",
+							side,
+							fighterIdx: targetIdx,
+							stat: "atk",
+							moveName: skill.name
+						});
+					}
+					if (skill.defBuffMult) {
+						const mergedPvpDefBuff = typeof mergeSharedBuffMultState === "function" ? mergeSharedBuffMultState(target.defBuffMult, target.defBuffTurns, skill.defBuffMult, turns) : {
+							mult: skill.defBuffMult,
+							turns
+						};
+						target.defBuffMult = mergedPvpDefBuff.mult;
+						target.defBuffTurns = mergedPvpDefBuff.turns;
+						events.push({
+							type: "buff",
+							side,
+							fighterIdx: targetIdx,
+							stat: "def",
+							moveName: skill.name
+						});
+					}
+					if (skill.spdBuffMult) {
+						const mergedPvpSpdBuff = typeof mergeSharedBuffMultState === "function" ? mergeSharedBuffMultState(target.spdBuffMult, target.spdBuffTurns, skill.spdBuffMult, turns) : {
+							mult: skill.spdBuffMult,
+							turns
+						};
+						target.spdBuffMult = mergedPvpSpdBuff.mult;
+						target.spdBuffTurns = mergedPvpSpdBuff.turns;
+						events.push({
+							type: "buff",
+							side,
+							fighterIdx: targetIdx,
+							stat: "spd",
+							moveName: skill.name
+						});
+					}
+					if (skill.critBuffPct) {
+						const mergedPvpCritBuff = typeof mergeBuffMultState === "function" ? mergeBuffMultState(target.critBuffPct, target.critBuffTurns, skill.critBuffPct, turns, "higher") : {
+							mult: skill.critBuffPct,
+							turns
+						};
+						target.critBuffPct = mergedPvpCritBuff.mult;
+						target.critBuffTurns = mergedPvpCritBuff.turns;
+						events.push({
+							type: "buff",
+							side,
+							fighterIdx: targetIdx,
+							stat: "crit",
+							moveName: skill.name
+						});
+					}
+				});
+				// 2026/12/11 追加(キャラ強さ調整): 状態異常解除・MP回復・かばう・反撃の構え
+				if (skill.cleanse) {
+					const cleanseIdxs = skill.cleanse === "all" ? own.fighters.map((_, idx) => idx).filter((idx) => own.fighters[idx].hp > 0) : targetIdxs;
+					cleanseIdxs.forEach((targetIdx) => {
+						const target = own.fighters[targetIdx];
+						if (target.hp <= 0) return;
+						const had = (target.atkDebuffTurns || 0) > 0 || target.bound || (target.boundTurns || 0) > 0 || (target.defDebuffTurns || 0) > 0 || (target.spdBuffTurns || 0) > 0 && (target.spdBuffMult ?? 1) < 1 || (target.confuseTurns || 0) > 0 || (target.angerTurns || 0) > 0 || (target.glareTurns || 0) > 0 || (target.dotTurns || 0) > 0;
+						target.atkDebuffTurns = 0;
+						target.atkDebuffMult = 1;
+						target.bound = false;
+						target.boundTurns = 0;
+						target.defDebuffTurns = 0;
+						target.defDebuffMult = 1;
+						if ((target.spdBuffMult ?? 1) < 1) {
+							target.spdBuffMult = 1;
+							target.spdBuffTurns = 0;
+						}
+						target.confuseTurns = 0;
+						target.angerTurns = 0;
+						target.glareTurns = 0;
+						target.dotTurns = 0;
+						target.dotPctPerTurn = 0;
+						target.dotLabel = undefined;
+						if (had) events.push({
+							type: "buff",
+							side,
+							fighterIdx: targetIdx,
+							stat: "cleanse",
+							moveName: skill.name
+						});
+					});
+				}
+				if (skill.mpRestore) {
+					targetIdxs.forEach((targetIdx) => {
+						const target = own.fighters[targetIdx];
+						if (target.hp <= 0) return;
+						const before = target.mp;
+						target.mp = Math.min(target.maxMp, target.mp + (skill.mpRestore || 0));
+						if (target.mp > before) events.push({
+							type: "buff",
+							side,
+							fighterIdx: targetIdx,
+							stat: "mpRestore",
+							amount: target.mp - before,
+							moveName: skill.name
+						});
+					});
+				}
+				if (skill.coverTurns) {
+					own.fighters.forEach((x, i) => {
+						if (i !== action.fighterIdx) x.coverTurns = 0;
+					});
+					actor.coverTurns = skill.coverTurns;
+					actor.coverMult = skill.coverMult ?? .7;
+					if (skill.selfDefBuffMult) {
+						const m = typeof mergeSharedBuffMultState === "function" ? mergeSharedBuffMultState(actor.defBuffMult, actor.defBuffTurns, skill.selfDefBuffMult, skill.coverTurns) : {
+							mult: skill.selfDefBuffMult,
+							turns: skill.coverTurns
+						};
+						actor.defBuffMult = m.mult;
+						actor.defBuffTurns = m.turns;
+					}
+					events.push({
+						type: "buff",
+						side,
+						fighterIdx: action.fighterIdx,
+						stat: "cover",
+						moveName: skill.name
+					});
+				}
+				if (skill.counterTurns) {
+					actor.counterStanceTurns = skill.counterTurns;
+					actor.counterMult = skill.counterMult ?? .7;
+					if (skill.selfDefBuffMult && !skill.coverTurns) {
+						const m = typeof mergeSharedBuffMultState === "function" ? mergeSharedBuffMultState(actor.defBuffMult, actor.defBuffTurns, skill.selfDefBuffMult, skill.counterTurns) : {
+							mult: skill.selfDefBuffMult,
+							turns: skill.counterTurns
+						};
+						actor.defBuffMult = m.mult;
+						actor.defBuffTurns = m.turns;
+					}
+					events.push({
+						type: "buff",
+						side,
+						fighterIdx: action.fighterIdx,
+						stat: "counter",
+						moveName: skill.name
+					});
+				}
+				break;
+			}
+			case "fainted":
+			case "faintedAll": {
+				const targetIdxs = skill.targetMode === "fainted" ? [action.targetIdx] : own.fighters.map((_, idx) => idx).filter((idx) => own.fighters[idx].hp <= 0);
+				let revivedAny = false;
+				targetIdxs.forEach((targetIdx) => {
+					const target = own.fighters[targetIdx];
+					if (target.hp > 0) return;
+					revivedAny = true;
+					target.hp = Math.max(1, Math.round(target.maxHp * (skill.revivePct || 0)));
+					events.push({
+						type: "revive",
+						side,
+						fighterIdx: targetIdx,
+						amount: target.hp,
+						moveName: skill.name
+					});
+				});
+				if (!revivedAny) events.push({
+					type: "miss",
+					side,
+					fighterIdx: action.fighterIdx,
+					moveName: skill.name
+				});
+				// 復活+回復の技: いちばん傷ついた生存味方1人を回復する
+				if (skill.healPct) {
+					const living = own.fighters.map((x, i) => ({
+						x,
+						i
+					})).filter(({ x }) => x.hp > 0).sort((a, b) => a.x.hp / a.x.maxHp - b.x.hp / b.x.maxHp);
+					const healOne = living[0];
+					if (healOne && healOne.x.hp < healOne.x.maxHp) {
+						const before = healOne.x.hp;
+						healOne.x.hp = Math.min(healOne.x.maxHp, healOne.x.hp + Math.max(1, Math.round(healOne.x.maxHp * (skill.healPct || 0))));
+						events.push({
+							type: "heal",
+							side,
+							fighterIdx: healOne.i,
+							amount: healOne.x.hp - before,
+							moveName: skill.name
+						});
+					}
+				}
+				break;
+			}
+			case "self": {
+				actor.tauntTurns = skill.tauntTurns || 0;
+				if (skill.selfDefBuffMult) {
+					const mergedPvpSelfDef = typeof mergeSharedBuffMultState === "function" ? mergeSharedBuffMultState(actor.defBuffMult, actor.defBuffTurns, skill.selfDefBuffMult, skill.tauntTurns || 0) : {
+						mult: skill.selfDefBuffMult,
+						turns: Math.max(actor.defBuffTurns || 0, skill.tauntTurns || 0)
+					};
+					actor.defBuffMult = mergedPvpSelfDef.mult;
+					actor.defBuffTurns = mergedPvpSelfDef.turns;
+				}
+				events.push({
+					type: "buff",
+					side,
+					fighterIdx: action.fighterIdx,
+					stat: "taunt",
+					moveName: skill.name
+				});
+				if (skill.counterTurns) {
+					actor.counterStanceTurns = skill.counterTurns;
+					actor.counterMult = skill.counterMult ?? .7;
+					events.push({
+						type: "buff",
+						side,
+						fighterIdx: action.fighterIdx,
+						stat: "counter",
+						moveName: skill.name
+					});
+				}
+				break;
+			}
+			default: break;
+		}
+	};
+	for (const { side, action } of actionEntries) {
+		const actor = teamFor(side).fighters[action.fighterIdx];
+		if (actor.hp <= 0) continue;
+		// 足止め: 行動を飛ばす。bindTurns ぶん続く(通常戦闘と同じ)。ため攻撃は中断する。
+		if (actor.bound || (actor.boundTurns || 0) > 0) {
+			if ((actor.boundTurns || 0) > 0) actor.boundTurns = (actor.boundTurns || 0) - 1;
+			actor.bound = (actor.boundTurns || 0) > 0;
+			actor.chargingSkillId = undefined;
+			actor.chargeTargetIdx = undefined;
+			events.push({
+				type: "skip",
+				side,
+				fighterIdx: action.fighterIdx,
+				stat: "bind"
+			});
+			continue;
+		}
+		// にらみ: 行動できない (ターンはラウンド終了時に減る)。ため攻撃は中断する。
+		if ((actor.glareTurns || 0) > 0) {
+			actor.chargingSkillId = undefined;
+			actor.chargeTargetIdx = undefined;
+			events.push({
+				type: "skip",
+				side,
+				fighterIdx: action.fighterIdx,
+				stat: "glare"
+			});
+			continue;
+		}
+		// おこり: 指示できず、ランダムな敵へ通常攻撃する (通常戦闘と同じ)。ため攻撃は中断する。
+		if ((actor.angerTurns || 0) > 0) {
+			actor.chargingSkillId = undefined;
+			actor.chargeTargetIdx = undefined;
+			const living = opposingTeamFor(side).fighters.map((_, idx) => idx).filter((idx) => opposingTeamFor(side).fighters[idx].hp > 0);
+			if (living.length > 0) {
+				const picked = living[Math.floor(random() * living.length)];
+				applyDamage(side, action.fighterIdx, otherSide(side), tauntRedirect(side, picked), null, "anger");
+			}
+			continue;
+		}
+		// こんらん: 50%で味方や自分を攻撃する (通常戦闘と同じ)
+		if ((actor.confuseTurns || 0) > 0 && random() < .5) {
+			actor.chargingSkillId = undefined;
+			actor.chargeTargetIdx = undefined;
+			const living = teamFor(side).fighters.map((_, idx) => idx).filter((idx) => teamFor(side).fighters[idx].hp > 0);
+			const picked = living[Math.floor(random() * living.length)];
+			applyConfusedDamage(side, action.fighterIdx, picked);
+			continue;
+		}
+		// ため攻撃の発動: ため中は提出コマンドによらず、ためた技を発動する
+		if (actor.chargingSkillId) {
+			const chargeSkill = actor.skills.find((candidate) => candidate.id === actor.chargingSkillId);
+			if (chargeSkill) {
+				executeSkill(side, {
+					fighterIdx: action.fighterIdx,
+					type: "skill",
+					targetIdx: actor.chargeTargetIdx ?? action.targetIdx,
+					skillId: chargeSkill.id
+				}, actor, chargeSkill);
+				continue;
+			}
+			actor.chargingSkillId = undefined;
+			actor.chargeTargetIdx = undefined;
+		}
+		if (action.type === "defend") {
+			events.push({
+				type: "defend",
+				side,
+				fighterIdx: action.fighterIdx
+			});
+			continue;
+		}
+		if (action.type === "attack") {
+			// 2026/12/07 仕様合わせ: 対象は行動を選んだ時点で保存済み(targetIdx)。
+			// 実行前に倒れていたら、通常戦闘と同じく空振りにせず次の生存者へ流れる。
+			const opposing = opposingTeamFor(side).fighters;
+			let resolvedTargetIdx = action.targetIdx;
+			if (!opposing[resolvedTargetIdx] || opposing[resolvedTargetIdx].hp <= 0) {
+				resolvedTargetIdx = opposing.findIndex((fighter) => fighter.hp > 0);
+			}
+			if (resolvedTargetIdx === -1) continue;
+			applyDamage(side, action.fighterIdx, otherSide(side), tauntRedirect(side, resolvedTargetIdx), null);
+			continue;
+		}
+		const skill = actor.skills.find((candidate) => candidate.id === action.skillId);
+		executeSkill(side, action, actor, skill);
+	}
+	// ラウンド終了: 毒の継続ダメージ (対戦では味方側の通常戦闘と同じくHP1で止まる)
+	for (const side of ["parent", "child"]) {
+		teamFor(side).fighters.forEach((fighter, idx) => {
+			if ((fighter.dotTurns || 0) > 0 && fighter.hp > 0) {
+				const damage = Math.max(1, Math.round(fighter.maxHp * (fighter.dotPctPerTurn || .06)));
+				fighter.hp = Math.max(1, fighter.hp - damage);
+				events.push({
+					type: "poison",
+					side,
+					fighterIdx: idx,
+					damage,
+					dotLabel: fighter.dotLabel || "どく"
+				});
+			}
+		});
+	}
+	// ラウンド終了: 状態のターン経過 (使ったラウンドも数える。通常戦闘と同じ)
+	const tickDown = (fighter) => {
+		if ((fighter.atkBuffTurns || 0) > 0) {
+			fighter.atkBuffTurns = (fighter.atkBuffTurns || 0) - 1;
+			if (fighter.atkBuffTurns <= 0) fighter.atkBuffMult = 1;
+		}
+		if ((fighter.defBuffTurns || 0) > 0) {
+			fighter.defBuffTurns = (fighter.defBuffTurns || 0) - 1;
+			if (fighter.defBuffTurns <= 0) fighter.defBuffMult = 1;
+		}
+		if ((fighter.spdBuffTurns || 0) > 0) {
+			fighter.spdBuffTurns = (fighter.spdBuffTurns || 0) - 1;
+			if (fighter.spdBuffTurns <= 0) fighter.spdBuffMult = 1;
+		}
+		if ((fighter.critBuffTurns || 0) > 0) {
+			fighter.critBuffTurns = (fighter.critBuffTurns || 0) - 1;
+			if (fighter.critBuffTurns <= 0) fighter.critBuffPct = 0;
+		}
+		if ((fighter.atkDebuffTurns || 0) > 0) {
+			fighter.atkDebuffTurns = (fighter.atkDebuffTurns || 0) - 1;
+			if (fighter.atkDebuffTurns <= 0) fighter.atkDebuffMult = 1;
+		}
+		if ((fighter.tauntTurns || 0) > 0) fighter.tauntTurns = (fighter.tauntTurns || 0) - 1;
+		if ((fighter.confuseTurns || 0) > 0) fighter.confuseTurns = (fighter.confuseTurns || 0) - 1;
+		if ((fighter.angerTurns || 0) > 0) fighter.angerTurns = (fighter.angerTurns || 0) - 1;
+		if ((fighter.glareTurns || 0) > 0) fighter.glareTurns = (fighter.glareTurns || 0) - 1;
+		if ((fighter.dotTurns || 0) > 0) {
+			fighter.dotTurns = (fighter.dotTurns || 0) - 1;
+			if (fighter.dotTurns <= 0) {
+				fighter.dotPctPerTurn = 0;
+				fighter.dotLabel = undefined;
+			}
+		}
+		if ((fighter.defDebuffTurns || 0) > 0) {
+			fighter.defDebuffTurns = (fighter.defDebuffTurns || 0) - 1;
+			if (fighter.defDebuffTurns <= 0) fighter.defDebuffMult = 1;
+		}
+		if ((fighter.counterStanceTurns || 0) > 0) fighter.counterStanceTurns = (fighter.counterStanceTurns || 0) - 1;
+		if ((fighter.coverTurns || 0) > 0) fighter.coverTurns = (fighter.coverTurns || 0) - 1;
+		fighter.counterUsedThisRound = false;
+		if (fighter.hp <= 0) {
+			fighter.chargingSkillId = undefined;
+			fighter.chargeTargetIdx = undefined;
+		}
+		fighter.defending = false;
+	};
+	parent.fighters.forEach(tickDown);
+	child.fighters.forEach(tickDown);
+	const parentLost = parent.fighters.every((fighter) => fighter.hp <= 0);
+	const childLost = child.fighters.every((fighter) => fighter.hp <= 0);
+	let winner = parentLost && childLost ? "draw" : parentLost ? "child" : childLost ? "parent" : undefined;
+	let roundLimit = false;
+	if (!winner && state.round >= PVP_MAX_ROUNDS) {
+		// ラウンド上限の決着ルール: 残HP割合 (hp/maxHp) の合計が高い側の勝ち、同点は引き分け。
+		// 回復・蘇生で試合が長引いても、この判定で必ず決着する。
+		roundLimit = true;
+		const ratioSum = (team) => team.fighters.reduce((sum, fighter) => sum + (fighter.maxHp > 0 ? Math.max(0, fighter.hp) / fighter.maxHp : 0), 0);
+		const parentRatio = ratioSum(parent);
+		const childRatio = ratioSum(child);
+		winner = Math.abs(parentRatio - childRatio) < 1e-9 ? "draw" : parentRatio > childRatio ? "parent" : "child";
+	}
+	if (winner) events.push({
+		type: "result",
+		side: "parent",
+		fighterIdx: -1,
+		winner,
+		...roundLimit ? { roundLimit: true } : {}
+	});
+	return {
+		state: {
+			parent,
+			child,
+			round: state.round + 1,
+			lastSkillBySide,
+			...winner ? { winner } : {}
+		},
+		events
+	};
+}

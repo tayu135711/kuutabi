@@ -1,0 +1,5252 @@
+/* ---------------------------------------------------------
+島のリサイズ対応
+--------------------------------------------------------- */
+/** 島カメラの基準FOV(横画面ではこの値のまま。縦画面の補正は gfxPortraitFov) */
+const ISLAND_CAMERA_BASE_FOV = 45;
+function resizeIslandCanvas() {
+	const w = islandCanvas.clientWidth || 400;
+	const h = islandCanvas.clientHeight || 400;
+	islandRenderer.setSize(w, h, false);
+	if (typeof islandComposer !== "undefined") islandComposer.setSize(w, h);
+	islandCamera.aspect = w / h;
+	// 2026/12/05 追加(実機報告): 縦画面ではFOV45固定だと水平視野が狭く、設定の
+	// 「カメラの距離」を変えても寄って見えた。縦画面だけFOVを広げる。
+	// 食事・料理の寄り演出は followIslandCamera が毎フレーム画角を設定し直し、
+	// 終了時も開始時の画角へ復元するので、ここで上書きしても演出は保たれる。
+	if (typeof window.getPortraitFov === "function") {
+		islandCamera.fov = window.getPortraitFov(ISLAND_CAMERA_BASE_FOV, islandCamera.aspect);
+	}
+	islandCamera.updateProjectionMatrix();
+}
+// 2026/07/30 追加: 「全画面にしてほしい」との指摘への対応。
+// window の resize イベントだけに頼っていると、ウィンドウ自体は動かさずに
+// レイアウトだけが変わるケース(フォント読み込み後の再計算やDPI/ズームの違いなど)で
+// キャンバスのサイズが正しく再計算されないことがあったため、コンテナの実サイズを
+// 直接監視するResizeObserverで確実に追従させる。
+if (typeof ResizeObserver !== "undefined") {
+	const islandCanvasWrapEl = document.getElementById("island-canvas-wrap");
+	if (islandCanvasWrapEl) {
+		new ResizeObserver(() => resizeIslandCanvas()).observe(islandCanvasWrapEl);
+	}
+}
+// 噴水・建物との簡易当たり判定 (2026/07/25 追加。円形の障害物として扱う)
+const islandObstacles = [
+	{
+		x: -6.5,
+		z: -2.6,
+		r: 1.15
+	},
+	{
+		x: 6.5,
+		z: -2.6,
+		r: 1.15
+	},
+	{
+		x: TAKEO_POS.x,
+		z: TAKEO_POS.z,
+		r: .6
+	},
+	{
+		x: MUKIMUKI_POS.x,
+		z: MUKIMUKI_POS.z,
+		r: .6
+	},
+	{
+		x: PORT_POS.x,
+		z: PORT_POS.z,
+		r: 1.3
+	},
+	{
+		x: 0,
+		z: -6.6,
+		r: 1.05
+	}
+];
+const islandDynamicObstacles = [];
+window.registerIslandDynamicObstacle = (key, x, z, r) => {
+	const existing = islandDynamicObstacles.find((o) => o.key === key);
+	if (existing) {
+		existing.x = x;
+		existing.z = z;
+		existing.r = r;
+	} else islandDynamicObstacles.push({
+		key,
+		x,
+		z,
+		r
+	});
+};
+window.unregisterIslandDynamicObstacle = (key) => {
+	const index = islandDynamicObstacles.findIndex((o) => o.key === key);
+	if (index >= 0) islandDynamicObstacles.splice(index, 1);
+};
+const movableDecorationTargets = typeof window.getIslandMovableDecorationTargets === "function" ? window.getIslandMovableDecorationTargets() : [];
+movableDecorationTargets.forEach((target) => {
+	const key = target.id === "fountain" ? "island-fountain" : `island-decoration:${target.id}`;
+	if (!target.id.startsWith("boundary-rock-")) {
+		window.registerIslandDynamicObstacle(key, target.x, target.z, target.radius);
+	}
+});
+// 2026/12/11 追加: 島の歩ける面の高さ。感謝の広場の台座と桟橋の板の上では
+// 足元をその高さに合わせ、段差が大きすぎる場所は歩いて越えられないようにする
+// (主人公の y が常に 0 だと、板や台座に体がめり込んで見えるため)。
+// みはらし台のスロープ対応は、みはらし台の撤去(2026/12/11)で役目を終えた。
+const ISLAND_STEP_LIMIT = .35;
+// 感謝の広場(フェーズC、中心 (0, 12.6)・台座の上面 y=0.12・半径1.6)
+const ISLAND_PLAZA_CENTER = {
+	x: 0,
+	z: 12.6
+};
+let islandPlazaBuilt = false;
+window.markIslandPlazaBuilt = () => {
+	islandPlazaBuilt = true;
+};
+function getIslandGroundHeightAt(x, z) {
+	let height = 0;
+	// 桟橋の板の上面(釣り桟橋 y=0.07 / 港の桟橋 y=0.06)
+	if (typeof isOnFishingDock === "function" && isOnFishingDock(x, z)) height = Math.max(height, .07);
+	if (typeof isOnPortDock === "function" && isOnPortDock(x, z)) height = Math.max(height, .06);
+	if (islandPlazaBuilt && Math.hypot(x - ISLAND_PLAZA_CENTER.x, z - ISLAND_PLAZA_CENTER.z) <= 1.6) {
+		height = Math.max(height, .12);
+	}
+	return height;
+}
+// from の高さから to へ歩いて移れるか(上りも下りも段差の上限まで)
+function canIslandStepTo(fromHeight, toX, toZ) {
+	const toHeight = getIslandGroundHeightAt(toX, toZ);
+	if (toHeight - fromHeight > ISLAND_STEP_LIMIT) return false;
+	if (fromHeight - toHeight > ISLAND_STEP_LIMIT) return false;
+	return true;
+}
+window.getIslandGroundHeightAt = getIslandGroundHeightAt;
+window.canIslandStepTo = canIslandStepTo;
+function collidesWithIslandObstacles(x, z, margin = .42, fromX, fromZ) {
+	// 2026/12/09 追加(詰み防止): すでに障害物の内側にいる(出現・飾りの移動などで
+	// 入ってしまった)ときは、めり込みが深くならない動きだけは許す。村の壁
+	// (collidesWithWalls)やフィールドの丸型障害物(checkCollision)と同じ脱出救済。
+	// from を渡さない呼び出し(配置可否の確認など)は従来どおり厳密に判定する。
+	const hits = (ox, oz, or) => {
+		const depth = or + margin - Math.hypot(x - ox, z - oz);
+		if (depth <= 0) return false;
+		if (typeof fromX === "number" && typeof fromZ === "number") {
+			const fromDepth = or + margin - Math.hypot(fromX - ox, fromZ - oz);
+			if (fromDepth > 0 && depth <= fromDepth + 1e-6) return false;
+		}
+		return true;
+	};
+	const hitsStatic = islandObstacles.some((o) => {
+		// 港の円形コリジョンは桟橋の上にもかかっていたため、見た目では通れる
+		// 桟橋の入口〜船の手前で止まることがあった。桟橋レーン上では港の
+		// オブジェクト衝突だけを無効にし、海へ出られる範囲は既存の桟橋判定に任せる。
+		if (o.x === PORT_POS.x && o.z === PORT_POS.z && isOnPortDock(x, z)) return false;
+		// 2026/08/17 修正(重要バグ): タケオの当たり判定はislandObstaclesに最初の1回だけ
+		// 固定で入っており、takeoNPC.visible = false で姿を消した後も円形コリジョンだけが
+		// 残り続けて、いない場所にぶつかり続けていた。見た目(visible)と連動させ、
+		// タケオが不在の間はこの障害物を無効にする。
+		if (o.x === TAKEO_POS.x && o.z === TAKEO_POS.z && !takeoNPC.visible) return false;
+		return hits(o.x, o.z, o.r);
+	});
+	if (hitsStatic) return true;
+	return islandDynamicObstacles.some((o) => hits(o.x, o.z, o.r));
+}
+/**
+* 島の出現地点(0, 3.6)へプレイヤーを置く。動かせる飾り(噴水など)が
+* 出現地点の上に置かれた旧セーブでも詰まらないよう、重なっていたら
+* 近くの空いた場所へずらす(2026/12/09 追加)。
+*/
+function placeIslandPlayerAtSpawn() {
+	islandPlayer.position.set(0, 0, 3.6);
+	if (!collidesWithIslandObstacles(0, 3.6)) return;
+	const islandRadius = typeof getCurrentIslandRadius === "function" ? getCurrentIslandRadius() : 12;
+	for (let ring = .6; ring <= 4.8; ring += .6) {
+		for (let i = 0; i < 16; i++) {
+			const a = i / 16 * Math.PI * 2;
+			const x = Math.cos(a) * ring, z = 3.6 + Math.sin(a) * ring;
+			if (Math.hypot(x, z) > islandRadius - .5) continue;
+			if (!collidesWithIslandObstacles(x, z)) {
+				islandPlayer.position.set(x, 0, z);
+				return;
+			}
+		}
+	}
+}
+/* ---------------------------------------------------------
+島プレイヤー移動 (毎フレーム)
+--------------------------------------------------------- */
+// 2026/08/02 追加: 漂着オープニング演出中は、通常の移動入力・カメラ追従を止めて
+// カットシーン側(playArrivalCutscene)がカメラ・トレーナーの姿勢を専有できるようにする
+let openingCutscenePlaying = false;
+/**
+* 島マップ上の各種モーダル/メニュー(もちもの・ずかん・パーティ・ガチャ・新規図鑑登録・
+* プルダウンメニュー・食事確認)のどれかが開いているかどうか。
+* (2026/08/11 追加: これまでどのメニューも判定しておらず、例えば「もちもの」画面を
+*  開いたままでもプレイヤーが裏で動けてしまい、港や釣り場の確認ダイアログが
+*  開いているメニューの上に無関係に飛び出してきて邪魔になっていたバグを修正)
+*/
+function isIslandMenuOpen() {
+	const flexOpen = (id) => document.getElementById(id)?.style.display === "flex";
+	return isAnyModalOpen() || typeof isAnyOverlayVisible === "function" && isAnyOverlayVisible() || flexOpen("party-modal") || flexOpen("dex-modal") || flexOpen("dex-new-registration") || flexOpen("inventory-modal") || flexOpen("todo-modal") || flexOpen("fish-catch-modal") || document.getElementById("fishing-ring-modal")?.style.display === "block" || !!document.getElementById("island-menu-dropdown-panel")?.classList.contains("open") || typeof eatConfirmOpen !== "undefined" && eatConfirmOpen || flexOpen("evolution-modal") || flexOpen("fusion-reveal-modal") || flexOpen("help-modal") || !!document.getElementById("audio-settings-modal")?.classList.contains("show") || flexOpen("shop-quiz-modal") || flexOpen("shrine-quiz-modal") || flexOpen("shrine-result-modal") || flexOpen("dex-viewer-modal") || typeof decorationPreviewActive !== "undefined" && decorationPreviewActive || typeof confirmDialogOpen !== "undefined" && confirmDialogOpen || typeof dialogueOpen !== "undefined" && dialogueOpen || typeof decorationPickerOpen !== "undefined" && decorationPickerOpen || typeof fishingStartConfirmOpen !== "undefined" && fishingStartConfirmOpen || document.getElementById("stage-select-screen")?.style.display === "block" || document.getElementById("ex-stage-select-screen")?.style.display === "block" || document.getElementById("shop-screen")?.style.display === "block" || document.getElementById("diamond-shop-screen")?.style.display === "block" || document.getElementById("fusion-shop-screen")?.style.display === "block" || flexOpen("login-bonus-modal") || flexOpen("ally-draw-modal");
+}
+let lastIslandFootstepAt = 0;
+let smoothIslandMoveX = 0;
+let smoothIslandMoveZ = 0;
+let islandPlayerEatAnimation = null;
+let islandPlayerCookingAnimation = null;
+let islandHealAnimation = null;
+let islandClearCelebration = null;
+let clearCelebrationWaitTimer = null;
+/** CLEAR!! 一幕かステージクリア結果が画面を占有しているか。帰還直後の案内会話はこれが終わるまで待つ。 */
+function isStageClearPresentationOpen() {
+	if (typeof document === "undefined") return !!islandClearCelebration;
+	const resultModal = document.getElementById("stage-clear-modal");
+	const celebration = document.getElementById("stage-clear-celebration");
+	return !!islandClearCelebration || !!resultModal && resultModal.style.display === "flex" || !!celebration && celebration.classList.contains("show");
+}
+function measureCelebrationModelHeight(model) {
+	try {
+		const box = new THREE.Box3().setFromObject(model);
+		const h = box.max.y - box.min.y;
+		return Number.isFinite(h) && h > .1 ? h : 1.05;
+	} catch (e) {
+		return 1.05;
+	}
+}
+/**
+* 帰還直後に呼ばれる入口。会話・ログインボーナス・メニュー等が開いている間は
+* 少し待ってから始め、それらが閉じない/島を離れた場合は一幕を諦める
+* (クリア自体は保存済みなので、諦めても進行には影響しない)。
+*/
+function playStageClearCelebrationIfPending() {
+	if (!window.pendingStageClearCelebration) return;
+	if (clearCelebrationWaitTimer != null) return;
+	const waitStartedAt = performance.now();
+	const tryStart = () => {
+		clearCelebrationWaitTimer = null;
+		const payload = window.pendingStageClearCelebration;
+		if (!payload) return;
+		const islandEl = document.getElementById("island-overlay");
+		if (!islandEl || islandEl.style.display === "none") {
+			window.pendingStageClearCelebration = null;
+			if (typeof window !== "undefined" && typeof window.discardStageRunLedger === "function") window.discardStageRunLedger();
+			return;
+		}
+		const loginBonus = typeof document !== "undefined" ? document.getElementById("login-bonus-modal") : null;
+		const blocked = typeof dialogueOpen !== "undefined" && dialogueOpen || !!loginBonus && loginBonus.style.display === "flex" || isIslandMenuOpen() || !!islandClearCelebration || !!islandPlayerEatAnimation || !!islandPlayerCookingAnimation || !!islandHealAnimation;
+		if (blocked) {
+			// ログインボーナスや装備ガイドを読み終わるまで待てるよう、猶予は長めに取る
+			if (performance.now() - waitStartedAt < 45e3) {
+				clearCelebrationWaitTimer = window.setTimeout(tryStart, 300);
+			} else {
+				window.pendingStageClearCelebration = null;
+				if (typeof window !== "undefined" && typeof window.discardStageRunLedger === "function") window.discardStageRunLedger();
+			}
+			return;
+		}
+		// 消費は開始前に確定させる (二重再生防止)
+		window.pendingStageClearCelebration = null;
+		playStageClearCelebration(payload);
+	};
+	clearCelebrationWaitTimer = window.setTimeout(tryStart, 700);
+}
+window.playStageClearCelebrationIfPending = playStageClearCelebrationIfPending;
+function playStageClearCelebration(payload) {
+	const hero = window.islandPlayer;
+	const scene = window.islandScene;
+	if (!hero || !scene || typeof window.computeVictoryPose !== "function") {
+		showStageClearCelebrationResult(payload);
+		return;
+	}
+	const entries = [{
+		model: hero,
+		index: 0,
+		height: measureCelebrationModelHeight(hero),
+		isHero: true,
+		baseRotationY: hero.rotation.y,
+		basePosY: hero.position.y,
+		prevBlockyMixerPaused: hero.userData ? hero.userData.blockyMixerPaused : undefined
+	}];
+	if (hero.userData) hero.userData.blockyMixerPaused = true;
+	const fighters = typeof window.getAllFighters === "function" ? window.getAllFighters() || [] : [];
+	let slot = 0;
+	for (const f of fighters) {
+		if (!f || f.isTrainer) continue;
+		const tr = f.typeRef;
+		if (!tr) continue;
+		let model = null;
+		try {
+			if (f.evolved && typeof tr.evolvedBuild === "function") model = tr.evolvedBuild({ ally: true });
+			else if (typeof tr.build === "function") model = tr.build({
+				ally: true,
+				hatless: !!(f.equips && f.equips["頭"])
+			});
+		} catch (e) {
+			model = null;
+		}
+		if (!model) continue;
+		if (typeof window.enhanceCharacterModel === "function") {
+			try {
+				window.enhanceCharacterModel(model, {
+					outlineColor: 2565191,
+					accentColor: 0xfff2cf
+				});
+			} catch (e) {}
+		}
+		if (typeof attachEquipmentVisuals === "function") {
+			try {
+				attachEquipmentVisuals(model, f);
+			} catch (e) {}
+		}
+		const s = typeof window.companionScaleFor === "function" ? window.companionScaleFor(model, "island") : .48;
+		model.scale.set(s, s, s);
+		slot++;
+		const side = slot % 2 === 1 ? -1 : 1;
+		const rank = Math.ceil(slot / 2);
+		model.position.set(hero.position.x + side * (.95 + (rank - 1) * .85), 0, hero.position.z + .3 - (rank - 1) * .5);
+		model.rotation.y = Math.PI;
+		scene.add(model);
+		entries.push({
+			model,
+			index: slot,
+			height: measureCelebrationModelHeight(model),
+			isHero: false,
+			baseRotationY: Math.PI,
+			basePosY: 0,
+			prevBlockyMixerPaused: undefined
+		});
+		if (typeof window.setCharacterEmotion === "function") window.setCharacterEmotion(model, "happy", 2800);
+	}
+	if (typeof window.setCharacterEmotion === "function") window.setCharacterEmotion(hero, "happy", 2800);
+	islandClearCelebration = {
+		startedAt: performance.now(),
+		entries,
+		payload,
+		finished: false
+	};
+	const overlay = document.getElementById("stage-clear-celebration");
+	const stageEl = document.getElementById("stage-clear-celebration-stage");
+	if (stageEl) stageEl.textContent = payload.stageName ? `${payload.stageName} クリア！` : "ステージクリア！";
+	if (overlay) {
+		overlay.classList.remove("show");
+		void overlay.offsetWidth;
+		overlay.classList.add("show");
+	}
+	if (typeof window.SFX !== "undefined" && typeof window.SFX.stageClearFanfare === "function") window.SFX.stageClearFanfare();
+	window.addEventListener("pointerdown", skipStageClearCelebration);
+	window.addEventListener("keydown", skipStageClearCelebrationKey);
+}
+function updateStageClearCelebration(now) {
+	const state = islandClearCelebration;
+	if (!state) return;
+	const stagger = typeof window.VICTORY_POSE_STAGGER_MS === "number" ? window.VICTORY_POSE_STAGGER_MS : 90;
+	const poseMs = typeof window.VICTORY_POSE_MS === "number" ? window.VICTORY_POSE_MS : 1500;
+	const total = poseMs + stagger * Math.max(0, state.entries.length - 1) + 650;
+	const elapsed = now - state.startedAt;
+	for (const entry of state.entries) {
+		const model = entry.model;
+		if (typeof window.updateCharacterPresentation === "function") window.updateCharacterPresentation(model, now);
+		const t = Math.max(0, elapsed - entry.index * stagger);
+		const pose = window.computeVictoryPose(t, entry.index);
+		model.rotation.y = pose.rotY;
+		model.position.y = entry.basePosY + pose.y * (entry.height / 1.69);
+		const ud = model.userData;
+		if (ud && ud.armL && ud.armR) {
+			ud.armL.rotation.x = -2.9 * pose.arm;
+			ud.armR.rotation.x = -2.9 * pose.arm;
+			ud.armL.rotation.z = -pose.spread;
+			ud.armR.rotation.z = pose.spread;
+		}
+	}
+	if (elapsed >= total) finishStageClearCelebration();
+}
+function finishStageClearCelebration() {
+	const state = islandClearCelebration;
+	if (!state || state.finished) return;
+	state.finished = true;
+	islandClearCelebration = null;
+	window.removeEventListener("pointerdown", skipStageClearCelebration);
+	window.removeEventListener("keydown", skipStageClearCelebrationKey);
+	const overlay = document.getElementById("stage-clear-celebration");
+	if (overlay) overlay.classList.remove("show");
+	const scene = window.islandScene;
+	for (const entry of state.entries) {
+		const model = entry.model;
+		const ud = model.userData;
+		if (ud && ud.armL && ud.armR) {
+			ud.armL.rotation.set(0, 0, 0);
+			ud.armR.rotation.set(0, 0, 0);
+		}
+		model.position.y = entry.basePosY;
+		if (entry.isHero) {
+			model.rotation.y = entry.baseRotationY;
+			if (ud) ud.blockyMixerPaused = entry.prevBlockyMixerPaused;
+		} else {
+			if (scene) scene.remove(model);
+			if (typeof window.disposeModel === "function") window.disposeModel(model);
+		}
+	}
+	showStageClearCelebrationResult(state.payload);
+}
+function showStageClearCelebrationResult(payload) {
+	// 2026/12/11 変更(獲得台帳): 結果表示の時点で台帳を閉じ、入場中の獲得を全部出す。
+	// ボスの宝箱や捕獲の合流はこの時点までに済んでいるため、ここで集計するのが正確。
+	let loot = payload.loot || [];
+	if (typeof window !== "undefined" && typeof window.finishStageRunLedger === "function" && typeof window !== "undefined" && typeof window.isStageRunLedgerActive === "function" && window.isStageRunLedgerActive()) {
+		loot = window.finishStageRunLedger();
+	}
+	if (typeof window.showStageClearResultModal === "function") {
+		window.showStageClearResultModal(loot, payload.stageName || "", undefined, "とじる");
+	}
+}
+function skipStageClearCelebration() {
+	// 開始直後の誤タップ (帰還操作の残りなど) で即終了しないよう少しだけ猶予を置く
+	if (islandClearCelebration && performance.now() - islandClearCelebration.startedAt > 400) finishStageClearCelebration();
+}
+function skipStageClearCelebrationKey(e) {
+	if (!islandClearCelebration) return;
+	if (performance.now() - islandClearCelebration.startedAt <= 400) return;
+	if (e.key === "Enter" || e.key === " " || e.key === "Escape" || e.key === "z" || e.key === "Z") finishStageClearCelebration();
+}
+function createIslandMealFood() {
+	const food = new THREE.Group();
+	food.userData.isMealFood = true;
+	const rice = new THREE.Mesh(new THREE.SphereGeometry(.16, 16, 12), new THREE.MeshStandardMaterial({
+		color: 0xfff3d4,
+		roughness: .82
+	}));
+	rice.scale.set(.82, 1, .68);
+	rice.castShadow = true;
+	food.add(rice);
+	const nori = new THREE.Mesh(new THREE.BoxGeometry(.19, .095, .025), new THREE.MeshStandardMaterial({
+		color: 2313530,
+		roughness: .9
+	}));
+	nori.position.set(0, -.105, .01);
+	food.add(nori);
+	const filling = new THREE.Mesh(new THREE.SphereGeometry(.045, 10, 8), new THREE.MeshStandardMaterial({
+		color: 0xe87555,
+		roughness: .75
+	}));
+	filling.position.set(.015, .015, .09);
+	food.add(filling);
+	return food;
+}
+function createIslandCookingPot() {
+	const pot = new THREE.Group();
+	pot.userData.isMealCookingProp = true;
+	const bowl = new THREE.Mesh(new THREE.SphereGeometry(.35, 18, 12, 0, Math.PI * 2, 0, Math.PI * .62), new THREE.MeshStandardMaterial({
+		color: 0xc76c43,
+		roughness: .55,
+		metalness: .12
+	}));
+	bowl.rotation.x = Math.PI;
+	bowl.position.y = .12;
+	bowl.castShadow = true;
+	pot.add(bowl);
+	const rim = new THREE.Mesh(new THREE.TorusGeometry(.31, .035, 8, 24), new THREE.MeshStandardMaterial({
+		color: 0xf3bd74,
+		roughness: .42,
+		metalness: .22
+	}));
+	rim.rotation.x = Math.PI / 2;
+	rim.position.y = .18;
+	pot.add(rim);
+	const soup = new THREE.Mesh(new THREE.CircleGeometry(.27, 20), new THREE.MeshStandardMaterial({
+		color: 0xf3c96c,
+		roughness: .35,
+		transparent: true,
+		opacity: .94
+	}));
+	soup.rotation.x = -Math.PI / 2;
+	soup.position.y = .19;
+	pot.add(soup);
+	const handles = new THREE.Mesh(new THREE.TorusGeometry(.33, .035, 6, 12, Math.PI), new THREE.MeshStandardMaterial({
+		color: 8210739,
+		roughness: .64
+	}));
+	handles.rotation.z = Math.PI / 2;
+	handles.position.y = .11;
+	pot.add(handles);
+	return pot;
+}
+function createIslandCookingSpoon() {
+	const spoon = new THREE.Group();
+	spoon.userData.isMealCookingProp = true;
+	const handle = new THREE.Mesh(new THREE.CylinderGeometry(.018, .026, .48, 8), new THREE.MeshStandardMaterial({
+		color: 0xe7c58a,
+		roughness: .55
+	}));
+	handle.position.y = -.2;
+	spoon.add(handle);
+	const head = new THREE.Mesh(new THREE.SphereGeometry(.085, 10, 8), new THREE.MeshStandardMaterial({
+		color: 0xf4dbac,
+		roughness: .48
+	}));
+	head.scale.set(.72, .42, 1);
+	head.position.y = .06;
+	spoon.add(head);
+	return spoon;
+}
+/**
+* コック帽 (2026/12/03 追加・料理B)。料理中だけ主人公がかぶる白いトック。
+* headGroup の子にする。頭の上(帽子・リボンのさらに上)にのせる高さにしてあり、
+* 主人公の見た目(ショート/キャップ/リボン)どれでも上からかぶれる。
+*/
+function createIslandChefHat() {
+	const hat = new THREE.Group();
+	hat.userData.isMealCookingProp = true;
+	const white = new THREE.MeshStandardMaterial({
+		color: 0xfffdf4,
+		roughness: .85
+	});
+	// バンド(頭に巻く部分)
+	const band = new THREE.Mesh(new THREE.CylinderGeometry(.3, .32, .16, 16), white);
+	band.position.y = .72;
+	band.castShadow = true;
+	hat.add(band);
+	// ふくらんだ上の部分(トックの「もこもこ」)
+	const puff = new THREE.Mesh(new THREE.SphereGeometry(.3, 16, 12), white);
+	puff.scale.set(1, .85, 1);
+	puff.position.y = .88;
+	puff.castShadow = true;
+	hat.add(puff);
+	// てっぺんのしぼり
+	const top = new THREE.Mesh(new THREE.SphereGeometry(.1, 10, 8), white);
+	top.position.y = 1.1;
+	hat.add(top);
+	return hat;
+}
+/**
+* エプロン (2026/12/03 追加・料理B)。料理中だけ主人公の体の前につける白いエプロン。
+* プレイヤーグループの子にする(体の前・+z側)。ポケット付き。
+*/
+function createIslandChefApron() {
+	const apron = new THREE.Group();
+	apron.userData.isMealCookingProp = true;
+	const white = new THREE.MeshStandardMaterial({
+		color: 0xfffdf4,
+		roughness: .85
+	});
+	const cloth = new THREE.Mesh(new THREE.BoxGeometry(.6, .58, .045), white);
+	cloth.position.set(0, .74, .27);
+	cloth.castShadow = true;
+	apron.add(cloth);
+	// ポケット
+	const pocket = new THREE.Mesh(new THREE.BoxGeometry(.22, .15, .02), new THREE.MeshStandardMaterial({
+		color: 0xf3e3c2,
+		roughness: .85
+	}));
+	pocket.position.set(0, .6, .3);
+	apron.add(pocket);
+	// 首ひも(左右2本)
+	const strapMat = new THREE.MeshStandardMaterial({
+		color: 0xd8c49a,
+		roughness: .9
+	});
+	[-1, 1].forEach((side) => {
+		const strap = new THREE.Mesh(new THREE.BoxGeometry(.05, .3, .02), strapMat);
+		strap.position.set(side * .2, 1.1, .24);
+		strap.rotation.z = side * -.25;
+		apron.add(strap);
+	});
+	return apron;
+}
+function restoreIslandPlayerCookingAnimation() {
+	const animation = islandPlayerCookingAnimation;
+	if (!animation) return;
+	const userData = animation.player.userData;
+	userData.armL.position.set(...animation.leftPosition);
+	userData.armL.rotation.set(...animation.leftRotation);
+	userData.armR.position.set(...animation.rightPosition);
+	userData.armR.rotation.set(...animation.rightRotation);
+	userData.headGroup.rotation.set(...animation.headRotation);
+	animation.player.rotation.set(...animation.playerRotation);
+	if (userData.openEyes) userData.openEyes.visible = animation.eyes.open;
+	if (userData.blinkEyes) userData.blinkEyes.visible = animation.eyes.blink;
+	[animation.pot, animation.spoon].forEach((prop) => {
+		animation.player.remove(prop);
+		prop.traverse((object) => {
+			if (object.geometry) object.geometry.dispose();
+			if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach((material) => material.dispose());
+		});
+	});
+	// 2026/12/03 追加: コック帽(頭)とエプロン(体)も外して片付ける
+	if (animation.chefHat && userData.headGroup) {
+		userData.headGroup.remove(animation.chefHat);
+		animation.chefHat.traverse((object) => {
+			if (object.geometry) object.geometry.dispose();
+			if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach((material) => material.dispose());
+		});
+	}
+	if (animation.chefApron) {
+		animation.player.remove(animation.chefApron);
+		animation.chefApron.traverse((object) => {
+			if (object.geometry) object.geometry.dispose();
+			if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach((material) => material.dispose());
+		});
+	}
+	islandCamera.fov = animation.cameraFov;
+	islandCamera.updateProjectionMatrix();
+	islandPlayerCookingAnimation = null;
+}
+function playIslandPlayerCookingAnimation() {
+	const player = window.islandPlayer;
+	const userData = player?.userData;
+	if (!player || !userData?.armL || !userData?.armR || !userData?.headGroup) return false;
+	if (islandPlayerEatAnimation) updateIslandPlayerEatingAnimation(performance.now(), true);
+	restoreIslandPlayerCookingAnimation();
+	const pot = createIslandCookingPot();
+	const spoon = createIslandCookingSpoon();
+	pot.position.set(0, .02, .72);
+	spoon.position.set(.38, .98, .47);
+	player.add(pot, spoon);
+	// 2026/12/03 追加(料理B): 料理中はコック帽＋エプロン姿になる(さっさ！と作る感じ)。
+	const chefHat = createIslandChefHat();
+	const chefApron = createIslandChefApron();
+	if (userData.headGroup) userData.headGroup.add(chefHat);
+	player.add(chefApron);
+	islandPlayerCookingAnimation = {
+		player,
+		startedAt: performance.now(),
+		leftPosition: [
+			userData.armL.position.x,
+			userData.armL.position.y,
+			userData.armL.position.z
+		],
+		leftRotation: [
+			userData.armL.rotation.x,
+			userData.armL.rotation.y,
+			userData.armL.rotation.z
+		],
+		rightPosition: [
+			userData.armR.position.x,
+			userData.armR.position.y,
+			userData.armR.position.z
+		],
+		rightRotation: [
+			userData.armR.rotation.x,
+			userData.armR.rotation.y,
+			userData.armR.rotation.z
+		],
+		headRotation: [
+			userData.headGroup.rotation.x,
+			userData.headGroup.rotation.y,
+			userData.headGroup.rotation.z
+		],
+		playerRotation: [
+			player.rotation.x,
+			player.rotation.y,
+			player.rotation.z
+		],
+		cameraFov: islandCamera.fov,
+		pot,
+		spoon,
+		chefHat,
+		chefApron,
+		eyes: {
+			open: !!userData.openEyes?.visible,
+			blink: !!userData.blinkEyes?.visible
+		}
+	};
+	player.rotation.y = 0;
+	return true;
+}
+function updateIslandPlayerCookingAnimation(now) {
+	const animation = islandPlayerCookingAnimation;
+	if (!animation) return;
+	const elapsed = now - animation.startedAt;
+	const duration = 3800;
+	if (elapsed >= duration) {
+		restoreIslandPlayerCookingAnimation();
+		return;
+	}
+	const smooth = (t) => {
+		const clamped = Math.max(0, Math.min(1, t));
+		return clamped * clamped * (3 - 2 * clamped);
+	};
+	const mix = (from, to, t) => from + (to - from) * smooth(t);
+	const userData = animation.player.userData;
+	const stirring = elapsed >= 650 && elapsed < 2350;
+	const finish = elapsed >= 2350;
+	const reducedMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+	const motionScale = reducedMotion ? .25 : 1;
+	const stir = stirring ? Math.sin((elapsed - 450) / 95) * .09 * motionScale : 0;
+	const reach = elapsed < 500 ? smooth(elapsed / 500) : finish ? 1 - smooth((elapsed - 3200) / 600) : 1;
+	const celebrate = finish ? Math.sin(Math.PI * smooth((elapsed - 2350) / 850)) * motionScale : 0;
+	userData.armL.position.set(mix(animation.leftPosition[0], -.29, reach), mix(animation.leftPosition[1], .86, reach), mix(animation.leftPosition[2], .3, reach));
+	userData.armL.rotation.set(mix(animation.leftRotation[0], -.38, reach), 0, mix(animation.leftRotation[2], .78, reach));
+	userData.armR.position.set(mix(animation.rightPosition[0], .37, reach), mix(animation.rightPosition[1], .91, reach) + celebrate * .34, mix(animation.rightPosition[2], .36, reach));
+	userData.armR.rotation.set(mix(animation.rightRotation[0], -.72, reach) - stir * .3, stir, mix(animation.rightRotation[2], -.62, reach) - celebrate * 1.1);
+	userData.headGroup.rotation.set(animation.headRotation[0] + (finish ? -.02 : .09), animation.headRotation[1], animation.headRotation[2] + celebrate * .1);
+	if (userData.openEyes) userData.openEyes.visible = finish ? animation.eyes.open : false;
+	if (userData.blinkEyes) userData.blinkEyes.visible = finish || !animation.eyes.blink;
+	animation.spoon.rotation.z = stir;
+	animation.spoon.rotation.x = -.45 + Math.sin(elapsed / 140) * (stirring ? .12 : 0);
+	animation.pot.position.y = .02 + (stirring ? Math.abs(Math.sin(elapsed / 105)) * .025 : 0);
+}
+window.playIslandPlayerCookingAnimation = playIslandPlayerCookingAnimation;
+function playIslandPlayerEatingAnimation() {
+	const player = window.islandPlayer;
+	const userData = player?.userData;
+	if (!player || !userData?.armL || !userData?.armR || !userData?.headGroup) return false;
+	if (islandPlayerEatAnimation) updateIslandPlayerEatingAnimation(performance.now(), true);
+	const food = createIslandMealFood();
+	player.add(food);
+	islandPlayerEatAnimation = {
+		player,
+		startedAt: performance.now(),
+		leftPosition: [
+			userData.armL.position.x,
+			userData.armL.position.y,
+			userData.armL.position.z
+		],
+		leftRotation: [
+			userData.armL.rotation.x,
+			userData.armL.rotation.y,
+			userData.armL.rotation.z
+		],
+		rightPosition: [
+			userData.armR.position.x,
+			userData.armR.position.y,
+			userData.armR.position.z
+		],
+		rightRotation: [
+			userData.armR.rotation.x,
+			userData.armR.rotation.y,
+			userData.armR.rotation.z
+		],
+		headRotation: [
+			userData.headGroup.rotation.x,
+			userData.headGroup.rotation.y,
+			userData.headGroup.rotation.z
+		],
+		playerRotation: [
+			player.rotation.x,
+			player.rotation.y,
+			player.rotation.z
+		],
+		cameraFov: islandCamera.fov,
+		food,
+		blockyMixerPaused: !!userData.blockyMixerPaused,
+		eyes: {
+			open: !!userData.openEyes?.visible,
+			blink: !!userData.blinkEyes?.visible
+		}
+	};
+	// 固定ポーズとGLTFの待機アニメーションが同じ腕を同時に動かすと、手が交差する。
+	if (userData.isBlockyHero) userData.blockyMixerPaused = true;
+	player.rotation.y = 0;
+	return true;
+}
+function updateIslandPlayerEatingAnimation(now, restoreOnly = false) {
+	const animation = islandPlayerEatAnimation;
+	if (!animation) return;
+	const { player } = animation;
+	const userData = player.userData;
+	const restore = () => {
+		userData.armL.position.set(...animation.leftPosition);
+		userData.armL.rotation.set(...animation.leftRotation);
+		userData.armR.position.set(...animation.rightPosition);
+		userData.armR.rotation.set(...animation.rightRotation);
+		userData.headGroup.rotation.set(...animation.headRotation);
+		player.rotation.set(...animation.playerRotation);
+		if (userData.openEyes) userData.openEyes.visible = animation.eyes.open;
+		if (userData.blinkEyes) userData.blinkEyes.visible = animation.eyes.blink;
+		if (userData.isBlockyHero) userData.blockyMixerPaused = animation.blockyMixerPaused;
+		player.remove(animation.food);
+		animation.food.traverse((object) => {
+			if (object.geometry) object.geometry.dispose();
+			if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach((material) => material.dispose());
+		});
+		islandCamera.fov = animation.cameraFov;
+		islandCamera.updateProjectionMatrix();
+		islandPlayerEatAnimation = null;
+	};
+	if (restoreOnly) {
+		restore();
+		return;
+	}
+	const elapsed = now - animation.startedAt;
+	const duration = 3200;
+	if (elapsed >= duration) {
+		restore();
+		return;
+	}
+	const smooth = (t) => {
+		const clamped = Math.max(0, Math.min(1, t));
+		return clamped * clamped * (3 - 2 * clamped);
+	};
+	const mix = (from, to, t) => (from ?? 0) + ((to ?? 0) - (from ?? 0)) * smooth(t);
+	// 食事開始時から両手を合わせず、右手で食べ物を取りに行く姿勢にする。
+	// 旧ポーズはブロック型主人公の腕ボーンと合わず、手が交差して見えていた。
+	const prayer = {
+		leftPosition: [
+			-.34,
+			.58,
+			.04
+		],
+		leftRotation: [
+			-.18,
+			.06,
+			.18
+		],
+		rightPosition: [
+			.27,
+			.7,
+			.16
+		],
+		rightRotation: [
+			-.62,
+			-.1,
+			-.1
+		],
+		headRotation: [
+			animation.headRotation[0] + .1,
+			animation.headRotation[1],
+			animation.headRotation[2]
+		]
+	};
+	// 自然な食事動作(右手でおにぎりを口元へ運び、左手は胸元に自然に添える)
+	const tasting = {
+		leftPosition: [
+			-.22,
+			.65,
+			.15
+		],
+		leftRotation: [
+			-.42,
+			.08,
+			.14
+		],
+		rightPosition: [
+			.18,
+			.74,
+			.22
+		],
+		rightRotation: [
+			-.85,
+			-.12,
+			-.12
+		],
+		headRotation: [
+			animation.headRotation[0] + .04,
+			animation.headRotation[1],
+			animation.headRotation[2]
+		]
+	};
+	const resting = {
+		leftPosition: animation.leftPosition,
+		leftRotation: animation.leftRotation,
+		rightPosition: animation.rightPosition,
+		rightRotation: animation.rightRotation,
+		headRotation: animation.headRotation
+	};
+	let poseT = 0;
+	let fromPose = resting;
+	let toPose = prayer;
+	let chewHeadOffset = 0;
+	if (elapsed < 650) {
+		// 0〜650ms: 祈りのポーズへ移行
+		poseT = elapsed / 650;
+		fromPose = resting;
+		toPose = prayer;
+	} else if (elapsed < 1200) {
+		// 650〜1200ms: 感謝の合掌を保つ(ごく静かな呼吸の揺れ)
+		poseT = 1;
+		fromPose = prayer;
+		toPose = prayer;
+		chewHeadOffset = Math.sin((elapsed - 650) / 280) * .008;
+	} else if (elapsed < 1650) {
+		// 1200〜1650ms: おにぎりを口元へ運ぶ
+		poseT = (elapsed - 1200) / 450;
+		fromPose = prayer;
+		toPose = tasting;
+	} else if (elapsed < 2400) {
+		// 1650〜2400ms: 口元で味わう・もぐもぐ(滑らかな首の縦揺れ)
+		poseT = 1;
+		fromPose = tasting;
+		toPose = tasting;
+		const chewP = (elapsed - 1650) / 110;
+		chewHeadOffset = Math.sin(chewP) * .024;
+	} else {
+		// 2400〜3200ms: ごちそうさま、元の姿勢へ戻る
+		poseT = (elapsed - 2400) / (duration - 2400);
+		fromPose = tasting;
+		toPose = resting;
+	}
+	const applyPosition = (object, from, target) => {
+		object.position.set(mix(from[0], target[0], poseT), mix(from[1], target[1], poseT), mix(from[2], target[2], poseT));
+	};
+	const applyRotation = (object, from, target) => {
+		object.rotation.set(mix(from[0], target[0], poseT), mix(from[1], target[1], poseT), mix(from[2], target[2], poseT));
+	};
+	applyPosition(userData.armL, fromPose.leftPosition, toPose.leftPosition);
+	applyPosition(userData.armR, fromPose.rightPosition, toPose.rightPosition);
+	applyRotation(userData.armL, fromPose.leftRotation, toPose.leftRotation);
+	applyRotation(userData.armR, fromPose.rightRotation, toPose.rightRotation);
+	userData.headGroup.rotation.set(mix(fromPose.headRotation[0], toPose.headRotation[0], poseT) + chewHeadOffset, animation.headRotation[1], animation.headRotation[2]);
+	// 目の開閉: 祈り中(目を閉じて感謝)と、もぐもぐ時(嬉しそうに目を細める)
+	const eyesClosed = elapsed >= 250 && elapsed < 1250 || elapsed >= 1800 && elapsed < 2350;
+	if (userData.openEyes) userData.openEyes.visible = eyesClosed ? false : animation.eyes.open;
+	if (userData.blinkEyes) userData.blinkEyes.visible = eyesClosed ? true : animation.eyes.blink;
+	// 食べ物(おにぎり): 右手の動きに合わせて口元へ自然に届く
+	const foodProgress = Math.max(0, Math.min(1, (elapsed - 1200) / 450));
+	animation.food.visible = elapsed >= 1200 && elapsed < 2350;
+	// 右手(X:0.18〜0.12, Y:0.70〜0.80, Z:0.25〜0.32)にしっかり持たせる
+	animation.food.position.set(.2 - foodProgress * .1, .68 + foodProgress * .12, .26 + foodProgress * .08);
+	// ひとくちかじると小さくなる
+	const biteProgress = Math.max(0, Math.min(1, (elapsed - 1700) / 400));
+	const biteScale = elapsed >= 1700 ? Math.max(.02, 1 - biteProgress * .7) : 1;
+	animation.food.scale.setScalar(biteScale);
+}
+window.playIslandPlayerEatingAnimation = playIslandPlayerEatingAnimation;
+function finishIslandHealAnimation() {
+	const state = islandHealAnimation;
+	if (!state || state.finished) return;
+	state.finished = true;
+	islandHealAnimation = null;
+	const hero = state.hero;
+	const ud = hero && hero.userData;
+	if (hero) {
+		hero.position.y = state.basePosY;
+		hero.rotation.z = state.baseRotationZ;
+		hero.scale.set(state.baseScale, state.baseScale, state.baseScale);
+		if (hero.userData) hero.userData.baseScale = state.baseScale;
+	}
+	if (ud) {
+		if (ud.armL && state.leftBaseQ) ud.armL.quaternion.copy(state.leftBaseQ);
+		if (ud.armR && state.rightBaseQ) ud.armR.quaternion.copy(state.rightBaseQ);
+		if (ud.headGroup) ud.headGroup.rotation.x = state.headBaseX;
+		if (ud.legL) ud.legL.rotation.x = state.legBaseLX;
+		if (ud.legR) ud.legR.rotation.x = state.legBaseRX;
+		if (ud.isBlockyHero) ud.blockyMixerPaused = state.prevBlockyMixerPaused;
+	}
+	for (const resident of state.residents || []) {
+		const model = resident.model;
+		if (!model) continue;
+		model.position.y = resident.basePosY;
+		model.rotation.y = resident.baseRotationY;
+		model.scale.set(resident.baseScale, resident.baseScale, resident.baseScale);
+		const rud = model.userData;
+		if (rud && rud.armL) {
+			rud.armL.rotation.x = resident.armBaseLX;
+			rud.armL.rotation.z = resident.armBaseLZ;
+		}
+		if (rud && rud.armR) {
+			rud.armR.rotation.x = resident.armBaseRX;
+			rud.armR.rotation.z = resident.armBaseRZ;
+		}
+	}
+	const scene = window.islandScene;
+	const groups = [state.group, ...(state.residents || []).map((r) => r.group)].filter(Boolean);
+	for (const group of groups) {
+		if (scene) scene.remove(group);
+		group.traverse((object) => {
+			if (object.geometry) object.geometry.dispose();
+			if (object.material) (Array.isArray(object.material) ? object.material : [object.material]).forEach((material) => material.dispose());
+		});
+	}
+}
+function playIslandHealAnimation() {
+	const hero = window.islandPlayer;
+	const scene = window.islandScene;
+	if (!hero || !scene || typeof THREE === "undefined") return false;
+	if (islandPlayerEatAnimation || islandPlayerCookingAnimation || islandClearCelebration) return false;
+	finishIslandHealAnimation();
+	const ud = hero.userData || {};
+	const baseScale = typeof ud.baseScale === "number" && Number.isFinite(ud.baseScale) && ud.baseScale > 0 ? ud.baseScale : hero.scale && Number.isFinite(hero.scale.x) && hero.scale.x > 0 ? hero.scale.x : .62;
+	const density = typeof window.getEffectDensity === "function" ? window.getEffectDensity() : 1;
+	const makeHealFx = (model, particleCount, ringScale) => {
+		const fxGroup = new THREE.Group();
+		fxGroup.position.set(model.position.x, .03, model.position.z);
+		scene.add(fxGroup);
+		const fxRing = new THREE.Mesh(new THREE.RingGeometry(.34 * ringScale, .46 * ringScale, 40), new THREE.MeshBasicMaterial({
+			color: 6481290,
+			transparent: true,
+			opacity: .85,
+			side: THREE.DoubleSide,
+			depthWrite: false
+		}));
+		fxRing.rotation.x = -Math.PI / 2;
+		fxRing.position.y = .02;
+		fxGroup.add(fxRing);
+		const particleGeo = new THREE.SphereGeometry(.045, 8, 6);
+		const fxParticles = [];
+		for (let i = 0; i < particleCount; i++) {
+			const mat = new THREE.MeshBasicMaterial({
+				color: i % 3 === 0 ? 0xb8ffc7 : 6481290,
+				transparent: true,
+				opacity: 0
+			});
+			const mesh = new THREE.Mesh(particleGeo, mat);
+			const angle = i / particleCount * Math.PI * 2 + i % 5 * .37;
+			const radius = (.22 + i % 7 * .055) * ringScale;
+			mesh.position.set(Math.cos(angle) * radius, .08, Math.sin(angle) * radius * .72);
+			fxGroup.add(mesh);
+			fxParticles.push({
+				mesh,
+				angle,
+				radius,
+				speed: .82 + i % 6 * .09,
+				phase: i % 9 / 9,
+				size: .75 + i % 4 * .18
+			});
+		}
+		return {
+			group: fxGroup,
+			ring: fxRing,
+			particles: fxParticles
+		};
+	};
+	const heroFx = makeHealFx(hero, Math.max(10, Math.min(24, Math.round(20 * density))), 1);
+	const group = heroFx.group;
+	const ring = heroFx.ring;
+	const particles = heroFx.particles;
+	const residentModels = typeof window.getIslandResidentModels === "function" ? window.getIslandResidentModels() || [] : [];
+	const residents = residentModels.slice(0, 3).map((model, index) => {
+		const rud = model.userData || {};
+		const fx = makeHealFx(model, Math.max(6, Math.min(12, Math.round(10 * density))), .78);
+		if (typeof window.setCharacterEmotion === "function") window.setCharacterEmotion(model, "happy", 1600);
+		return {
+			model,
+			index,
+			baseScale: model.scale && Number.isFinite(model.scale.x) && model.scale.x > 0 ? model.scale.x : .48,
+			basePosY: model.position.y || 0,
+			baseRotationY: model.rotation.y || 0,
+			armBaseLX: rud.armL ? rud.armL.rotation.x : 0,
+			armBaseLZ: rud.armL ? rud.armL.rotation.z : 0,
+			armBaseRX: rud.armR ? rud.armR.rotation.x : 0,
+			armBaseRZ: rud.armR ? rud.armR.rotation.z : 0,
+			group: fx.group,
+			ring: fx.ring,
+			particles: fx.particles
+		};
+	});
+	islandHealAnimation = {
+		startedAt: performance.now(),
+		duration: 1500,
+		hero,
+		baseScale,
+		basePosY: hero.position.y || 0,
+		baseRotationZ: hero.rotation.z || 0,
+		prevBlockyMixerPaused: ud.blockyMixerPaused,
+		leftBaseQ: ud.armL && ud.armL.quaternion ? ud.armL.quaternion.clone() : null,
+		rightBaseQ: ud.armR && ud.armR.quaternion ? ud.armR.quaternion.clone() : null,
+		leftSide: typeof window.armOutwardSign === "function" && ud.armL ? window.armOutwardSign(ud.armL) : 1,
+		rightSide: typeof window.armOutwardSign === "function" && ud.armR ? window.armOutwardSign(ud.armR) : -1,
+		usePalmTwist: !ud.isBlockyHero && !ud.heroForm,
+		headBaseX: ud.headGroup ? ud.headGroup.rotation.x : 0,
+		legBaseLX: ud.legL ? ud.legL.rotation.x : 0,
+		legBaseRX: ud.legR ? ud.legR.rotation.x : 0,
+		group,
+		ring,
+		particles,
+		residents,
+		finished: false
+	};
+	if (ud.isBlockyHero) ud.blockyMixerPaused = true;
+	if (typeof window.setCharacterEmotion === "function") window.setCharacterEmotion(hero, "happy", 1600);
+	updateIslandHealAnimation(performance.now());
+	return true;
+}
+window.playIslandHealAnimation = playIslandHealAnimation;
+function updateIslandHealAnimation(now) {
+	const state = islandHealAnimation;
+	if (!state) return;
+	const hero = state.hero;
+	const ud = hero && hero.userData;
+	if (!hero) {
+		finishIslandHealAnimation();
+		return;
+	}
+	const elapsed = now - state.startedAt;
+	const t = Math.min(1, Math.max(0, elapsed / state.duration));
+	if (t >= 1) {
+		finishIslandHealAnimation();
+		return;
+	}
+	const smooth = (value) => {
+		const clamped = Math.max(0, Math.min(1, value));
+		return clamped * clamped * (3 - 2 * clamped);
+	};
+	const seg = (from, to) => smooth((t - from) / (to - from));
+	const reducedMotion = typeof matchMedia !== "undefined" && matchMedia("(prefers-reduced-motion: reduce)").matches;
+	const motionScale = reducedMotion ? .35 : 1;
+	const crouch = seg(0, .16) * (1 - seg(.16, .3));
+	const hopU = Math.min(1, Math.max(0, (t - .16) / .39));
+	const hop = t > .16 && t < .55 ? 4 * hopU * (1 - hopU) : 0;
+	const bounceU = Math.min(1, Math.max(0, (t - .58) / .27));
+	const bounce = t > .58 && t < .85 ? 4 * bounceU * (1 - bounceU) : 0;
+	const stretch = Math.max(hop, bounce * .55);
+	hero.position.y = state.basePosY + (hop * .18 + bounce * .07 - crouch * .045) * motionScale;
+	hero.scale.set(state.baseScale * (1 + crouch * .045 - stretch * .035 * motionScale), state.baseScale * (1 - crouch * .055 + stretch * .085 * motionScale), state.baseScale * (1 + crouch * .045 - stretch * .035 * motionScale));
+	hero.rotation.z = state.baseRotationZ + Math.sin(t * Math.PI * 2) * .018 * motionScale;
+	if (ud) {
+		const lift = seg(.02, .3) * (1 - seg(.74, .98));
+		const shimmer = t > .18 && t < .78 ? Math.sin(t * Math.PI * 10) * .03 * motionScale : 0;
+		const applyArm = (arm, baseQ, side, shimmerArm) => {
+			if (!arm || !baseQ || !arm.quaternion) return;
+			if (typeof window.computeSpringHealArmQuaternion === "function") {
+				const target = window.computeSpringHealArmQuaternion(side, state.usePalmTwist, shimmerArm);
+				arm.quaternion.copy(baseQ).slerp(new THREE.Quaternion(target.x, target.y, target.z, target.w), lift);
+			} else {
+				arm.rotation.x = -1.25 * lift;
+				arm.rotation.z = side * .22 * lift;
+			}
+		};
+		applyArm(ud.armL, state.leftBaseQ, state.leftSide, shimmer);
+		applyArm(ud.armR, state.rightBaseQ, state.rightSide, -shimmer);
+		if (ud.headGroup) ud.headGroup.rotation.x = state.headBaseX - stretch * .1 * motionScale + crouch * .05;
+		if (ud.legL) ud.legL.rotation.x = state.legBaseLX + crouch * .16 - hop * .18 * motionScale;
+		if (ud.legR) ud.legR.rotation.x = state.legBaseRX - crouch * .16 + hop * .12 * motionScale;
+	}
+	const updateHealFx = (fxGroup, fxRing, fxParticles, model, localT) => {
+		if (fxGroup && model) fxGroup.position.set(model.position.x, .03, model.position.z);
+		if (fxRing) {
+			const ringT = Math.min(1, localT / .72);
+			fxRing.scale.setScalar(1 + ringT * 1.65);
+			fxRing.material.opacity = .85 * (1 - ringT);
+		}
+		for (const p of fxParticles) {
+			const life = Math.min(1, Math.max(0, (localT * p.speed - p.phase * .18) / .82));
+			const rise = life * life * (3 - 2 * life);
+			const sway = Math.sin(localT * 5 + p.phase * 6.28) * .035;
+			p.mesh.position.set(Math.cos(p.angle) * (p.radius + rise * .1) + sway, .08 + rise * 1.28, Math.sin(p.angle) * (p.radius * .72 + rise * .07));
+			const fadeIn = Math.min(1, life / .16);
+			const fadeOut = life > .72 ? Math.max(0, 1 - (life - .72) / .28) : 1;
+			p.mesh.material.opacity = .95 * fadeIn * fadeOut;
+			p.mesh.scale.setScalar(p.size * (.75 + Math.sin(life * Math.PI) * .45));
+		}
+	};
+	updateHealFx(state.group, state.ring, state.particles, hero, t);
+	for (const resident of state.residents || []) {
+		const model = resident.model;
+		if (!model) continue;
+		const localT = Math.min(1, Math.max(0, (t - resident.index * .07) / .93));
+		const localSeg = (from, to) => smooth((localT - from) / (to - from));
+		const rCrouch = localSeg(0, .16) * (1 - localSeg(.16, .3));
+		const rHopU = Math.min(1, Math.max(0, (localT - .16) / .39));
+		const rHop = localT > .16 && localT < .55 ? 4 * rHopU * (1 - rHopU) : 0;
+		const rBounceU = Math.min(1, Math.max(0, (localT - .58) / .27));
+		const rBounce = localT > .58 && localT < .85 ? 4 * rBounceU * (1 - rBounceU) : 0;
+		const rStretch = Math.max(rHop, rBounce * .55);
+		model.position.y = resident.basePosY + (rHop * .11 + rBounce * .045 - rCrouch * .03) * motionScale;
+		model.scale.set(resident.baseScale * (1 + rCrouch * .04 - rStretch * .03 * motionScale), resident.baseScale * (1 - rCrouch * .05 + rStretch * .075 * motionScale), resident.baseScale * (1 + rCrouch * .04 - rStretch * .03 * motionScale));
+		const rud = model.userData;
+		if (rud) {
+			const rLift = localSeg(.02, .3) * (1 - localSeg(.74, .98));
+			if (rud.armL) {
+				rud.armL.rotation.x = resident.armBaseLX - rLift * 1.35;
+				rud.armL.rotation.z = resident.armBaseLZ + rLift * .18;
+			}
+			if (rud.armR) {
+				rud.armR.rotation.x = resident.armBaseRX - rLift * 1.35;
+				rud.armR.rotation.z = resident.armBaseRZ - rLift * .18;
+			}
+		}
+		updateHealFx(resident.group, resident.ring, resident.particles, model, localT);
+	}
+}
+function updateIslandPlayer(dt) {
+	updateIslandPlayerEatingAnimation(performance.now());
+	updateIslandPlayerCookingAnimation(performance.now());
+	updateIslandHealAnimation(performance.now());
+	if (openingCutscenePlaying) return;
+	// 2026/12/06 追加(船移動): 航行中は拠点の移動・近接判定・NPC更新を止め、
+	// 船の更新 (sailing.ts) に委ねる。島の描画ループ自体はそのまま使う。
+	if (typeof window.isSailingActive === "function" && window.isSailingActive()) {
+		if (typeof window.updateSailing === "function") window.updateSailing(dt);
+		return;
+	}
+	if (islandPlayerEatAnimation) {
+		smoothIslandMoveX = 0;
+		smoothIslandMoveZ = 0;
+		if (!isIslandMenuOpen()) followIslandCamera();
+		return;
+	}
+	if (islandPlayerCookingAnimation) {
+		followIslandCamera();
+		return;
+	}
+	if (islandHealAnimation) {
+		smoothIslandMoveX = 0;
+		smoothIslandMoveZ = 0;
+		if (typeof window.updateCharacterPresentation === "function") window.updateCharacterPresentation(islandPlayer, performance.now());
+		updateIslandHealAnimation(performance.now());
+		followIslandCamera();
+		return;
+	}
+	// 2026/12/06 追加: クリアのお祝い一幕の間は移動入力を受けず、ポーズの更新とカメラだけ回す
+	if (islandClearCelebration) {
+		smoothIslandMoveX = 0;
+		smoothIslandMoveZ = 0;
+		updateStageClearCelebration(performance.now());
+		followIslandCamera();
+		return;
+	}
+	// デコモード中は主人公を止め、島全体を見下ろす編集カメラだけを更新する。
+	// 通常の近接判定や移動入力を通さないことで、編集画面の裏で歩いてしまうのを防ぐ。
+	if (decorationModeActive) {
+		smoothIslandMoveX = 0;
+		smoothIslandMoveZ = 0;
+		if (typeof updateDecorationProximity === "function") updateDecorationProximity(dt);
+		return;
+	}
+	if (typeof window.updateIslandLife === "function") window.updateIslandLife(dt);
+	refreshIslandTutorialGuide();
+	// 2026/08/11 追加: メニューが開いている間はプレイヤー移動・港や釣り場などの
+	// 近接確認ダイアログの判定を止める(メニューの裏で移動してしまい、確認ダイアログが
+	// メニューの上に脈絡なく飛び出すのを防ぐ)
+	if (isIslandMenuOpen()) {
+		// 2026/10/16 追加: メニューが開いている間は採集/旅人の更新が止まるため、直前に出ていた「ひろう」案内だけが残らないよう消す
+		if (typeof window.hideIslandDiscoveryHint === "function") window.hideIslandDiscoveryHint();
+		// 2026/09/24 修正: 釣りの「あわせ」中(fishing-ring-modal表示中)はZキー判定が必要なため、
+		// 移動をブロックしている間も釣りの更新判定だけは呼ぶ
+		if (typeof updateFishingProximity === "function") updateFishingProximity();
+		// 2026/10/23 追加: 会話・メニュー中もカメラはプレイヤーを映し続ける(移動だけを止める)
+		followIslandCamera();
+		return;
+	}
+	let dx = 0, dz = 0;
+	const fishingMovementLocked = fishingState === "waiting" || fishingState === "bite";
+	if (!fishingMovementLocked) {
+		if (keys["w"] || keys["arrowup"]) dz -= 1;
+		if (keys["s"] || keys["arrowdown"]) dz += 1;
+		if (keys["a"] || keys["arrowleft"]) dx -= 1;
+		if (keys["d"] || keys["arrowright"]) dx += 1;
+	}
+	let desiredDx = dx, desiredDz = dz;
+	if (desiredDx !== 0 || desiredDz !== 0) {
+		const len = Math.hypot(desiredDx, desiredDz);
+		desiredDx /= len;
+		desiredDz /= len;
+	}
+	const moveBlend = 1 - Math.exp(-14 * dt);
+	smoothIslandMoveX += (desiredDx - smoothIslandMoveX) * moveBlend;
+	smoothIslandMoveZ += (desiredDz - smoothIslandMoveZ) * moveBlend;
+	dx = smoothIslandMoveX;
+	dz = smoothIslandMoveZ;
+	const movingInput = Math.hypot(dx, dz) > .001;
+	if (movingInput) {
+		// 2026/09/24 追加: 図鑑コンプリート報酬の歩行速度アップ(dexSpeedBonusMult)を反映
+		const dexSpeedMult = typeof dexSpeedBonusMult === "number" ? dexSpeedBonusMult : 1;
+		// 2026/10/07 追加: Bダッシュ
+		const wantsDash = !!(keys["shift"] || keys["b"] || keys["B"] || typeof window.isPointerDashHeld === "function" && window.isPointerDashHeld());
+		const isDashing = typeof window.updateDashStamina === "function" ? window.updateDashStamina(dt, wantsDash, true) : wantsDash;
+		const dashMult = isDashing ? 1.45 : 1;
+		// 2026/12/03 追加(dk): 天気による移動速度(晴れ=1.05倍、くもり=0.95倍、雨=0.9倍)。
+		const weatherMoveMult = typeof window.getWeatherMoveSpeedMult === "function" ? window.getWeatherMoveSpeedMult() : 1;
+		const moveX = dx * ISLAND_PLAYER_SPEED * dexSpeedMult * dashMult * weatherMoveMult * dt;
+		const moveZ = dz * ISLAND_PLAYER_SPEED * dexSpeedMult * dashMult * weatherMoveMult * dt;
+		// 2026/08/12 修正: 従来はX/Zをまとめて1回だけ判定していたため、噴水や建物の
+		// 縁に斜めに接触すると移動そのものが完全にキャンセルされ、壁沿いにすべる
+		// ことができず操作性が悪かった(「オブジェクト周りにぶつかると操作性が悪くなる」)。
+		// X軸・Z軸を別々に判定し、片方だけでも進めるならその分だけ進めることで、
+		// 障害物の角に沿ってすべるように移動できるようにする。
+		let nx = islandPlayer.position.x;
+		let nz = islandPlayer.position.z;
+		let movedX = false, movedZ = false;
+		// 2026/12/11 追加: スロープや床のような段差は、越えられる高さのときだけ進める
+		const fromHeight = getIslandGroundHeightAt(nx, nz);
+		const tryX = nx + moveX;
+		if (!collidesWithIslandObstacles(tryX, nz, .42, nx, nz) && canIslandStepTo(fromHeight, tryX, nz)) {
+			nx = tryX;
+			movedX = true;
+		}
+		const tryZ = nz + moveZ;
+		if (!collidesWithIslandObstacles(nx, tryZ, .42, nx, nz) && canIslandStepTo(getIslandGroundHeightAt(nx, nz), nx, tryZ)) {
+			nz = tryZ;
+			movedZ = true;
+		}
+		const dist = Math.hypot(nx, nz);
+		// 2026/09/01 修正: 固定値だったISLAND_RADIUSを、ステージ進行で段階的に広がる
+		// getCurrentIslandRadius()に置き換え。移動判定のたびに呼ぶ(軽量な計算なので毎フレームでも問題なし)。
+		const currentIslandRadius = getCurrentIslandRadius();
+		// 2026/08/11 修正(重要バグ): 桟橋の上(島の外周ISLAND_RADIUSより遠い場所)にいる状態から
+		// 横に少しそれて桟橋の判定(isOnFishingDock)を外れた瞬間、この直後の
+		// 「ISLAND_RADIUSまで一気に縮める」処理が、遠く沖に出ていたぶんだけ一瞬で
+		// 原点方向へ引き戻してしまい、プレイヤーには「ワープした」ように見えていた。
+		// 2026/08/17 修正(重要バグ・再発): 上記対策として「桟橋の上にいる場合はその一歩を
+		// 丸ごと無効化して足止めする」実装にしていたが、レーン判定(distanceToSegment <= 0.9)は
+		// 中心線から0.9ユニット外れた瞬間に完全アウトになる二値判定のため、レーン幅を
+		// 狭くすると「桟橋の上でまっすぐ歩いているだけで頻繁に足止めされる」操作性の悪さが
+		// 出てしまい、逆にレーン幅を広げると見た目の桟橋(幅1.5ユニット)からはみ出して
+		// 海の上を歩けてしまっていた(レーン幅をどちらに振っても問題が出る構造だった)。
+		// → 足止めではなく、レーンから外れた分だけ桟橋の中心線(レール)へ寄せる方式に変更。
+		// 中心線への射影(closestPointOnSegment)はプレイヤーが進もうとした方向も加味されるため、
+		// 多少ズレても前進が止まらず、かつ海へはみ出すこともない。
+		// 2026/08/16 追加: 港の桟橋(isOnPortDock)も釣り桟橋とまったく同じ扱いにする。
+		// 2026/09/09 修正(重要バグ): 上記までは「前フレームが桟橋レーン上だったか
+		// (wasOnFishingDock/wasOnPortDock)」で補正方法(レールへ寄せる/島中心へ縮める)を
+		// 切り替えていた。桟橋の入口はレーン判定(distanceToSegment <= 0.9)のギリギリ
+		// 境目にあたるため、斜めに歩くとこの判定が1フレームごとにオン/オフを行き来し、
+		// 「レールへの吸着」と「島中心への引き戻し」が交互に発生してその場でガクガク
+		// 震えて見えていた。前フレームの状態を見るのをやめ、今まさに歩こうとしている
+		// 位置(nx, nz)から見て一番近い有効な着地点(島の円境界上/釣り桟橋レール上/
+		// 港桟橋レール上のうち最短のもの)を毎フレーム同じ基準で選ぶことで、判定が
+		// フレームごとに切り替わること自体をなくす。
+		if (dist > currentIslandRadius && !isOnFishingDock(nx, nz) && !isOnPortDock(nx, nz)) {
+			const circlePoint = {
+				x: nx * (currentIslandRadius / dist),
+				z: nz * (currentIslandRadius / dist)
+			};
+			const fishingRailPoint = closestPointOnSegment(nx, nz, FISHING_DOCK_APPROACH_START.x, FISHING_DOCK_APPROACH_START.z, FISHING_DOCK_END.x, FISHING_DOCK_END.z);
+			const portRailPoint = closestPointOnSegment(nx, nz, PORT_DOCK_APPROACH_START.x, PORT_DOCK_APPROACH_START.z, PORT_DOCK_END.x, PORT_DOCK_END.z);
+			let best = circlePoint;
+			let bestDist = Math.hypot(nx - circlePoint.x, nz - circlePoint.z);
+			const fishingDist = Math.hypot(nx - fishingRailPoint.x, nz - fishingRailPoint.z);
+			if (fishingDist < bestDist) {
+				best = fishingRailPoint;
+				bestDist = fishingDist;
+			}
+			const portDist = Math.hypot(nx - portRailPoint.x, nz - portRailPoint.z);
+			if (portDist < bestDist) {
+				best = portRailPoint;
+				bestDist = portDist;
+			}
+			nx = best.x;
+			nz = best.z;
+		}
+		islandPlayer.position.x = nx;
+		islandPlayer.position.z = nz;
+		// 入力方向へ向きも補間し、方向転換をなめらかにする。
+		const targetAngle = Math.atan2(dx, dz);
+		let angleDelta = targetAngle - islandPlayer.rotation.y;
+		while (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
+		while (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
+		islandPlayer.rotation.y += angleDelta * (1 - Math.exp(-18 * dt));
+		// 2026/09/16 追加: 「足音が無い」との指摘を受けて追加。実際に位置が動いた
+		// フレームだけ、一定間隔(280ms)ごとに軽い足音を鳴らす(毎フレーム鳴らすと
+		// うるさくなるため間引く)。
+		if (movedX || movedZ) {
+			const nowMs = performance.now();
+			if (nowMs - lastIslandFootstepAt > 280) {
+				lastIslandFootstepAt = nowMs;
+				if (typeof SFX !== "undefined" && typeof SFX.footstep === "function") SFX.footstep();
+			}
+		}
+	}
+	if (!movingInput && typeof window.updateDashStamina === "function") window.updateDashStamina(dt, false, false);
+	// 2026/12/11 追加: 足元の高さ(スロープ・床・桟橋・台座)に主人公の y を合わせる
+	const islandGroundY = getIslandGroundHeightAt(islandPlayer.position.x, islandPlayer.position.z);
+	islandPlayer.position.y += (islandGroundY - islandPlayer.position.y) * (1 - Math.exp(-20 * dt));
+	if (Math.abs(islandGroundY - islandPlayer.position.y) < .002) islandPlayer.position.y = islandGroundY;
+	updateWalkAnimation(islandPlayer, dt, Math.hypot(dx, dz) > .05);
+	if (typeof window.updateCharacterPresentation === "function") window.updateCharacterPresentation(islandPlayer, performance.now());
+	if (typeof window.updateDashGaugeAnchor === "function") window.updateDashGaugeAnchor(islandPlayer, islandCamera);
+	updateItemShopProximity();
+	updateDiamondShopProximity();
+	updateFusionShopProximity();
+	updateTakeoIdle(dt);
+	updateTakeoProximity();
+	updateMukimukiIdle(dt);
+	updateMukimukiProximity();
+	updateFishingIdle(dt);
+	updateFishingProximity();
+	updatePortIdle(dt);
+	updateIslandTutorialPractice();
+	// 2026/10/16 追加: 島の隠し食材・採集依頼・時間帯限定の発見を更新する。
+	if (typeof window.updateIslandDiscoveries === "function") window.updateIslandDiscoveries(dt);
+	updatePortProximity();
+	// 2026/09/01 追加: デコレーションスポットへの接近判定(空きなら設置、設置済みなら片付け)
+	if (typeof updateDecorationProximity === "function") updateDecorationProximity(dt);
+	// 2026/12/08 追加(全図鑑達成報酬): 黄金の図鑑台を調べる判定
+	if (typeof window.updateDexStandProximity === "function") window.updateDexStandProximity();
+	followIslandCamera();
+}
+/**
+* カメラ追従 (広場全体を見渡せるよう少し高め・遠めに)
+* 2026/09/11 修正: 見下ろし角度が急(高さ3.3・奥行き4.3 → 真上から約34.5°)で、
+* 建物の屋根ばかりが見えて村らしい立体感が出ない、との指摘を受けて調整。
+* 高さを下げて奥行きを増やし、見下ろし角度を約20°まで浅くすることで、
+* 建物の壁面(正面)がより多く見える、横からの見た目に近づけた。
+* 2026/10/16 追加: 設定の「カメラの距離」(近い=0.85 / ふつう=1 / 遠い=1.2)。追従の位置だけに掛け、演出用のカメラは変えない
+* 2026/10/23 切り出し: 以前は updateIslandPlayer() の末尾にしか無く、会話・メニューが開いている間は
+* 早期returnで一度も呼ばれなかった。船で出航した後のカメラ(沖の海を向いたまま)が残るため、
+* 島に戻った直後に会話イベントが始まると、会話中ずっと海しか映らなかった。
+* snap=true なら補間せずに即座に合わせる(島を開いた瞬間用)。
+*/
+function followIslandCamera(snap = false) {
+	if (islandPlayerEatAnimation) {
+		// 2026/12/09 修正(実機指摘): 寄りが強すぎて、主人公の向こうに立つキャラが
+		// 画面いっぱいに映っていた。少し引いて、主人公と周りが見える距離にする。
+		const closeUp = new THREE.Vector3(0, 1.9, 4.6);
+		const cameraTarget = islandPlayer.position.clone().add(closeUp);
+		islandCamera.position.lerp(cameraTarget, .14);
+		islandCamera.lookAt(islandPlayer.position.clone().add(new THREE.Vector3(0, .92, 0)));
+		islandCamera.fov = 42;
+		islandCamera.updateProjectionMatrix();
+		return;
+	}
+	if (islandPlayerCookingAnimation) {
+		const closeUp = new THREE.Vector3(0, 1.85, 4.7);
+		islandCamera.position.lerp(islandPlayer.position.clone().add(closeUp), .12);
+		islandCamera.lookAt(islandPlayer.position.clone().add(new THREE.Vector3(0, .77, .45)));
+		islandCamera.fov = 42;
+		islandCamera.updateProjectionMatrix();
+		return;
+	}
+	// 2026/12/05 追加: 縦画面のFOV補正を通常の追従でも確かめる(リサイズが来ない
+	// 端末でも効くように。食事・料理の寄り演出は上の分岐で画角を握っているので対象外)。
+	if (typeof window.getPortraitFov === "function") {
+		const wantFov = window.getPortraitFov(ISLAND_CAMERA_BASE_FOV, islandCamera.aspect);
+		if (Math.abs(islandCamera.fov - wantFov) > .01) {
+			islandCamera.fov = wantFov;
+			islandCamera.updateProjectionMatrix();
+		}
+	}
+	const camDistanceScale = typeof window.getCameraDistanceScale === "function" ? window.getCameraDistanceScale() : 1;
+	// 島の小道具や主人公が画面いっぱいに迫りすぎないよう、適度に引いた見下ろし視点にする。
+	const targetPos = islandPlayer.position.clone().add(new THREE.Vector3(0, 3.2, 7.2).multiplyScalar(camDistanceScale));
+	if (snap) islandCamera.position.copy(targetPos);
+	else islandCamera.position.lerp(targetPos, .1);
+	islandCamera.lookAt(islandPlayer.position.clone().add(new THREE.Vector3(0, .28, 0)));
+}
+// 2026/10/26 追加: タイトル画面の背景プレビュー。本編と別の動画を読み込まず、
+// 既存の島シーンと主人公モデルを短い往復移動に使う。
+let titlePreviewClock = 0;
+function updateTitleIslandPreview(dt) {
+	if (islandPlayerEatAnimation) {
+		updateIslandPlayerEatingAnimation(performance.now());
+		followIslandCamera();
+		return;
+	}
+	if (islandPlayerCookingAnimation) {
+		updateIslandPlayerCookingAnimation(performance.now());
+		followIslandCamera();
+		return;
+	}
+	titlePreviewClock += dt;
+	const t = titlePreviewClock;
+	// 2026/11/18 修正: タイトル画面の歩行がベンチ・噴水をすり抜けていた。
+	// 楕円軌道から、広場中央の開けたエリア(噴水・ベンチを通らない)の8の字ループに変更。
+	// 軌道は x=[-1.5, 1.5], z=[4.5, 6.5] の安全な歩道範囲内のみ。
+	const x = Math.sin(t * .38) * 1.5;
+	const z = 5.5 + Math.sin(t * .76) * 1;
+	const previous = islandPlayer.position.clone();
+	islandPlayer.position.set(x, 0, z);
+	islandPlayer.rotation.y = Math.atan2(x - previous.x, z - previous.z);
+	updateWalkAnimation(islandPlayer, dt, true);
+	if (typeof window.updateCharacterPresentation === "function") window.updateCharacterPresentation(islandPlayer, performance.now());
+	// 2026/12/06 変更(タイトル作り込み): 主人公に寄る画から、島の全景を見せる
+	// キービジュアルの引き画へ。カメラは島の南側・高めに置き、ゆっくり左右へ
+	// パンしながら微妙に寄っては引く。島の広さ(拡張段階)に合わせて距離を決める
+	// ので、港の船(左奥)や建物、歩く主人公まで1枚の画に入る。
+	const islandRadius = typeof getCurrentIslandRadius === "function" ? getCurrentIslandRadius() : 11;
+	const panX = Math.sin(t * .06) * islandRadius * .42;
+	const dolly = Math.sin(t * .045 + 1.2) * 1.6;
+	// 島全体(建物・港の船まで)が1枚に入る距離まで引く。半径8.5で約21、13.4で約30。
+	const camY = islandRadius * .95 + 3.5;
+	const camZ = islandRadius * 1.9 + 5 + dolly;
+	const target = new THREE.Vector3(panX, camY, camZ);
+	islandCamera.position.lerp(target, Math.min(1, dt * 1.6));
+	islandCamera.lookAt(new THREE.Vector3(panX * .3, .8, -.5));
+}
+// 他のクラシックスクリプトからも島シーンを確実に参照できるよう公開する。
+window.updateIslandPlayer = updateIslandPlayer;
+window.updateTitleIslandPreview = updateTitleIslandPreview;
+window.islandRenderer = islandRenderer;
+window.islandScene = islandScene;
+window.islandCamera = islandCamera;
+/* ---------------------------------------------------------
+漂着オープニング演出 (2026/08/02 追加, 15シート No.4/No.5)
+新規プレイ開始時に、既存の島シーンだけで「嵐の海から浜辺に流れ着く」を演出する。
+新規3Dアセットは使わず、islandCamera/islandHemi/islandSun/islandPlayer/waterの
+演出だけで構成している。
+--------------------------------------------------------- */
+function lerp(a, b, t) {
+	return a + (b - a) * t;
+}
+/**
+* 現在島マップが表示中の時のみ fn を実行する (2026/08/17 追加).
+* setTimeout のコールバックを島限定にガードするためのラッパー。
+* タイマー起動後に画面が切り替わると（ステージへ出発するなど）ダイアログが
+* 迷路中で発火される事故を防ぐ。
+*/
+function runIfOnIsland(fn) {
+	const el = document.getElementById("island-overlay");
+	if (el && el.style.display !== "none") fn();
+}
+function checkStage9EndingEvent() {
+	const stage10 = typeof STAGES !== "undefined" ? STAGES.find((s) => s.no === 10) : null;
+	if (!stage10 || !stage10.unlocked) return;
+	if (typeof showDialogueOnce !== "function" || typeof STORY === "undefined") return;
+	showDialogueOnce("seenStage9Ending", STORY.stage9HomecomingEnding, () => {
+		// 2026/08/17 修正(バグ): タイマー発火前にステージへ出発すると迷路内で
+		// ダイアログが開いてしまう問題を runIfOnIsland() ガードで防ぐ
+		setTimeout(() => runIfOnIsland(runStage9PostCredits), 2200);
+	});
+}
+/** checkStage9EndingEvent() から呼ばれるポストクレジット本体。地鳴り+フラッシュ演出つき。 */
+function runStage9PostCredits() {
+	if (typeof triggerFieldRumble === "function") triggerFieldRumble();
+	// 2026/08/17 修正: 同様に、フラッシュ演出も島画面でのみ発火させる
+	setTimeout(() => runIfOnIsland(() => {
+		if (typeof triggerScreenFlashGlobal === "function") triggerScreenFlashGlobal("#2a1830", .5);
+	}), 900);
+	showDialogueOnce("seenStage9PostCredits", STORY.stage9PostCredits, () => {
+		showToast("海辺に、見知らぬ祭壇が 姿を現した……");
+	});
+}
+function playArrivalCutscene() {
+	const fadeEl = document.getElementById("opening-fade");
+	const seaOverlayEl = document.getElementById("opening-sea-overlay");
+	const uiEls = [
+		document.getElementById("island-title"),
+		document.getElementById("island-hint"),
+		document.getElementById("island-currency"),
+		document.getElementById("island-menu-buttons")
+	].filter(Boolean);
+	openingCutscenePlaying = true;
+	if (seaOverlayEl) seaOverlayEl.classList.add("active");
+	if (typeof SFX !== "undefined" && typeof SFX.bossAppear === "function") SFX.bossAppear();
+	// 島シーン自体のセットアップは先にやってしまうが、黒画面の裏なのでまだ見えない
+	openIslandOverlay();
+	// 会話が終わるまでは拠点UI(通貨・メニュー等)を隠しておく
+	uiEls.forEach((el) => {
+		if (!el) return;
+		el.style.transition = "opacity 1s ease";
+		el.style.opacity = "0";
+	});
+	// トレーナーを波打ちぎわ寄りに、うつぶせ風の姿勢で配置
+	islandPlayer.position.set(0, .22, 11.2);
+	islandPlayer.rotation.y = Math.PI;
+	islandPlayer.rotation.x = Math.PI / 2.2;
+	islandPlayer.rotation.z = .12;
+	// 2026/10/30 修正: 古い0.42直書きを廃止し、config.ts の定数 PLAYER_ISLAND_SCALE を使用
+	const introScale = typeof PLAYER_ISLAND_SCALE !== "undefined" ? PLAYER_ISLAND_SCALE : window.PLAYER_ISLAND_SCALE ?? .62;
+	islandPlayer.scale.set(introScale, introScale, introScale);
+	islandPlayer.userData.baseScale = introScale;
+	if (islandPlayer.userData.characterPresentation) {
+		if (!islandPlayer.userData.characterPresentation.baseScale) {
+			islandPlayer.userData.characterPresentation.baseScale = new THREE.Vector3();
+		}
+		islandPlayer.userData.characterPresentation.baseScale.set(introScale, introScale, introScale);
+	}
+	// 嵐直後を思わせる、暗く青みがかった照明から開始
+	// 2026/09/28 修正: 「島がまぶしい」対策でislandHemi/islandSunの既定値(island-scene.ts)を
+	// 落としたのに合わせて、この演出の「晴れ」到達点(CLEAR_*)も同じ値に変更。
+	// 2026/09/30 修正: island-scene.tsのトーンマッピング廃止(書いた色がそのまま出る出力)に合わせ、
+	// CLEAR_*をisland-scene.tsの既定値と揃え直した。嵐側(STORM_*)も、以前はガンマで持ち上がって
+	// 見えていた分を補うため少し強めにしてある(でないと出だしが真っ暗に近くなる)。
+	// 2026/12/03 修正: 12/02に島の光を「暖かい午後」へ変えた(island-scene.ts)のに、ここの晴れ到達点が
+	// 旧値(青い空・灰青の地面光・0.75/0.5)のままだった。演出が終わると光はここで止まるので、
+	// 開幕のあとだけ島が青白く見えてしまう。到達点はisland-scene.tsの既定値と必ず揃えること
+	// (test_suite.jsが空以外の強さ・地面色・太陽強さの一致を検査している)。
+	const STORM_HEMI_SKY = new THREE.Color(2241092);
+	const STORM_HEMI_GND = new THREE.Color(988704);
+	const CLEAR_HEMI_SKY = new THREE.Color(0xffe3b3);
+	const CLEAR_HEMI_GND = new THREE.Color(0x9a7a5a);
+	const STORM_SUN_COL = new THREE.Color(3820134);
+	const CLEAR_SUN_COL = new THREE.Color(0xffd9a0);
+	const STORM_HEMI_I = .6, CLEAR_HEMI_I = .78;
+	const STORM_SUN_I = .2, CLEAR_SUN_I = .48;
+	// 空(islandScene.background)も嵐の暗さに合わせておき、下のframe()内で一緒に晴れさせる
+	const STORM_BG = STORM_HEMI_SKY;
+	islandHemi.color.copy(STORM_HEMI_SKY);
+	islandHemi.groundColor.copy(STORM_HEMI_GND);
+	islandHemi.intensity = STORM_HEMI_I;
+	islandSun.color.copy(STORM_SUN_COL);
+	islandSun.intensity = STORM_SUN_I;
+	if (islandScene.background) islandScene.background.copy(STORM_BG);
+	// 12/02に足した薄いフォグ(暖色)が、嵐の暗い空の中で浮かないよう、空と同じ色から始める
+	if (islandScene.fog) islandScene.fog.color.copy(STORM_BG);
+	// カメラは海側の少し高い位置から開始し、砂浜のトレーナーへゆっくり寄っていく
+	const CAM_START = new THREE.Vector3(0, 5.6, 15.2);
+	const CAM_END = new THREE.Vector3(0, 2.3, 8.6);
+	const LOOK_START = new THREE.Vector3(0, .2, 1.8);
+	const LOOK_END = new THREE.Vector3(0, .6, 6.1);
+	islandCamera.position.copy(CAM_START);
+	islandCamera.lookAt(LOOK_START);
+	const PAN_MS = 3600;
+	const CLEAR_MS = 2200;
+	const t0 = performance.now();
+	const lookNow = new THREE.Vector3();
+	function frame(now) {
+		if (!openingCutscenePlaying) return;
+		const elapsed = now - t0;
+		const panT = Math.min(1, elapsed / PAN_MS);
+		const eased = 1 - Math.pow(1 - panT, 3);
+		islandCamera.position.lerpVectors(CAM_START, CAM_END, eased);
+		lookNow.lerpVectors(LOOK_START, LOOK_END, eased);
+		islandCamera.lookAt(lookNow);
+		// パンの後半で嵐が晴れていく
+		const clearStart = Math.max(0, PAN_MS - CLEAR_MS);
+		if (elapsed > clearStart) {
+			const ct = Math.min(1, (elapsed - clearStart) / CLEAR_MS);
+			islandHemi.intensity = lerp(STORM_HEMI_I, CLEAR_HEMI_I, ct);
+			islandSun.intensity = lerp(STORM_SUN_I, CLEAR_SUN_I, ct);
+			islandHemi.color.copy(STORM_HEMI_SKY).lerp(CLEAR_HEMI_SKY, ct);
+			islandHemi.groundColor.copy(STORM_HEMI_GND).lerp(CLEAR_HEMI_GND, ct);
+			islandSun.color.copy(STORM_SUN_COL).lerp(CLEAR_SUN_COL, ct);
+			// 空も光と一緒に晴れさせる(2026/09/28 追加。以前はislandScene.background自体が
+			// 未設定で、空にあたる部分がキャンバスの透過を通してページの背景色に抜けていた)
+			if (islandScene.background) islandScene.background.copy(STORM_BG).lerp(CLEAR_HEMI_SKY, ct);
+			if (islandScene.fog) islandScene.fog.color.copy(STORM_BG).lerp(CLEAR_HEMI_SKY, ct);
+		}
+		// ひとつ前のフレームから少しだけ揺れて、流れ着いた感じを強める
+		const drift = Math.sin(elapsed * .0038) * .12;
+		const seaT = Math.min(1, panT * .9);
+		const washT = Math.max(0, Math.min(1, (panT - .72) / .28));
+		const washLift = (1 - Math.cos(Math.PI * washT)) * .22;
+		const cameraSway = Math.sin(elapsed * .0045) * .14 * (1 - washT) + Math.sin(elapsed * .0014) * .04 * washT;
+		islandPlayer.position.x = lerp(0, drift, seaT) + Math.sin(elapsed * .006) * .02 * (1 - washT);
+		islandPlayer.position.z = lerp(11.2, 6.4, seaT) - washLift * .9;
+		islandPlayer.position.y = .22 + Math.sin(elapsed * .0044) * .08 + washLift * .08;
+		islandPlayer.rotation.z = lerp(.12, .02, seaT) + washLift * .12;
+		islandPlayer.rotation.y = Math.PI + drift * .55 + Math.sin(elapsed * .002) * .03 * (1 - washT);
+		water.position.y = -.08 + Math.sin(elapsed * .0022) * .04;
+		water.material.opacity = .72 + Math.sin(elapsed * .0018) * .08 + washLift * .12;
+		water.material.color.setHex(washT > 0 ? 5941734 : 4172e3);
+		const baseCameraPos = new THREE.Vector3();
+		baseCameraPos.lerpVectors(CAM_START, CAM_END, eased);
+		baseCameraPos.x += cameraSway;
+		baseCameraPos.y += Math.sin(elapsed * .0017) * .008;
+		islandCamera.position.copy(baseCameraPos);
+		if (panT < 1) {
+			requestAnimationFrame(frame);
+		} else {
+			// トレーナーを起こして通常の待機ポーズに戻す
+			islandPlayer.rotation.x = 0;
+			islandPlayer.rotation.z = 0;
+			placeIslandPlayerAtSpawn();
+			// 2026/10/30 修正: 古い0.42直書きを廃止し、config.ts の定数 PLAYER_ISLAND_SCALE を使用
+			const endIntroScale = typeof PLAYER_ISLAND_SCALE !== "undefined" ? PLAYER_ISLAND_SCALE : window.PLAYER_ISLAND_SCALE ?? .62;
+			islandPlayer.scale.set(endIntroScale, endIntroScale, endIntroScale);
+			islandPlayer.userData.baseScale = endIntroScale;
+			if (islandPlayer.userData.characterPresentation) {
+				if (!islandPlayer.userData.characterPresentation.baseScale) {
+					islandPlayer.userData.characterPresentation.baseScale = new THREE.Vector3();
+				}
+				islandPlayer.userData.characterPresentation.baseScale.set(endIntroScale, endIntroScale, endIntroScale);
+			}
+			islandCamera.position.copy(CAM_END);
+			openingCutscenePlaying = false;
+			if (seaOverlayEl) seaOverlayEl.classList.remove("active");
+			if (typeof showDialogue === "function" && typeof STORY !== "undefined" && STORY.opening) {
+				showDialogue(STORY.opening, () => {
+					uiEls.forEach((el) => {
+						if (el) el.style.opacity = "1";
+					});
+				});
+			} else {
+				uiEls.forEach((el) => {
+					if (el) el.style.opacity = "1";
+				});
+			}
+		}
+	}
+	// 黒画面を数百ms見せてから、その裏でパン演出を開始しつつフェードアウトする
+	// 2026/08/02 修正: 以前は style.opacity='1' というインライン指定を残したまま
+	// classList.add('hidden')(CSS側のopacity:0)を後から効かせようとしていたが、
+	// インラインスタイルはCSSクラスより優先度が高いため永久に不透明のまま(=真っ黒画面が消えない)
+	// というバグがあった。opacityの制御をクラスだけに一本化し、最初の1コマだけtransitionを
+	// 切って瞬時に真っ黒にしてから、改めてフェードアウトのtransitionをかけ直す。
+	if (fadeEl) {
+		fadeEl.style.display = "block";
+		fadeEl.style.transition = "none";
+		fadeEl.classList.remove("hidden");
+		void fadeEl.offsetHeight;
+		fadeEl.style.transition = "";
+		requestAnimationFrame(() => {
+			requestAnimationFrame(() => {
+				fadeEl.classList.add("hidden");
+			});
+		});
+	}
+	setTimeout(() => requestAnimationFrame(frame), 300);
+}
+window.playArrivalCutscene = playArrivalCutscene;
+/**
+* ステージ選択画面で「出発する」を押した後に挟む、港から船で少し沖へ出る短い演出
+* (2026/08/17 追加、たくあんたくの提案。2026/09/10 追加: 乗船モーションを追加)。
+* ステージへ行くたびに毎回見る演出になるため、周回のテンポを崩さないよう合計4.2秒前後
+* (乗船0.7秒+カメラ演出2.7秒+暗転0.6秒×2)に収めている。
+* まず桟橋に立っているプレイヤーが船に乗り込む短いモーションを挟み(この間カメラは
+* 動かさず、乗り込む様子をそのまま見せる)、乗船が終わってから初めてカメラが船へ寄り
+* つつ沖を見せるパンを始める。パン中はプレイヤーも船と同じだけ動かして甲板に立ったまま
+* 一緒に沖へ進んでいるように見せ、そこで暗転してその裏でステージ本編のセットアップ
+* (setupFn)を呼んでからフェードインする。
+* 2026/12/05 追加(FTUEフォローアップ): 初回は従来どおり最後まで見せるが、2回目以降は
+* タップ/決定操作でスキップできるようにした(storyFlags.departureCutsceneSeenで判定し、
+* 右下に小さな案内を出す)。演出の中身自体は変えていない。
+* @param {function} setupFn - 暗転後に呼び出す、遷移先ステージのセットアップ関数
+*/
+function playDepartureCutscene(setupFn, destStageNo) {
+	// 2026/12/09 追加(会話選択肢の拡大): 各ステージへの初回出発時は、スイートポテトの
+	// 見送りを先に流す(演出本体はそのあと)。2026/12/10 変更(実機指摘): 返事の選択肢は
+	// 流れを止めるだけなので外し、セリフだけにした
+	if (destStageNo && typeof storyFlags !== "undefined" && typeof showDialogue === "function" && !storyFlags[`sendoff_stage${destStageNo}`]) {
+		storyFlags[`sendoff_stage${destStageNo}`] = true;
+		if (typeof saveGame === "function") saveGame(false);
+		showDialogue([{
+			name: "スイートポテト",
+			text: "行ってらっしゃい！ 気をつけてね。無事に帰ってきてね。"
+		}], () => playDepartureCutscene(setupFn, destStageNo));
+		return;
+	}
+	const fadeEl = document.getElementById("opening-fade");
+	const boat = islandPort && islandPort.userData ? islandPort.userData.boat : null;
+	closeStageSelectScreen();
+	islandOverlayEl.style.display = "flex";
+	resizeIslandCanvas();
+	// 通常の移動入力・カメラ追従を止める(漂着オープニング演出と同じロック変数を共用)
+	openingCutscenePlaying = true;
+	// --- スキップ対応 (2026/12/05 追加・FTUEフォローアップ) -------------------
+	// 初回は最後まで見せ、2回目以降はタップ/決定操作で暗転まで飛ばせる。
+	// 見たかどうかは storyFlags.departureCutsceneSeen(セーブ対象)で判定し、
+	// この関数に入った時点で「見た」扱いにしてフラグを立てる。
+	const skipHintEl = document.getElementById("departure-skip-hint");
+	const canSkipDeparture = typeof storyFlags !== "undefined" && !!storyFlags.departureCutsceneSeen;
+	if (typeof storyFlags !== "undefined" && !storyFlags.departureCutsceneSeen) {
+		storyFlags.departureCutsceneSeen = true;
+	}
+	let skipRequested = false;
+	let panFinished = false;
+	let departureFinished = false;
+	// 演出の締め処理(船・プレイヤーの復元→セットアップ→フェードイン)。
+	// 通常フロー(パン完了後の暗転タイマー)とスキップの両方から呼ばれるため、
+	// departureFinished で一度だけに制限する。
+	function finishDeparture() {
+		if (departureFinished) return;
+		departureFinished = true;
+		window.removeEventListener("pointerdown", onSkipPointerDown);
+		window.removeEventListener("keydown", onSkipKeyDown);
+		if (skipHintEl) skipHintEl.style.display = "none";
+		// 船を元の位置へ戻す(暗転中で見えないタイミングで戻すので違和感が出ない)
+		if (boat) {
+			boat.position.x = boatOriginalX;
+			boat.position.z = boatOriginalZ;
+			boat.position.y = 0;
+		}
+		// プレイヤーも乗船前の位置へ戻しておく(島に戻る際は別途スポーン地点へ再配置されるが、
+		// 万一そこを通らない経路があっても桟橋の外に置き去りにならないようにする保険)
+		islandPlayer.position.copy(playerBoardStart);
+		islandPlayer.rotation.y = playerBoardStartRotY;
+		if (typeof window.consumeActiveMeal === "function") window.consumeActiveMeal();
+		// 2026/12/10 修正(島オーバーレイ残留の根治): セットアップ関数が例外を投げると
+		// closeIslandOverlay() に到達せず、島オーバーレイが表示されたまま残り、
+		// メインループが島分岐を取り続けてフィールド更新が止まっていた
+		// (e2eの「島オーバーレイ残留でフィールド更新が止まる」の正体)。
+		// セットアップに失敗したら島へ戻して通常操作を再開し、再出発できるようにする。
+		try {
+			setupFn();
+		} catch (err) {
+			console.error("ステージのセットアップに失敗しました", err);
+			openingCutscenePlaying = false;
+			if (fadeEl) {
+				fadeEl.style.transition = "none";
+				fadeEl.classList.remove("hidden");
+				void fadeEl.offsetHeight;
+				fadeEl.style.transition = `opacity ${FADE_MS}ms ease`;
+				requestAnimationFrame(() => fadeEl.classList.add("hidden"));
+			}
+			openIslandOverlay();
+			showToast("ステージへ行けなかった……島に戻ったよ");
+			return;
+		}
+		closeIslandOverlay();
+		openingCutscenePlaying = false;
+		// 2026/12/07 追加(ロード画面の見直し): セットアップが終わったら、行き先名と
+		// そのステージの種族に合う豆知識つきのロード画面を見せてからステージへ入る。
+		// 暗転(fadeEl)はロード画面を覆っているので、先にロード画面を出してから
+		// 暗転を解くと、黒→ロード画面→ステージの順で滑らかに切り替わる。
+		// ロード画面の表示中はフィールドの時間が止まるため、入力は競合しない。
+		if (typeof window.showTransitionLoading === "function" && typeof window.hideTransitionLoading === "function" && typeof destStageNo === "number") {
+			const destInfo = typeof window.getStageLoadingInfo === "function" ? window.getStageLoadingInfo(destStageNo) : null;
+			window.showTransitionLoading("stage", {
+				title: `${destInfo ? destInfo.name : "？？？"}へ移動中……`,
+				tipContext: {
+					kind: "stage",
+					species: destInfo ? destInfo.species : []
+				}
+			});
+			window.hideTransitionLoading();
+		}
+		if (fadeEl) {
+			fadeEl.style.transition = "none";
+			fadeEl.classList.remove("hidden");
+			void fadeEl.offsetHeight;
+			fadeEl.style.transition = `opacity ${FADE_MS}ms ease`;
+			requestAnimationFrame(() => fadeEl.classList.add("hidden"));
+		}
+	}
+	function requestSkipDeparture() {
+		if (!canSkipDeparture || skipRequested || panFinished || departureFinished) return;
+		skipRequested = true;
+		if (skipHintEl) skipHintEl.style.display = "none";
+		// 通常の暗転(FADE_MS)より速い専用の速さで黒くして、すぐ締め処理へ進む
+		if (fadeEl) {
+			fadeEl.style.display = "block";
+			fadeEl.style.transition = "none";
+			fadeEl.classList.add("hidden");
+			void fadeEl.offsetHeight;
+			fadeEl.style.transition = "opacity 250ms ease";
+			requestAnimationFrame(() => fadeEl.classList.remove("hidden"));
+		}
+		setTimeout(finishDeparture, 280);
+	}
+	function onSkipPointerDown() {
+		requestSkipDeparture();
+	}
+	function onSkipKeyDown(e) {
+		const k = (e.key || "").toLowerCase();
+		if (k === "z" || k === "enter" || k === " ") requestSkipDeparture();
+	}
+	if (canSkipDeparture) {
+		if (skipHintEl) {
+			skipHintEl.textContent = typeof isCoarsePointerDevice === "function" && isCoarsePointerDevice() ? "タップでスキップ" : "クリック / Z・Enter・Space でスキップ";
+			skipHintEl.style.display = "block";
+		}
+		window.addEventListener("pointerdown", onSkipPointerDown);
+		window.addEventListener("keydown", onSkipKeyDown);
+	}
+	// 港から見て沖(島の外側)へ向かう方向。桟橋の向き(rotation.y設定時)と同じ考え方で、
+	// 島の中心(0,0)からPORT_POSへ向かうベクトルをそのまま「沖側」として扱う。
+	const portLen = Math.hypot(PORT_POS.x, PORT_POS.z) || 1;
+	const outX = PORT_POS.x / portLen, outZ = PORT_POS.z / portLen;
+	const boatWorldPos = new THREE.Vector3();
+	if (boat) boat.getWorldPosition(boatWorldPos);
+	else boatWorldPos.set(PORT_POS.x, .4, PORT_POS.z);
+	const CAM_START = islandCamera.position.clone();
+	const CAM_END = new THREE.Vector3(boatWorldPos.x + outX * 1.6, 2, boatWorldPos.z + outZ * 1.6 + 2.2);
+	const LOOK_START = boatWorldPos.clone().add(new THREE.Vector3(0, .5, 0));
+	const LOOK_END = new THREE.Vector3(boatWorldPos.x + outX * 8, .5, boatWorldPos.z + outZ * 8);
+	const boatOriginalX = boat ? boat.position.x : null;
+	const boatOriginalZ = boat ? boat.position.z : null;
+	const boatTargetWorld = new THREE.Vector3();
+	// --- 乗船モーション(桟橋 → 船の甲板) ---------------------------------
+	// 呼び出し時点でプレイヤーは港の近く(dist<=2.2)に立って港の方を向いているので、
+	// そこから船の甲板の上、桟橋寄りの位置まで少し歩かせてから船を出す。
+	const BOARD_MS = 1100;
+	const playerBoardStart = islandPlayer.position.clone();
+	const playerBoardStartRotY = islandPlayer.rotation.y;
+	// 船の甲板上面のワールド座標 (deck height: 0.34 + 0.05 = 0.39)
+	const deckHeight = .39;
+	// 2026/10/08 修正: マスト(甲板中央の少し桟橋寄り)がプレイヤーの身体と重なって「頭からマストが生えて」
+	// 見えていたので、立ち位置をマストの手前(桟橋寄り=とも側)へ少しずらす。
+	const BOARD_STAND_OFFSET = .55;
+	const boardTarget = new THREE.Vector3(boatWorldPos.x - outX * BOARD_STAND_OFFSET, boatWorldPos.y + deckHeight, boatWorldPos.z - outZ * BOARD_STAND_OFFSET);
+	const sailDirectionAngle = Math.atan2(outX, outZ);
+	const boardAngle = Math.atan2(boardTarget.x - playerBoardStart.x, boardTarget.z - playerBoardStart.z);
+	let boardRotDiff = boardAngle - playerBoardStartRotY;
+	while (boardRotDiff < -Math.PI) boardRotDiff += Math.PI * 2;
+	while (boardRotDiff > Math.PI) boardRotDiff -= Math.PI * 2;
+	// 桟橋と船の両方が見える横からのアングルへパン
+	const BOARD_CAM_START = islandCamera.position.clone();
+	const perpX = -outZ, perpZ = outX;
+	const boardMidpoint = new THREE.Vector3().lerpVectors(playerBoardStart, boardTarget, .5);
+	const BOARD_CAM_END = boatWorldPos.clone().add(new THREE.Vector3(perpX * 3 + outX * .4, 2.1, perpZ * 3 + outZ * .4));
+	const BOARD_LOOK_START = playerBoardStart.clone().add(new THREE.Vector3(0, .6, 0));
+	const BOARD_LOOK_END = boardMidpoint.clone().add(new THREE.Vector3(0, .5, 0));
+	const boardLookNow = new THREE.Vector3();
+	const PAN_MS = 2700;
+	const FADE_MS = 600;
+	const lookNow = new THREE.Vector3();
+	function boardFrame(now) {
+		if (!openingCutscenePlaying || skipRequested) return;
+		const elapsed = now - tBoard0;
+		const t = Math.min(1, elapsed / BOARD_MS);
+		const eased = 1 - Math.pow(1 - t, 2);
+		// 桟橋と船が両方フレームに入る専用アングルへ軽くパンしながら、
+		// 桟橋を歩いて船に乗り込む様子をはっきり見せる。
+		islandCamera.position.lerpVectors(BOARD_CAM_START, BOARD_CAM_END, eased);
+		boardLookNow.lerpVectors(BOARD_LOOK_START, BOARD_LOOK_END, eased);
+		islandCamera.lookAt(boardLookNow);
+		islandPlayer.position.x = lerp(playerBoardStart.x, boardTarget.x, eased);
+		islandPlayer.position.z = lerp(playerBoardStart.z, boardTarget.z, eased);
+		// 歩いている感じを出す小刻みな上下動(乗り込み終わりで自然に甲板へ着地)
+		islandPlayer.position.y = lerp(playerBoardStart.y, boardTarget.y, eased) + Math.abs(Math.sin(t * Math.PI * 4)) * .05 * (1 - t);
+		// 乗り込み中は進行方向へ回転、乗り込み完了間際に沖の出港方向へ身体を向ける
+		islandPlayer.rotation.y = lerp(playerBoardStartRotY + boardRotDiff * eased, sailDirectionAngle, t * t);
+		if (t < 1) {
+			requestAnimationFrame(boardFrame);
+		} else {
+			// 乗船が終わったところで、沖へのパン・出航演出を開始
+			islandPlayer.position.copy(boardTarget);
+			islandPlayer.rotation.y = sailDirectionAngle;
+			CAM_START.copy(islandCamera.position);
+			t0 = performance.now();
+			requestAnimationFrame(frame);
+		}
+	}
+	const tBoard0 = performance.now();
+	let t0 = 0;
+	function frame(now) {
+		if (!openingCutscenePlaying || skipRequested) return;
+		const elapsed = now - t0;
+		const panT = Math.min(1, elapsed / PAN_MS);
+		const eased = 1 - Math.pow(1 - panT, 2);
+		islandCamera.position.lerpVectors(CAM_START, CAM_END, eased);
+		lookNow.lerpVectors(LOOK_START, LOOK_END, eased);
+		islandCamera.lookAt(lookNow);
+		// 船も少しずつ沖へ滑り出していく
+		// 2026/10/08 修正(船問題の根本原因): boat は islandPort(Y回転している)の子なので、
+		// boat.position はポートのローカル座標。そこへワールドの沖方向ベクトル(outX/outZ)を
+		// そのまま足していたため、ポートの回転ぶんだけ船とプレイヤーの進む向きがずれ、
+		// 出航の途中からプレイヤーが船の外(海の上)に取り残されていた。
+		// 船の目標位置は先にワールド座標で決め、parent.worldToLocal でローカルへ変換して反映する。
+		const SAIL_DIST = 6.4;
+		const bobOffset = Math.sin(elapsed * .006) * .05;
+		if (boat) {
+			boatTargetWorld.set(boatWorldPos.x + outX * eased * SAIL_DIST, 0, boatWorldPos.z + outZ * eased * SAIL_DIST);
+			if (boat.parent) {
+				boat.parent.updateWorldMatrix(true, false);
+				boat.parent.worldToLocal(boatTargetWorld);
+			}
+			boat.position.x = boatTargetWorld.x;
+			boat.position.z = boatTargetWorld.z;
+			boat.position.y = bobOffset;
+		}
+		// プレイヤーは乗船時に立った甲板の位置関係を保ったまま、船と同じだけ沖へ動かす
+		islandPlayer.position.x = boardTarget.x + outX * eased * SAIL_DIST;
+		islandPlayer.position.z = boardTarget.z + outZ * eased * SAIL_DIST;
+		islandPlayer.position.y = boardTarget.y + bobOffset;
+		islandPlayer.rotation.y = sailDirectionAngle;
+		if (panT < 1) {
+			requestAnimationFrame(frame);
+			return;
+		}
+		panFinished = true;
+		// 暗転(通常のCSS既定(1.4s)より速い、この演出専用の速さに上書きする)
+		if (fadeEl) {
+			fadeEl.style.display = "block";
+			fadeEl.style.transition = "none";
+			fadeEl.classList.add("hidden");
+			void fadeEl.offsetHeight;
+			fadeEl.style.transition = `opacity ${FADE_MS}ms ease`;
+			requestAnimationFrame(() => fadeEl.classList.remove("hidden"));
+		}
+		setTimeout(finishDeparture, FADE_MS + 60);
+	}
+	requestAnimationFrame(boardFrame);
+}
+window.playDepartureCutscene = playDepartureCutscene;
+/* ---------------------------------------------------------
+島オーバーレイの開閉
+--------------------------------------------------------- */
+let islandOverlayOpen = true;
+const islandOverlayEl = document.getElementById("island-overlay");
+const hudEl = document.getElementById("hud");
+const partyPanelEl = document.getElementById("party-panel");
+/* ---------------------------------------------------------
+#party-panel の折りたたみ (2026/08/12 追加)
+探索中、常に全開のパーティカード列がフィールドの視界を塞いでいたとの指摘を受け、
+見出しタップで開閉できるようにした。タッチ端末(スマホ・タブレット)では
+初期状態を折りたたみにして、最初から視界の邪魔にならないようにする。
+PC(マウス操作)では従来通り最初から展開した状態にする。
+--------------------------------------------------------- */
+const partyPanelHeaderEl = document.getElementById("party-panel-header");
+if (partyPanelHeaderEl && partyPanelEl) {
+	partyPanelHeaderEl.addEventListener("click", () => {
+		partyPanelEl.classList.toggle("collapsed");
+	});
+	// 2026/08/12 修正: (hover:none)+(pointer:coarse)だけの判定だと、端末/ブラウザに
+	// よっては正しく検出できず、スマホなのに展開状態のまま(dpad等と重なって邪魔)になる
+	// 報告があったため、画面幅(700px以下)も合わせて判定するようにした。
+	// 2026/08/13 修正: main.js で付与される .is-touch-device (ontouchstart/
+	// maxTouchPoints による直接判定)もOR条件に加え、メディアクエリが効かない
+	// 端末でも確実に初期状態を折りたたみにする
+	const looksLikeTouchDevice = window.matchMedia("(hover: none) and (pointer: coarse)").matches || window.matchMedia("(max-width: 700px)").matches || document.documentElement.classList.contains("is-touch-device");
+	if (looksLikeTouchDevice) {
+		partyPanelEl.classList.add("collapsed");
+	}
+}
+/* ---------------------------------------------------------
+スタミナ制度 (2026/07/26 追加, 2026/08/01 胃袋システムへ移行)
+戦闘のたびに1消費し、0になると新しい戦闘に挑めなくなる。
+2026/08/01以降: 壁時計での自動回復・島にもどるだけでの胃袋の全回復は廃止。
+胃袋の回復は食べ物で行う(下記 regenStamina は現在は no-op)。
+なお HP・MP は 2026/12/09 から島に戻ると全回復する(openIslandOverlay)。
+探索中のHP・MP回復は、いやしのいずみ・戦闘中の回復技・回復アイテムで行う。
+--------------------------------------------------------- */
+let stamina = MAX_STAMINA;
+let lastStaminaTick = Date.now();
+/**
+* (2026/08/01 廃止: 胃袋システム導入により、壁時計での自動回復は行わない)
+* 「食べなくても待てば解決する」を防ぐための確定仕様(11_胃袋システム シート item7)。
+* 関数自体は既存の呼び出し箇所を壊さないよう残すが、中身は何もしない。
+* 回復は performEatFromBox() / grantEmergencyFood() (js/stomach.js) からのみ行う。
+*/
+function regenStamina() {
+	lastStaminaTick = Date.now();
+}
+/** スタミナを消費する (戦闘開始時に呼ぶ) */
+function consumeStamina(amount) {
+	stamina = Math.max(0, stamina - amount);
+	updateStaminaUI();
+}
+/** スタミナ表示を更新する (フィールドHUD・島画面の両方) */
+function updateStaminaUI() {
+	const text = `${stamina}/${MAX_STAMINA}`;
+	const fieldEl = document.getElementById("stamina-count");
+	const islandEl = document.getElementById("stamina-count-island");
+	if (fieldEl) fieldEl.textContent = text;
+	if (islandEl) islandEl.textContent = text;
+	const badge = document.getElementById("stamina-badge");
+	// 2026/12/03 修正(小バグS6): low(赤)のしきい値を ≤3 から ≤1 にする。
+	// MAX_STAMINA が 3 なので、以前は常に赤だった。
+	if (badge) badge.classList.toggle("low", stamina <= 1);
+}
+updateStaminaUI();
+// 他のファイルからも参照できるよう公開
+window.regenStamina = regenStamina;
+window.consumeStamina = consumeStamina;
+function openIslandOverlay() {
+	// 2026/12/10 追加(設定の効き点検): 島へ戻るたびに通貨・胃袋の表示を実数へ合わせ直す。
+	// 付与側で表示更新を漏らした経路があっても、島の表示が古いまま残らないようにする。
+	if (typeof updateCurrencyUI === "function") updateCurrencyUI();
+	updateStaminaUI();
+	// 2026/12/03 追加(dk): 夜の街灯・ホタル・夜の釣り場マーカーを置く(初回だけ。中で一度きりにする)。
+	if (typeof window.mountIslandStreetlights === "function") window.mountIslandStreetlights();
+	if (typeof window.mountIslandFireflies === "function") window.mountIslandFireflies();
+	if (typeof window.mountNightFishingSpot === "function") window.mountNightFishingSpot();
+	// 食べ物由来の総攻撃属性はステージ中だけ有効。島へ戻ったら次のステージ用に消去する。
+	if (typeof window.resetActiveBattleNutrient === "function") window.resetActiveBattleNutrient();
+	// 2026/08/17 追加(バグ対策): 島に戻る=ステージ探索の場面が終わるタイミングなので、
+	// ここでも世代を進めておく。ステージ内でsetTimeout()予約されたストーリー演出が
+	// 島に戻った後に誤発火するのを防ぐ (story.js の scopedStoryTimeout() を参照)。
+	if (typeof mazeSceneGeneration === "number") {
+		mazeSceneGeneration++;
+		window.mazeSceneGeneration = mazeSceneGeneration;
+	}
+	// 2026/08/19 追加(重大バグ対策): ボス撃破後、金の宝箱を取り忘れた場合の保険として
+	// scheduleBossReturn()が「N秒後に自動で島へ戻す」setTimeoutを仕込む(battle-ui.js)。
+	// ところが、その保険タイマーが発火する前にプレイヤーが「リタイア」等で自力で
+	// 先に島へ戻ってしまうと、このタイマーは誰にも解除されないままバックグラウンドに
+	// 残り続けていた。そのため、島で買い物をしている最中や、続けて次のステージへ
+	// 出発した直後に、忘れた頃になって突然 openIslandOverlay() が二重に発火し、
+	// 「しまに戻ってきた！」というトーストと共に、遊んでいる最中の全く別の画面
+	// (次のダンジョン探索中など)から問答無用で島へ強制送還されるという事故になっていた。
+	// 島へ戻るこの関数を通るタイミングで、その保険タイマーが残っていれば必ず解除する。
+	if (typeof bossReturnTimeoutId !== "undefined" && bossReturnTimeoutId) {
+		clearTimeout(bossReturnTimeoutId);
+		bossReturnTimeoutId = null;
+	}
+	if (typeof bossReturnScheduled !== "undefined") bossReturnScheduled = false;
+	// 2026/12/09 追加(会話選択肢の拡大): 新しいステージをクリアして島へ戻ったときは、
+	// スイートポテトの出迎えを出す(ステージごとに1回。タイトル表示中は出さない)
+	setTimeout(() => {
+		try {
+			// 2026/12/10 修正: 900msの間に島を出ていたら出迎えを出さない
+			// (探索中に会話が始まるのを防ぐ。既読フラグも立てないので次回帰還で出る)
+			if (!islandOverlayOpen) return;
+			if (document.body.classList.contains("title-screen-active")) return;
+			if (typeof showDialogue !== "function" || typeof storyFlags === "undefined") return;
+			if (typeof dialogueOpen !== "undefined" && dialogueOpen) return;
+			const highest = typeof getHighestClearedStageNo === "function" ? getHighestClearedStageNo() : 0;
+			if (highest < 1 || storyFlags[`welcomed_stage${highest}`]) return;
+			storyFlags[`welcomed_stage${highest}`] = true;
+			if (typeof saveGame === "function") saveGame(false);
+			// 2026/12/10 変更(実機指摘): 返事の選択肢は流れを止めるだけなので外し、セリフだけにした
+			showDialogue([{
+				name: "スイートポテト",
+				text: "おかえりなさい！ 無事でよかった。まずは温かいごはんにしましょう。"
+			}]);
+		} catch (e) {}
+	}, 900);
+	// 2026/11/21 追加(バグ対策): ステージ16を初めてクリアしたあとの「エンディング」の予約が残っていれば、島を開く前に流す。
+	// エンディングは本来「ボス撃破後に島へ戻る処理(returnToIslandAfterBoss)」から流れるが、宝箱を待たずに
+	// リタイア等で自力で島へ戻ると、その処理を通らない。予約だけが残ると、あとで別のボスを倒した時に
+	// 突然エンディングが出てしまう(上の保険タイマーの件と同じ種類の持ち越し)。閉じたあとに、もう一度この関数が呼ばれる。
+	if (typeof window.playEndingIfPending === "function" && window.playEndingIfPending(() => openIslandOverlay())) return;
+	// 2026/12/09 追加(ボスラッシュ20連戦): 挑戦中に島へ戻る経路(リタイア等)では挑戦を終えて記録を残す。
+	// 制覇・全滅の正規経路では既に挑戦が閉じているので何もしない。
+	if (typeof window.onBossRushRunInterrupted === "function") window.onBossRushRunInterrupted();
+	// 2026/12/10 追加(無限の島): 挑戦中に島へ戻る経路では挑戦を終えて記録を残す。
+	if (typeof window.onInfiniteRunInterrupted === "function") window.onInfiniteRunInterrupted();
+	// 制覇後の感謝シーンと、ゲート出現のタケオ連絡は島を開く前に流す(エンディングと同じ作法)。
+	if (typeof window.maybeBossRushIslandScene === "function" && window.maybeBossRushIslandScene(() => openIslandOverlay())) return;
+	// 2026/12/10 追加(無限の島): 制覇後の感謝シーンと、霧の島出現のタケオ連絡も島を開く前に流す。
+	if (typeof window.maybeInfiniteIslandScene === "function" && window.maybeInfiniteIslandScene(() => openIslandOverlay())) return;
+	// 島へ戻るとき、操作中の釣り確認だけは残らないよう閉じる。
+	const fishingStartConfirm = document.getElementById("fishing-start-confirm-panel");
+	if (fishingStartConfirm) fishingStartConfirm.style.display = "none";
+	// 2026/08/14 追加(防御): 学びの回廊の鳥居ヒント(corridor-talk-hint)は
+	// updateCorridorEntranceProximity()が「近づいた/離れた」でしか出し分けておらず、
+	// 回廊クリア直後(入口のすぐ近く)に島へ戻ると display:block が残ったまま
+	// 島マップ上に「はなしかける」ヒントが浮いてしまうバグがあったため、
+	// 他の確認パネルと同様ここで必ず閉じる。
+	if (typeof updateCorridorHint === "function") updateCorridorHint(false);
+	if (typeof fishingStartConfirmOpen !== "undefined") fishingStartConfirmOpen = false;
+	// 2026/09/01 追加: 上の一括リセットはローカル変数だけを書き換えており、window側
+	// (maze-generate.ts側のガードが実際に見ている値)が更新されないままだった。もし
+	// このリセットの直前にどれかの確認パネルが開いていた場合、window側の値だけが
+	// true のまま取り残され、以後そのスポット種別の判定が「戦闘中/確認中」扱いに
+	// なって永久にブロックされ続けるバグになっていた。念のため両方を同期しておく。
+	window.fishingStartConfirmOpen = false;
+	// 2026/09/01 修正: 宝箱・回復スポット確認は汎用ConfirmDialog(confirm-dialog.ts)に
+	// 移行したので、そちらをまとめて閉じる(コールバックは呼ばずただ閉じるだけでよい)。
+	// 2026/09/03 追記: ボスの間ゲート確認も同じく移行済みのため、これで一緒にカバーされる。
+	if (typeof closeConfirmDialog === "function") closeConfirmDialog();
+	// 2026/08/10 修正(重要バグ): 学びの回廊(神社アリーナ)の途中でリタイアやボス撃破などにより
+	// reloadCurrentStage() を経由せずに島へ戻るケースがあり、その場合 currentMapMode が
+	// 'corridor' のまま残ってしまっていた。main.js のボスの間ゲート判定は
+	// currentMapMode === 'stage' の時しか動かないため、これが原因で「次のステージに入っても
+	// ボスの間のゲートが一切反応しない」という致命的なバグが起きていた。
+	// 島に戻るタイミングで必ずリセットし、道半ばの回廊状態も片付ける。
+	if (typeof currentMapMode !== "undefined" && currentMapMode === "corridor") {
+		currentMapMode = "stage";
+		if (typeof shrineGates !== "undefined") shrineGates = [];
+		if (typeof shrineQuizzes !== "undefined") shrineQuizzes = [];
+		if (typeof shrineAnswers !== "undefined") shrineAnswers = [];
+		if (typeof corridorReturnState !== "undefined") corridorReturnState = null;
+		const sq = document.getElementById("shrine-quiz-modal");
+		if (sq) sq.style.display = "none";
+		const sr = document.getElementById("shrine-result-modal");
+		if (sr) sr.style.display = "none";
+		if (typeof dialogueOpen !== "undefined") dialogueOpen = false;
+		document.body.classList.remove("dialogue-active");
+		window.dialogueOpen = false;
+	}
+	// 2026/08/10 追加: 証の祭壇(ステージ10)やEXステージの戦闘中にリタイアした場合も、
+	// 同じ理由(corridorの時と同様)でcurrentMapModeを必ず'stage'に戻し、道半ばの状態を片付ける。
+	if (typeof currentMapMode !== "undefined" && (currentMapMode === "altar" || currentMapMode === "bossArena")) {
+		currentMapMode = "stage";
+		if (typeof altarGates !== "undefined") altarGates = [];
+		if (typeof altarReturnTimeoutId !== "undefined" && altarReturnTimeoutId) {
+			clearTimeout(altarReturnTimeoutId);
+			altarReturnTimeoutId = null;
+		}
+		if (typeof dialogueOpen !== "undefined") dialogueOpen = false;
+		document.body.classList.remove("dialogue-active");
+		window.dialogueOpen = false;
+	}
+	islandOverlayOpen = true;
+	// 2026/12/11 追加(獲得台帳): クリア演出が待っていない島帰還(全滅・リタイア・中断)は
+	// 獲得一覧を出さないので台帳を捨てる。ボスラッシュ・無限の島の制覇は
+	// 島を開いたあとに結果を出すため、ここでは捨てない。
+	if (!window.pendingStageClearCelebration && typeof window !== "undefined" && typeof window.getStageRunLedgerKind === "function" && typeof window !== "undefined" && typeof window.discardStageRunLedger === "function") {
+		const ledgerKind = window.getStageRunLedgerKind();
+		if (ledgerKind === "main" || ledgerKind === "event" || ledgerKind === "stage") {
+			window.discardStageRunLedger();
+		}
+	}
+	const stageGuideHintEl = document.getElementById("stage-guide-hint");
+	if (stageGuideHintEl) stageGuideHintEl.style.display = "none";
+	if (typeof window.triggerSceneFadeReveal === "function") window.triggerSceneFadeReveal();
+	if (islandOverlayEl) islandOverlayEl.style.display = "flex";
+	if (hudEl) hudEl.style.display = "none";
+	const stBadge = document.getElementById("stamina-badge");
+	if (stBadge) stBadge.style.display = "none";
+	const stage11VignetteEl = document.getElementById("stage11-vignette");
+	if (stage11VignetteEl) stage11VignetteEl.style.display = "none";
+	const stage11TimerBadgeEl = document.getElementById("stage11-timer-badge");
+	if (stage11TimerBadgeEl) stage11TimerBadgeEl.style.display = "none";
+	// 2026/12/11 追加: ステージ7の熱ゲージ・ステージ6の潮バッジ・追跡の暗転も
+	// 島帰還の片付けで消す (毎フレーム判定と二重に守り、場面遷移で残さない)
+	if (typeof window.hideStage7HeatGauge === "function") window.hideStage7HeatGauge();
+	const stage6TideBadgeEl = document.getElementById("stage6-tide-badge");
+	if (stage6TideBadgeEl) stage6TideBadgeEl.style.display = "none";
+	const chaseVignetteEl = document.getElementById("chase-vignette");
+	if (chaseVignetteEl) chaseVignetteEl.style.display = "none";
+	if (partyPanelEl) partyPanelEl.style.display = "none";
+	const mmw = document.getElementById("minimap-wrap");
+	if (mmw) mmw.style.display = "none";
+	const mmz = document.getElementById("minimap-zoom-overlay");
+	if (mmz) mmz.style.display = "none";
+	const exploreMenu1 = document.getElementById("explore-menu-buttons");
+	if (exploreMenu1) exploreMenu1.style.display = "none";
+	minimapZoomOpen = false;
+	resizeIslandCanvas();
+	// 修正: 以前は (0,0,1.6) が噴水の当たり判定(半径2.05+余白0.42)の内側だったため、
+	// ステージクリアで島に戻るたびに噴水にめり込んで動けなくなっていた。
+	// 初期スポーン地点と同じ (0,0,3.6) に統一して解消する (2026/07/25 修正)
+	// 2026/12/09 追加: 動かせる飾りが出現地点の上にあっても詰まらないよう、
+	// 重なっていたら近くの空いた場所へずらす(placeIslandPlayerAtSpawn)。
+	placeIslandPlayerAtSpawn();
+	islandPlayer.rotation.y = Math.PI;
+	// 2026/10/23 追加: 出航演出のカメラ(沖の海を向いた位置)が残ったまま島に戻ると、最初の会話イベント中に
+	// 海しか映らなかった。島を開く瞬間にプレイヤーの後ろへ合わせる(漂着オープニングは直後に自前で上書きする)
+	followIslandCamera(true);
+	resetFieldAtmosphere();
+	refreshItemShopLockVisual();
+	refreshDiamondShopLockVisual();
+	refreshFusionShopLockVisual();
+	// 2026/09/02 追加: ステージ11はmaze-stage10.ts側から直接unlocked=trueにする特殊な
+	// 解放ルートを持っており、通常のunlockNextStageAndSave()を経由しないため
+	// refreshIslandBoundary()が呼ばれない。島の広さが毎ステージクリアで変わるようになった
+	// 今、これを放置すると境界の岩・桟橋の食い込み位置が古いまま残ってしまうことがあるため、
+	// 島を開くたびに念のため再同期しておく(安価な処理なので毎回呼んでも問題ない)。
+	if (typeof syncIslandBoundaryVisuals === "function" && typeof getCurrentIslandRadius === "function") {
+		syncIslandBoundaryVisuals(getCurrentIslandRadius());
+	}
+	if (typeof playBgm === "function") playBgm(BGM_PATHS.island);
+	if (typeof regenStamina === "function") regenStamina();
+	if (typeof tickAllFreshness === "function") tickAllFreshness();
+	if (typeof clearActiveFoodPoison === "function") clearActiveFoodPoison();
+	// 2026/12/09 追加(ユーザー決定): 島に戻ったらパーティ全員のHP・MPを全回復する
+	// (倒れた仲間も復活する。胃袋は対象外で、ステージ入場の門番はそのまま)。
+	// 探索中の消耗はステージ内だけの駆け引きになり、島は休憩の拠点になる。
+	if (typeof healPartyFully === "function" && healPartyFully()) {
+		if (typeof SFX !== "undefined" && typeof SFX.heal === "function") SFX.heal();
+		showToast("❤ 島にもどって、みかた全員の HP・MP が かんぜんかいふくした！");
+		if (typeof saveGame === "function") saveGame(false);
+		// 2026/12/09 追加(実機指摘): 回復したことが見た目で分かるよう、主人公の
+		// 回復モーションと緑の光の粒をトーストと同じタイミングで出す。
+		playIslandHealAnimation();
+	}
+	takeoNPC.visible = !(typeof storyFlags !== "undefined" && storyFlags.seenTakeoCurseAftermath);
+	checkStage4AftermathEvent();
+	checkStage5AftermathEvent();
+	checkStage9EndingEvent();
+	checkShopRevealEvents();
+	// 2026/12/03 追加(cn): 初めて装備を手に入れたときの案内。島に戻ったタイミングで出すので、
+	// 宝箱・店・合成・イベントのどの入手経路でも出るし、装備を持っている既存セーブでも出る。
+	if (typeof window.maybeShowEquipGuide === "function") window.maybeShowEquipGuide();
+	if (typeof window.checkIslandMenuUnlockTutorials === "function") window.checkIslandMenuUnlockTutorials();
+	// 2026/12/08 追加(全図鑑達成報酬): 全図鑑達成のお祝いシーン(達成後に島へ戻ったとき1回だけ)
+	if (typeof window.checkDexCompleteCelebration === "function") window.checkDexCompleteCelebration();
+	// 島に着いたタイミングでだけ、今日のログインボーナスを表示する。
+	if (typeof window.checkLoginBonus === "function") window.checkLoginBonus();
+	// 2026/12/03 追加: 7日目のログインボーナスをすでに受け取り済みのセーブには、
+	// 次に島へ戻ったときに一度だけイベントステージの紹介を出す。
+	if (typeof window.checkLoginBonusDay7Intro === "function") window.checkLoginBonusDay7Intro();
+	// 2026/12/03 追加(cw): 解放されたばかりのイベントステージがあれば、島に戻ったときに一度だけ知らせる。
+	checkEventStageUnlockNotice();
+	// 2026/12/05 追加(曜日イベント Phase 1): 曜日イベントの「きょうは◯◯の日」を1日1回だけ知らせる。
+	if (typeof window.checkEventWeekdayNotice === "function") window.checkEventWeekdayNotice();
+	// 2026/12/05 追加(FTUE監査): 島チュートリアルのツアー途中でリロードした場合の復帰。
+	// ツアー状態はメモリ上にしか無いため、続きから開いた島ではツアーを張り直す
+	// (このままでは港の「最初の仲間お絵かきイベント」が二度と発生しなくなる)。
+	if (typeof window.maybeResumeIslandTutorialTour === "function") window.maybeResumeIslandTutorialTour();
+	// 2026/12/09 追加(ユーザー決定): つりざおの追いつき導線。チュートリアルを通らなかった
+	// セーブでも、ステージ4解放後の島帰還でタケオ(不在時はスイートポテト)から竿を受け取れる。
+	if (typeof window.checkTakeoRodGiftCatchUp === "function") window.checkTakeoRodGiftCatchUp();
+}
+/**
+* 新しく開いた店の紹介 (2026/10/23 追加)。
+* 以前は、店が解放されたことを知らせるのはステージクリア時の小さなトーストだけ(戦闘のリザルトの最中で見逃しやすい)で、
+* 島に戻ると建物が黙って増えているだけだった。いまは島に戻って最初の1回だけ、
+*   1) 新しい店の上に光の柱が立ち  2) 話し手(タケオ、島を離れたあとはスイートポテト)が場所と何ができる店かを話す。
+* 会話は同時に2つ流れると後の方で上書きされるため、ステージ4の後日談などの既存イベントが終わって島が静かになるまで待つ。
+* 既にその先まで進んでいるセーブ(店を前から知っている人)には出さず、黙って「見た」ことにする。
+*/
+const SHOP_REVEALS = [
+	{
+		id: "itemShop",
+		flag: "seenShopReveal_itemShop",
+		stageNo: 3,
+		pos: {
+			x: 6.5,
+			z: -2.6
+		},
+		color: 0xffd24a,
+		visitedFlags: []
+	},
+	{
+		id: "diamondShop",
+		flag: "seenShopReveal_diamondShop",
+		stageNo: 5,
+		pos: {
+			x: 0,
+			z: -6.6
+		},
+		color: 6740479,
+		visitedFlags: ["seenDiamondShopMerchantIntro"]
+	},
+	{
+		id: "fusionShop",
+		flag: "seenShopReveal_fusionShop",
+		stageNo: 8,
+		pos: {
+			x: -6.5,
+			z: -2.6
+		},
+		color: 0xc77dff,
+		visitedFlags: ["seenFusionShopExplain", "seenFusionShopMerchantIntro"]
+	}
+];
+let shopRevealWatchId = null;
+/** この店の解放から「ステージ1つぶん」より先まで進んでいる(=店を前から知っている)セーブか */
+function isShopRevealStale(r) {
+	if (r.visitedFlags.some((f) => typeof storyFlags !== "undefined" && storyFlags[f])) return true;
+	const highest = typeof STAGES !== "undefined" ? Math.max(0, ...STAGES.filter((s) => s.unlocked).map((s) => s.no)) : 0;
+	return highest > r.stageNo + 1;
+}
+function isShopUnlockedForReveal(id) {
+	if (id === "itemShop") return typeof isItemShopUnlocked === "function" && isItemShopUnlocked();
+	if (id === "diamondShop") return typeof isDiamondShopUnlocked === "function" && isDiamondShopUnlocked();
+	if (id === "fusionShop") return typeof isFusionShopUnlocked === "function" && isFusionShopUnlocked();
+	return false;
+}
+function checkShopRevealEvents() {
+	if (typeof storyFlags === "undefined" || typeof showDialogueOnce !== "function") return;
+	let next = null;
+	for (const r of SHOP_REVEALS) {
+		if (storyFlags[r.flag] || !isShopUnlockedForReveal(r.id)) continue;
+		if (isShopRevealStale(r)) {
+			storyFlags[r.flag] = true;
+			continue;
+		}
+		if (!next) next = r;
+	}
+	if (!next) {
+		// 2026/12/09 夜間点検で修正: 紹介する店が無い場合も古い待ちタイマーを止める。
+		// 止めないと、セーブ切替(復元→新規開始など)の後に別セーブで誤発火し、
+		// 店が未解放のセーブで紹介会話が出て既読フラグが汚染される。
+		if (shopRevealWatchId !== null) {
+			clearTimeout(shopRevealWatchId);
+			shopRevealWatchId = null;
+		}
+		return;
+	}
+	const target = next;
+	if (shopRevealWatchId !== null) clearTimeout(shopRevealWatchId);
+	const tick = () => {
+		shopRevealWatchId = null;
+		if (!islandOverlayOpen) return;
+		// 表示直前に条件を再確認する(待機中のセーブ切替対策)。合わなければ現在の状態で選び直す。
+		if (typeof storyFlags === "undefined" || storyFlags[target.flag] || !isShopUnlockedForReveal(target.id) || isShopRevealStale(target)) {
+			checkShopRevealEvents();
+			return;
+		}
+		const loginBonus = typeof document !== "undefined" ? document.getElementById("login-bonus-modal") : null;
+		if (openingCutscenePlaying || typeof dialogueOpen !== "undefined" && dialogueOpen || isIslandMenuOpen() || typeof isStageClearPresentationOpen === "function" && isStageClearPresentationOpen() || !!loginBonus && loginBonus.style.display === "flex") {
+			shopRevealWatchId = setTimeout(tick, 500);
+			return;
+		}
+		if (typeof window.spawnIslandShopBeam === "function") window.spawnIslandShopBeam(target.pos.x, target.pos.z, target.color);
+		const lines = typeof getShopRevealLines === "function" ? getShopRevealLines(target.id) : [];
+		showDialogueOnce(target.flag, lines, () => checkShopRevealEvents());
+	};
+	shopRevealWatchId = setTimeout(tick, 900);
+}
+/**
+* ステージ4クリア後、島に戻ってきた時に一度だけ再生される演出 (2026/07/28 追加)。
+* タケオが姿を消し、その後 残影のカニロードに惨敗、スイートポテトが海の精霊を提案するまでの一連の流れ。
+* ステージ5(次のステージ)が解放済み = ステージ4クリア済みの目印として使う。
+*/
+function checkStage4AftermathEvent() {
+	const stage5 = typeof STAGES !== "undefined" ? STAGES.find((s) => s.no === 5) : null;
+	if (!stage5 || !stage5.unlocked) return;
+	if (typeof showDialogueOnce !== "function" || typeof STORY === "undefined") return;
+	showDialogueOnce("seenTakeoCurseAftermath", STORY.takeoCurseAftermath, () => {
+		takeoNPC.visible = false;
+	});
+}
+/**
+* ステージ5クリア後、島に戻ってきた時に一度だけ再生される演出 (2026/09/13 追加)。
+* タケオ不在のままスイートポテトが案内役を引き継いだことを、ここではっきりセリフで
+* 確定させる。ステージ6(次のステージ)が解放済み = ステージ5クリア済みの目印として使う。
+*/
+function checkStage5AftermathEvent() {
+	const stage6 = typeof STAGES !== "undefined" ? STAGES.find((s) => s.no === 6) : null;
+	if (!stage6 || !stage6.unlocked) return;
+	if (typeof showDialogueOnce !== "function" || typeof STORY === "undefined") return;
+	showDialogueOnce("seenStage5SweetPotatoGuide", STORY.stage5SweetPotatoGuideStart);
+}
+function closeIslandOverlay() {
+	if (typeof cancelFishing === "function") cancelFishing();
+	finishIslandHealAnimation();
+	islandOverlayOpen = false;
+	// 2026/11/26 修正: 島の店紹介の待ちタイマーも、島を出るときに止める。
+	// 残っていると、ステージ探索に入ってから店紹介の会話が始まることがあった。
+	if (shopRevealWatchId !== null) {
+		clearTimeout(shopRevealWatchId);
+		shopRevealWatchId = null;
+	}
+	// 2026/12/09 追加: つりざお追いつき導線の待ちタイマーも同じ理由で止める。
+	if (typeof window.cancelTakeoRodGiftWatch === "function") window.cancelTakeoRodGiftWatch();
+	if (typeof window.triggerSceneFadeReveal === "function") window.triggerSceneFadeReveal();
+	if (islandOverlayEl) islandOverlayEl.style.display = "none";
+	if (hudEl) hudEl.style.display = "block";
+	const stBadge = document.getElementById("stamina-badge");
+	if (stBadge) stBadge.style.display = "flex";
+	const mc2 = document.getElementById("mobile-controls");
+	if (mc2) mc2.style.removeProperty("display");
+	if (partyPanelEl) partyPanelEl.style.display = "none";
+	const exploreMenu2 = document.getElementById("explore-menu-buttons");
+	if (exploreMenu2) exploreMenu2.style.display = "flex";
+}
+// battle-ui.ts のボス撃破後タイマーなど、別ファイルから島へ戻す経路で使う。
+// classic scriptでも暗黙にwindowへ載るとは限らないため、明示的に公開する。
+window.openIslandOverlay = openIslandOverlay;
+// 2026/12/09 追加: セーブ読み込み直後の再描画だけを行う。
+// openIslandOverlay は全回復・ログインボーナス・ED判定などの副作用があるため呼ばず、
+// ステージ一覧・店の解放見た目・島の境界など、表示だけを復元後のセーブに合わせる。
+function refreshIslandAfterSaveRestore() {
+	if (!islandOverlayOpen) return;
+	renderStageSelectGrid();
+	renderExStageSelectGrid();
+	updateStageSelectHud();
+	refreshItemShopLockVisual();
+	refreshDiamondShopLockVisual();
+	refreshFusionShopLockVisual();
+	if (typeof syncIslandBoundaryVisuals === "function" && typeof getCurrentIslandRadius === "function") {
+		syncIslandBoundaryVisuals(getCurrentIslandRadius());
+	}
+	updateStaminaUI();
+	refreshEventTabLoginBadge();
+	takeoNPC.visible = !(typeof storyFlags !== "undefined" && storyFlags.seenTakeoCurseAftermath);
+}
+window.refreshIslandAfterSaveRestore = refreshIslandAfterSaveRestore;
+window.closeIslandOverlay = closeIslandOverlay;
+/* ---------------------------------------------------------
+ステージ選択画面 (2026/07/30 追加)
+港の船から入る、専用のフルスクリーン画面。ステージごとの絵札を
+グリッドで並べ、選ぶと下部に説明+出発ボタンが出る。
+--------------------------------------------------------- */
+let stageSelectOpen = false;
+const stageSelectScreenEl = document.getElementById("stage-select-screen");
+const stageSelectGridEl = document.getElementById("stage-select-grid");
+const stageDetailBarEl = document.getElementById("stage-detail-bar");
+const btnDepart = document.getElementById("btn-depart");
+const btnStageSelectExit = document.getElementById("btn-stage-select-exit");
+let selectedStage = null;
+let selectedEventStage = false;
+let selectedEventStageNo = null;
+let stageSelectTab = "main";
+// ステージごとのテーマカラー (絵札の背景グラデーションに使う。しまテーマに合わせた配色)
+const STAGE_THEME_COLORS = {
+	1: ["#ff9fc6", "#ff5f9e"],
+	2: ["#c98a5a", "#8a5a2e"],
+	3: ["#ffd166", "#ff9f3f"],
+	4: ["#ff7a5c", "#d9432a"],
+	5: ["#b28cf0", "#6b3ab0"],
+	6: ["#5ac8d8", "#2a7a94"],
+	7: ["#e8623a", "#7a2010"],
+	8: ["#e0a850", "#8a5a2e"],
+	9: ["#8a5aa8", "#2a1830"],
+	11: ["#3a1a52", "#0a0612"],
+	12: ["#3a5a34", "#14241a"],
+	13: ["#c87954", "#5a2432"],
+	14: ["#bfe8ff", "#4e7899"],
+	15: ["#e5ad56", "#8b4b28"],
+	16: ["#ef8b55", "#681f24"]
+};
+const STAGE_THEME_DEFAULT = ["#9aa3ad", "#5f6870"];
+function updateStageSelectHud() {
+	const staminaEl = document.getElementById("stage-hud-stamina");
+	const coinsEl = document.getElementById("stage-hud-coins");
+	const diaEl = document.getElementById("stage-hud-diamonds");
+	if (staminaEl) staminaEl.textContent = `${typeof stamina !== "undefined" ? stamina : 0}/${typeof MAX_STAMINA !== "undefined" ? MAX_STAMINA : 3}`;
+	if (coinsEl) coinsEl.textContent = String(typeof coins !== "undefined" ? coins : 0);
+	if (diaEl) diaEl.textContent = String(typeof diamonds !== "undefined" ? diamonds : 0);
+}
+function isEventStageUnlocked(stageNo) {
+	if (window.FEATURE_FLAGS?.allEventStages) return true;
+	const garden = typeof window.getEventGardenSaveState === "function" ? window.getEventGardenSaveState() : null;
+	// 2026/12/06 付け直し(解放条件の不整合の修正): 解放は「相当ステージ
+	// (config.ts の STAGE_LEVEL_ALIAS: 101=9 / 102=11 / 103=8 / 104=12)のクリア」に
+	// 統一する。以前の隠し宝箱キーは相当ステージより大幅に手前(104はステージ2、
+	// 103はステージ3)で開いてしまい、レベル帯が合わないままイベントに入れて
+	// 進行がおかしくなっていた。
+	// ただし、そのイベントをすでにクリア済みのプレイヤーは条件変更で
+	// 締め出さない(クリア済み保護: 記録がある限り開いたままにする)。
+	// bossCleared は旧オアシスの船長の影の撃破記録で、解放保護のためだけに残す。
+	const cleared = (no) => typeof isStageCleared === "function" && isStageCleared(no);
+	if (stageNo === 101) {
+		return cleared(9) || !!(garden && (garden.bossCleared || (garden.wreckClears || 0) >= 1));
+	}
+	if (stageNo === 102) {
+		return cleared(11) || !!(garden && (garden.warehouseClears || 0) >= 1);
+	}
+	if (stageNo === 103) {
+		return cleared(8) || !!(garden && (garden.marketClears || 0) >= 1);
+	}
+	if (stageNo === 104) {
+		return cleared(12) || !!(garden && (garden.stationClears || 0) >= 1);
+	}
+	if (stageNo === 105) {
+		// 2026/12/08 追加: タケオに魚を50ぴきあげると解放 (2026/12/09 に10ぴきから変更)。
+		// 解放済みフラグとクリア済み保護で、条件変更後も解放済みのプレイヤーを締め出さない。
+		const need = window.FISH_GRUDGE_UNLOCK_FISH || 50;
+		return !!(garden && (garden.fishGrudgeUnlocked || (garden.fishGivenToTakeo || 0) >= need || (garden.fishGrudgeClears || 0) >= 1));
+	}
+	return true;
+}
+function getEventStageUnlockHint(stageNo) {
+	// 2026/12/06 付け直し: ヒントも新しい解放条件(相当ステージのクリア)に合わせる。
+	// クリア済み保護で開いているプレイヤーにはこのヒントは表示されない。
+	const hints = {
+		101: "ステージ9をクリアすると解放されます",
+		102: "ステージ11をクリアすると解放されます",
+		103: "ステージ8をクリアすると解放されます",
+		104: "ステージ12をクリアすると解放されます",
+		105: `タケオに さかなを ${window.FISH_GRUDGE_UNLOCK_FISH || 50}匹 あげると解放されます`
+	};
+	return hints[stageNo] ?? "探索を進めると解放されます";
+}
+/**
+* 曜日ゲート (2026/12/05 追加・イベント再設計 v2 Phase 1)。
+* 判定本体は event-stage.ts(曜日テーブルと一元化するため)。ここは表示と
+* 出発チェックから使うための薄いラッパーで、本体が読めないときは
+* 「開いている」扱いにして従来表示へ倒す(安全側)。
+*/
+function isEventOpenToday(stageNo) {
+	return typeof window.isEventStageOpenOnWeekday === "function" ? !!window.isEventStageOpenOnWeekday(stageNo) : true;
+}
+/** きょう閉まっているイベントが、つぎに開く曜日の名前(「木曜日」の形) */
+function getEventNextOpenLabel(stageNo) {
+	return typeof window.getEventStageNextOpenWeekdayName === "function" ? window.getEventStageNextOpenWeekdayName(stageNo) : "日曜日";
+}
+const EVENT_STAGE_NUMBERS = [
+	101,
+	102,
+	103,
+	104,
+	105
+];
+// EVENT_STAGE_NAMES は config.ts:1402 のものを使う(ここで重複宣言すると全スクリプトが止まる)。
+let eventUnlockNoticeWatchId = null;
+/**
+* イベントステージの解放通知 (2026/12/03 追加 cw)。
+* 島に戻ったときに、解放されたばかりのイベントステージがあれば一度だけ
+* トースト＋タケオの一言で知らせる。初めての判定では、すでに解放済みの
+* ステージは黙って「見た」ことにする(古い解放をいまさら知らせない)。
+* 会話・メニュー中は checkLoginBonusDay7Intro と同じく待つ。
+*/
+function checkEventStageUnlockNotice() {
+	if (typeof storyFlags === "undefined") return;
+	if (eventUnlockNoticeWatchId !== null) return;
+	const tick = () => {
+		eventUnlockNoticeWatchId = null;
+		if (typeof islandOverlayOpen !== "undefined" && !islandOverlayOpen) return;
+		if (typeof dialogueOpen !== "undefined" && dialogueOpen) {
+			eventUnlockNoticeWatchId = setTimeout(tick, 500);
+			return;
+		}
+		if (typeof isIslandMenuOpen === "function" && isIslandMenuOpen()) {
+			eventUnlockNoticeWatchId = setTimeout(tick, 500);
+			return;
+		}
+		if (typeof stageSelectOpen !== "undefined" && stageSelectOpen) {
+			eventUnlockNoticeWatchId = setTimeout(tick, 500);
+			return;
+		}
+		if (typeof isStageClearPresentationOpen === "function" && isStageClearPresentationOpen()) {
+			eventUnlockNoticeWatchId = setTimeout(tick, 500);
+			return;
+		}
+		const unlocked = EVENT_STAGE_NUMBERS.filter((no) => isEventStageUnlocked(no));
+		if (!storyFlags.eventUnlockNoticeReady) {
+			unlocked.forEach((no) => {
+				storyFlags["seenEventUnlock" + no] = true;
+			});
+			storyFlags.eventUnlockNoticeReady = true;
+			if (typeof saveGame === "function") saveGame(false);
+			return;
+		}
+		const newly = unlocked.filter((no) => !storyFlags["seenEventUnlock" + no]);
+		if (newly.length === 0) return;
+		newly.forEach((no) => {
+			storyFlags["seenEventUnlock" + no] = true;
+		});
+		storyFlags.eventUnlockBadgePending = true;
+		if (typeof saveGame === "function") saveGame(false);
+		refreshEventTabLoginBadge();
+		const names = newly.map((no) => EVENT_STAGE_NAMES[no] ?? `イベント${no}`).join("・");
+		if (typeof showToast === "function") showToast(`★ イベントステージ「${names}」が解放された！`);
+		if (typeof showDialogueOnce === "function") {
+			const key = "seenEventUnlockNotice_" + newly.join("_");
+			// 2026/12/11 修正(実機報告・ユーザー決定「システム案内が妥当」):
+			// ステージ4後日談でタケオが島を離れた後は、島のタケオNPCも消えているため、
+			// タケオの顔・声で案内しない。タケオが仲間としてパーティにいる場合は
+			// 同行しているのでタケオでよい。いない場合は上のシステム案内(トースト)と
+			// イベントタブのNEWバッジだけにし、会話は出さない。
+			const takeoPresent = !storyFlags.seenTakeoCurseAftermath || typeof party !== "undefined" && Array.isArray(party) && party.some((f) => f && (f.isTakeoAlly || f.name === "タケオ"));
+			if (takeoPresent) {
+				showDialogueOnce(key, [{
+					name: "タケオ",
+					voice: "takeo_062",
+					text: `おい、見ろよ！「${names}」が解放されたぞ！`
+				}, {
+					name: "タケオ",
+					voice: "takeo_063",
+					text: "ステージ選択の「イベント」タブから行ける。気になるなら寄ってみな！"
+				}]);
+			}
+		}
+	};
+	eventUnlockNoticeWatchId = setTimeout(tick, 900);
+}
+function renderEventStageCard() {
+	// 2026/12/07: 実りのオアシス(99)の削除に伴い、イベントタブは101〜104の
+	// 直接出発カードだけにした。
+	// 2026/12/08 削除: 「きょうのイベント案内」の入口と自動表示をなくした (実機の指摘)。
+	// 曜日で開くかどうかは各カードの「お休み」表示で分かる。
+	// 2026/12/05 変更(説明文の1行化): カードと詳細の説明は1行の要約だけにする。
+	// 元の紹介文は selectDirectEventStage の「くわしく見る」(discovery)側に残してある。
+	const directEvents = [
+		{
+			no: 101,
+			name: "カビた難破船",
+			desc: "カビ海賊の難破船を探索して、船長を倒そう",
+			enemies: "カビパン海賊・カビみかん砲手"
+		},
+		{
+			no: 102,
+			name: "忘れられた倉庫",
+			desc: "期限切れ食材の倉庫をかたづけて、大佐を倒そう",
+			enemies: "期限切れ缶づめ兵・期限切れおべんとう兵"
+		},
+		{
+			no: 103,
+			name: "おかし工房の市場",
+			desc: "おかし工房の市場で買い物して、元帥を倒そう",
+			enemies: "シュークリームぼうず・キャンディツイスト"
+		},
+		{
+			no: 104,
+			name: "星くず宇宙ステーション",
+			desc: "宇宙ステーションの奥で、冷凍庫の番人を倒そう",
+			enemies: "いちごかき氷の精・ソフトクリームスライム"
+		},
+		{
+			no: 105,
+			name: "魚のうらみ",
+			desc: "うらみを持った魚たちを鎮めて、ギョロリ大王を倒そう",
+			enemies: "さけにぎり坊や・まぐろ一太刀"
+		}
+	];
+	directEvents.forEach((event) => {
+		const unlocked = isEventStageUnlocked(event.no);
+		// 曜日ゲート (2026/12/05 追加・Phase 1): 解放済みでも、きょう閉まっている日は
+		// 🔒(未解放)とは別の見た目で「お休み」と次に開く曜日を示す。
+		const openToday = unlocked && isEventOpenToday(event.no);
+		const card = document.createElement("div");
+		card.className = `stage-list-item event-stage-item direct-event-stage${unlocked ? openToday ? "" : " weekday-closed" : " locked"}`;
+		if (!unlocked) {
+			// 未解放のうちは敵名を出さない。目的1行と解放条件だけにして、詳細の「？？？」と食い違わせない。
+			card.innerHTML = `<div class="stage-item-check">🔒</div><div class="stage-item-text">${event.name}</div><small>${event.desc}<br>🔒 ${getEventStageUnlockHint(event.no)}</small>`;
+		} else if (openToday) {
+			// 解放済みのカードも目的1行だけ。敵名は右の詳細で出す(カードと詳細で重ねない)。
+			card.innerHTML = `<div class="stage-item-check">${event.no}</div><div class="stage-item-text">${event.name}<span class="event-stage-today-badge">今日！</span></div><small>${event.desc}</small>`;
+		} else {
+			card.innerHTML = `<div class="stage-item-check">${event.no}</div><div class="stage-item-text">${event.name}</div><small>🌙 きょうはお休み・つぎは${getEventNextOpenLabel(event.no)}</small>`;
+		}
+		card.addEventListener("click", () => selectDirectEventStage(event.no, card));
+		stageSelectGridEl.appendChild(card);
+		// 2026/12/07: オアシスカードの自動選択の代わりに、先頭の101を選んでおく
+		if (event.no === 101) selectDirectEventStage(101, card);
+	});
+}
+function selectDirectEventStage(stageNo, tileEl) {
+	selectedStage = null;
+	selectedEventStage = true;
+	selectedEventStageNo = stageNo;
+	document.querySelectorAll(".stage-list-item").forEach((d) => d.classList.remove("selected"));
+	tileEl.classList.add("selected");
+	document.getElementById("stage-select-extra-details")?.removeAttribute("open");
+	const names = {
+		101: "カビた難破船",
+		102: "忘れられた倉庫",
+		103: "おかし工房の市場",
+		104: "星くず宇宙ステーション",
+		105: "魚のうらみ"
+	};
+	// カード側の説明は1行の要約のまま。右の詳細だけ、2026/12/09の実機指摘で
+	// 3行程度まで広げて雰囲気が伝わる文にした(紹介文は discoveryTexts 側にも残す)。
+	const descriptions = {
+		101: "カビ海賊の難破船を探索して、船長を倒そう。腐った食材を武器にする海賊団が、船長室への道をふさいでいる。甲板から船内へ、順に進んでいこう。",
+		102: "期限切れ食材の倉庫をかたづけて、大佐を倒そう。古倉庫に眠っていた食材たちが次々に立ちはだかってくる。期限を見ながら、奥の在庫まで一掃しよう。",
+		103: "おかし工房の市場で買い物して、元帥を倒そう。甘い香りの屋台が並ぶ市場では、買い物と値引き交渉も楽しめる。甘い香りの裏に、手ごわいてきが潜んでいる。",
+		104: "宇宙ステーションの奥で、冷凍庫の番人を倒そう。冷凍食材が漂う回廊では、アイスの精たちが中央管制室を守っている。重力の渦に乗って、奥へ進もう。",
+		105: "うらみを持った魚たちを鎮めて、ギョロリ大王を倒そう。タケオに魚をあげすぎて集まった魚たちの、うらみの声が響いている。海の仲間たちを越えて、奥を目指そう。"
+	};
+	const unlocked = isEventStageUnlocked(stageNo);
+	// 曜日ゲート (2026/12/05 追加・Phase 1): 入口の状態は「未解放／きょうは閉まっている／
+	// 開いている」の3つを区別して出す(解放条件と曜日の案内を混ぜない)。
+	const openToday = unlocked && isEventOpenToday(stageNo);
+	const scenePreview = document.getElementById("stage-detail-scene-preview");
+	// 未解放のうちはジオラマを生成しない (メイン詳細と同じ扱い)。
+	// 暗転してもモンスターのシルエットが読めてしまうため、画像自体を付けない。
+	const diorama = unlocked && typeof window.getStagePreviewDioramaUrl === "function" ? window.getStagePreviewDioramaUrl(stageNo) : null;
+	if (scenePreview) {
+		scenePreview.style.background = diorama ? `url('${diorama}') center 40%/cover no-repeat` : "linear-gradient(135deg, #33485c, #121820)";
+		scenePreview.classList.toggle("has-image", !!diorama);
+		scenePreview.innerHTML = unlocked ? `<span>てき編成プレビュー / ${names[stageNo]}</span>` : "<span>🔒 ？？？</span>";
+	}
+	const previewHero = document.getElementById("stage-preview-hero");
+	previewHero?.classList.remove("event-stage-preview");
+	previewHero?.classList.toggle("stage-preview-locked", !unlocked);
+	const setText = (id, value) => {
+		const el = document.getElementById(id);
+		if (el) el.textContent = value;
+	};
+	setText("stage-detail-name", `${stageNo}. ${names[stageNo] ?? "イベントステージ"}`);
+	setText("stage-detail-stamina-cost", String(typeof STAMINA_COST_STAGE !== "undefined" ? STAMINA_COST_STAGE : 1));
+	// 推奨Lvは相当ステージ番号(9など)ではなく、getStageLevelInfo の実レベル帯で出す
+	// (101: 推奨41・登場35〜60 / 102: 51・43〜71 / 103: 36・31〜54 / 104: 56・48〜77)。
+	const levelInfo = typeof getStageLevelInfo === "function" ? getStageLevelInfo(stageNo) : null;
+	// 未解放のうちは推奨Lvの数値を出さない (メイン詳細の未解放表示とそろえる)。
+	setText("stage-detail-lv-badge", !unlocked ? "イベント / ？？？" : levelInfo ? `イベント / 推奨 Lv.${levelInfo.recommended}〜` : "イベントステージ");
+	const monsterLabels = {
+		101: "カビパン海賊 / カビみかん砲手",
+		102: "期限切れ缶づめ兵 / 期限切れおべんとう兵",
+		103: "くるくるクロワッサン / メロンパンぼうや",
+		104: "いちごかき氷の精 / ソフトクリームスライム",
+		105: "さけにぎり坊や / まぐろ一太刀"
+	};
+	setText("stage-detail-monsterlv", !unlocked ? "？？？" : levelInfo ? `登場モンスター： Lv.${levelInfo.minLv}〜${levelInfo.maxLv}` : monsterLabels[stageNo] ?? "出現モンスター");
+	const enemyListEl = document.getElementById("stage-preview-enemy-list");
+	const mapLabelEl = document.getElementById("stage-preview-map-label");
+	if (mapLabelEl) mapLabelEl.textContent = unlocked ? names[stageNo] ?? "探索マップ" : "？？？";
+	if (enemyListEl) {
+		enemyListEl.innerHTML = unlocked ? (monsterLabels[stageNo] ?? "").split(" / ").filter(Boolean).map((name, index) => `<span class="stage-preview-enemy-chip ${index < 2 ? "featured" : ""}"><strong>${name}</strong><small>${index < 2 ? "代表のてき" : "道中にも出現"}</small></span>`).join("") : "<span class=\"stage-preview-enemy-locked\">？？？</span>";
+	}
+	// 未解放のうちは詳細の説明もカードと同じ目的1行だけにする
+	// (3行の紹介文には敵や場面の手がかりが入るため、解放後にだけ出す)。
+	const purposes = {
+		101: "カビ海賊の難破船を探索して、船長を倒そう",
+		102: "期限切れ食材の倉庫をかたづけて、大佐を倒そう",
+		103: "おかし工房の市場で買い物して、元帥を倒そう",
+		104: "宇宙ステーションの奥で、冷凍庫の番人を倒そう",
+		105: "うらみを持った魚たちを鎮めて、ギョロリ大王を倒そう"
+	};
+	setText("stage-detail-desc", unlocked ? descriptions[stageNo] ?? "イベントステージへ出発できます。" : purposes[stageNo] ?? "？？？");
+	// 下部のパーティ列はイベント詳細でも出す (未解放のときは伏せる)
+	renderStagePreviewParty(unlocked);
+	const lv = document.getElementById("stage-detail-lv-badge");
+	const monster = document.getElementById("stage-detail-monsterlv");
+	if (lv) lv.style.display = "inline-flex";
+	if (monster) monster.style.display = "inline-flex";
+	const readiness = document.getElementById("stage-detail-readiness");
+	const readinessGoals = {
+		101: "カビ海賊の船長を目指して出発しよう",
+		102: "期限切れ食材の大佐に挑もう",
+		103: "おかし工房のボスをたおそう",
+		104: "宇宙ステーションの奥を目指そう",
+		105: "魚たちのうらみを鎮めよう"
+	};
+	const readinessLabels = {};
+	[
+		101,
+		102,
+		103,
+		104,
+		105
+	].forEach((no) => {
+		const info = typeof getStageLevelInfo === "function" ? getStageLevelInfo(no) : null;
+		readinessLabels[no] = info ? `推奨 Lv.${info.recommended}〜 / ${readinessGoals[no]}` : readinessGoals[no];
+	});
+	if (readiness) {
+		if (!unlocked) {
+			readiness.className = "not-ready";
+			readiness.innerHTML = `<strong>🔒 未解放のイベントステージ</strong><span>${getEventStageUnlockHint(stageNo)}</span>`;
+		} else if (!openToday) {
+			readiness.className = "not-ready";
+			readiness.innerHTML = `<strong>🌙 きょうは閉まっているよ</strong><span>つぎは${getEventNextOpenLabel(stageNo)}に開くよ（日曜は全部開くよ）</span>`;
+		} else {
+			const avgLevel = getStageReadinessAvgLevel();
+			const info = typeof getStageLevelInfo === "function" ? getStageLevelInfo(stageNo) : null;
+			const recommendedLevel = info ? info.recommended : null;
+			const levelShort = avgLevel != null && recommendedLevel != null && avgLevel < recommendedLevel;
+			readiness.className = levelShort ? "has-warning" : "ready";
+			readiness.innerHTML = avgLevel != null ? `<strong>出発前チェック</strong><span class="readiness-line readiness-level${levelShort ? " short" : ""}">${buildStageReadinessLevelLine(recommendedLevel, avgLevel)}</span><span class="readiness-line">${readinessGoals[stageNo] ?? "イベントステージへ出発できます"}</span>${buildStageReadinessNutritionLine()}` : `<strong>出発前チェック</strong><span>${readinessLabels[stageNo] ?? "イベントステージへ出発できます"}</span>`;
+		}
+		readiness.style.display = "flex";
+	}
+	const discovery = document.getElementById("stage-detail-discovery");
+	// 2026/12/05 変更(説明文の1行化): mood には、常時表示から外した元の紹介文をそのまま残す。
+	const discoveryTexts = {
+		101: {
+			mood: "難破した大型帆船に巣くうカビの海賊団。腐った食材を武器に立ちふさがる。",
+			hint: "カビパン海賊・カビみかん砲手が待ち受ける。船長室でカビカビ船長に挑め！"
+		},
+		102: {
+			mood: "廃線沿いの古倉庫に眠る期限切れ食材が暴れ出した。大佐を倒して在庫を一掃しよう。",
+			hint: "期限切れ食材の兵士たちをかたづけ、たな卸し大佐を倒して倉庫を制圧しよう。"
+		},
+		103: {
+			mood: "パンとお菓子が生き物になった不思議な工房市場。屋台で買い物もできる。甘い香りの裏に手ごわいてきが潜む。",
+			hint: "シュークリームぼうずやキャンディツイストに注意。屋台では買い物と値引き交渉ができる！"
+		},
+		104: {
+			mood: "冷凍食材が漂う宇宙ステーション回廊。アイスの精たちが中央管制室を守っている。",
+			hint: "いちごかき氷の精・ソフトクリームスライムを越えて中央管制室へ。重力の渦に乗ると、浮かぶカプセルに手が届く。"
+		},
+		105: {
+			mood: "タケオに魚をあげすぎて、海の魚たちがうらみを持って集まってきた。",
+			hint: "さけにぎり坊や・まぐろ一太刀・えびフライ兵士を越えて、ギョロリ大王を鎮めよう。"
+		}
+	};
+	if (discovery) {
+		const dt = discoveryTexts[stageNo] ?? {
+			mood: "イベントステージを探索しよう",
+			hint: "モンスターを弁当につめて仲間にしよう。"
+		};
+		discovery.className = "stage-discovery has-preview event-discovery";
+		discovery.style.display = "";
+		// 判断に使える情報(解放条件・閉まっている日・待ち受ける敵)だけを出す。雰囲気文は説明文に任せる
+		discovery.innerHTML = !unlocked ? `<div class="stage-discovery-label">解放条件</div><div class="stage-discovery-hint">${getEventStageUnlockHint(stageNo)}</div>` : !openToday ? `<div class="stage-discovery-label">イベントステージ情報</div><div class="stage-discovery-hint">🌙 きょうは閉まっているよ。つぎは${getEventNextOpenLabel(stageNo)}に開くよ（日曜は全部開くよ）。</div>` : `<div class="stage-discovery-label">イベントステージ情報</div><div class="stage-discovery-hint">${dt.hint}</div>`;
+	}
+	btnDepart.textContent = !unlocked ? "未解放" : !openToday ? "きょうはお休み" : "イベントへ出発";
+	btnDepart.disabled = !unlocked || !openToday;
+	updateDepartStomachState(unlocked && openToday);
+	if (stageDetailBarEl) stageDetailBarEl.classList.add("show");
+}
+/**
+* ステージをクリア済みかどうか (2026/12/03 追加: E-01)。
+* 判定は stage-cleared:N の記録、または次ステージが解放済み。
+* 2026/12/11 統一(試練まわりの仕様衝突点検): ステージ10だけ「次解放ではクリア扱いに
+* しない」例外があったため、試練を7つ終えてステージ11が開いてもステージ10のタイルが
+* 永遠に未クリア表示だった。ステージ10の目的は試練でステージ11を開くことなので、
+* ステージ11解放をもってステージ10クリアとみなす(村側 vtIsCleared とも一致する)。
+* ステージ10のボス撃破記録(stage-cleared:10)は存在しないため、判定は次解放に寄る。
+*/
+function isStageCleared(stageNo) {
+	const hasClearRecord = typeof openedChestIds !== "undefined" && openedChestIds.has(`stage-cleared:${stageNo}`);
+	const nextStage = typeof STAGES !== "undefined" ? STAGES.find((next) => next.no === stageNo + 1) : undefined;
+	return hasClearRecord || !!nextStage?.unlocked;
+}
+window.isStageCleared = isStageCleared;
+function renderStageSelectGrid() {
+	stageSelectGridEl.innerHTML = "";
+	renderStageSelectObjective();
+	if (stageSelectTab === "event") {
+		renderEventStageCard();
+		return;
+	}
+	let firstSelectable = null;
+	let firstItemEl = null;
+	let lastUnlocked = null;
+	let lastUnlockedItem = null;
+	STAGES.forEach((st) => {
+		if (!st.unlocked) return;
+		// 2026/11/19 追加: EXを隠している間は、EXの入口である「証の祭壇(ステージ10)」も一覧に出さない
+		if (st.no === 10 && !window.FEATURE_FLAGS?.exStages) return;
+		const item = document.createElement("div");
+		const isCleared = isStageCleared(st.no);
+		// 未発見の島 (発見ゲートが効いている間) は一覧でも名前を伏せる。
+		// 船で探しに行くのが主役で、発見すると従来表示に戻る。
+		const discoveryBlocked = typeof window.isSailDiscoveryBlocked === "function" && window.isSailDiscoveryBlocked(st.no);
+		// 2026/12/08 変更: まだ行けない (未発見の) ステージは一覧に出さない。
+		// 船で見つけて上陸したら出るようになる (ステージの総数も分からなくなる)。
+		if (discoveryBlocked) return;
+		item.className = `stage-list-item${isCleared ? " cleared" : " current"}`;
+		item.innerHTML = `
+      <div class="stage-item-check${isCleared ? "" : " current-check"}">${isCleared ? "✓" : st.no}</div>
+      <div class="stage-item-text">${st.no}. ${st.name}</div>
+    `;
+		item.addEventListener("click", () => {
+			if (typeof SFX !== "undefined" && typeof SFX.cursor === "function") SFX.cursor();
+			selectStage(st, item);
+		});
+		stageSelectGridEl.appendChild(item);
+		lastUnlocked = st;
+		lastUnlockedItem = item;
+		if (selectedStage && selectedStage.no === st.no) {
+			firstSelectable = st;
+			firstItemEl = item;
+		} else if (!firstSelectable && !isCleared) {
+			firstSelectable = st;
+			firstItemEl = item;
+		}
+	});
+	if (!firstSelectable) {
+		firstSelectable = lastUnlocked;
+		firstItemEl = lastUnlockedItem;
+	}
+	// 初期選択（前回の選択、または最初の未クリアステージ）
+	if (firstSelectable && firstItemEl) {
+		selectStage(firstSelectable, firstItemEl);
+	}
+}
+/**
+* ステージの解放条件文 (2026/12/11 追加)。
+* 解放判定そのもの (前のステージのボス撃破で次が開く。ステージ11は
+* 試練の必要数 EX_STAGES_NEEDED_FOR_STAGE11、EX非表示時はステージ10解放=
+* ステージ9クリア) と同じ定義から文を作る。表示と判定を食い違わせない。
+*/
+function getStageUnlockConditionText(stageNo) {
+	if (stageNo === 1) return "さいしょから あそべるよ";
+	if (stageNo === 11) {
+		if (!window.FEATURE_FLAGS?.exStages) return "ステージ9を クリアして解放";
+		const needed = typeof EX_STAGES_NEEDED_FOR_STAGE11 !== "undefined" ? EX_STAGES_NEEDED_FOR_STAGE11 : 7;
+		return `ステージ10の試練を${needed}つ乗り越えると解放`;
+	}
+	return `ステージ${stageNo - 1}を クリアして解放`;
+}
+function getStageUnlockHint(stageNo) {
+	return getStageUnlockConditionText(stageNo);
+}
+/**
+* つぎの目的の表示内容 (2026/12/11 追加)。
+* 次のステージ・次に開く島の解放条件・やること帳の近い目標を、
+* 解放/クリア判定とやること帳の定義からそのまま取る。
+* 未発見の島名は伏せ、未解放の島は名前を出さず条件だけを出す。
+*/
+function getNextObjectiveInfo() {
+	const stages = typeof STAGES !== "undefined" && STAGES ? STAGES : [];
+	const mainStages = stages.filter((s) => s.no !== 10);
+	const nextStage = mainStages.find((s) => s.unlocked && !isStageCleared(s.no));
+	let stageLabel = "";
+	if (nextStage) {
+		const discoveryBlocked = typeof window.isSailDiscoveryBlocked === "function" && window.isSailDiscoveryBlocked(nextStage.no);
+		stageLabel = discoveryBlocked ? `ステージ${nextStage.no}（船で探しに行こう）` : `${nextStage.no}. ${nextStage.name}`;
+	} else if (mainStages.length > 0) {
+		stageLabel = "メインステージを すべて攻略";
+	}
+	// 次に開く島: 最初の未解放ステージ (名前は伏せ、解放条件だけ出す)
+	const nextLocked = stages.find((s) => !s.unlocked);
+	const lockedLabel = nextLocked ? `つぎの島は ${getStageUnlockConditionText(nextLocked.no)}` : "";
+	// やること帳の近い目標: 受け取れる報酬を優先し、なければ進行中の最初の段
+	let todoLabel = "";
+	if (typeof todoEntries === "function") {
+		const entries = todoEntries();
+		const claimable = entries.find((e) => e.tiers.some((t) => typeof isTodoTierClaimable === "function" && isTodoTierClaimable(e, t)));
+		if (claimable) {
+			todoLabel = `やること帳：「${claimable.title}」の ごほうびが 受け取れるよ`;
+		} else {
+			const active = entries.find((e) => e.state === "active" && e.tiers.some((t) => !t.achieved));
+			if (active) {
+				const tier = active.tiers.find((t) => !t.achieved);
+				todoLabel = `やること帳：${active.title}（${tier ? tier.label : ""}）`;
+			}
+		}
+	}
+	return {
+		stageLabel,
+		lockedLabel,
+		todoLabel
+	};
+}
+/** ステージ選択の「つぎの目的」バナーを更新する (2026/12/11 追加) */
+function renderStageSelectObjective() {
+	const el = document.getElementById("stage-select-objective");
+	if (!el) return;
+	if (stageSelectTab === "event") {
+		el.style.display = "none";
+		return;
+	}
+	const info = getNextObjectiveInfo();
+	const lines = [];
+	if (info.stageLabel) lines.push(`🎯 つぎの目的：${info.stageLabel}`);
+	if (info.lockedLabel) lines.push(`🔒 ${info.lockedLabel}`);
+	if (info.todoLabel) lines.push(`📒 ${info.todoLabel}`);
+	el.innerHTML = lines.map((line) => `<div class="stage-objective-line">${line}</div>`).join("");
+	el.style.display = lines.length > 0 ? "" : "none";
+}
+function getStageCaution(stageNo) {
+	// 2026/12/11 追加(試練まわりの仕様衝突点検): ステージ10はメインステージでありながら
+	// 試練の祭壇でもあるため、詳細でも試練の進捗を出す(祭壇・試練タブの表示と一致させる)。
+	if (stageNo === 10 && typeof exStageState !== "undefined" && Array.isArray(exStageState)) {
+		const needed = typeof EX_STAGES_NEEDED_FOR_STAGE11 !== "undefined" ? EX_STAGES_NEEDED_FOR_STAGE11 : 7;
+		const cleared = exStageState.filter((s) => s.cleared).length;
+		const st11 = typeof STAGES !== "undefined" ? STAGES.find((s) => s.no === 11) : null;
+		return st11 && st11.unlocked ? `試練クリア ${cleared}/${exStageState.length}（ステージ11は解放ずみ）` : `試練クリア ${Math.min(cleared, needed)}/${needed}（${needed}つでステージ11が開く）`;
+	}
+	// 判断に使えるギミック・注意だけを出す。雰囲気文は説明文に任せる (2026/12/10 実機指摘)
+	const cautions = {
+		6: "ギミック：潮の満ち引きで道や宝箱が変わります",
+		7: "ギミック：熱がたまりやすい島です。長居に注意",
+		8: "注意：眠っている強敵が待ち構えています",
+		11: "ギミック：残り時間に注意。灯りを集めて進みます",
+		12: "ギミック：松明の順番と落とし穴に注意",
+		13: "注意：見つからないように進む場面があります"
+	};
+	return cautions[stageNo] || "";
+}
+function stageReadinessNutritionName(n) {
+	return typeof window.getNutritionDisplayName === "function" ? window.getNutritionDisplayName(n) : n;
+}
+function buildStageReadinessNutritionLine() {
+	const assessment = typeof window.assessNutrition === "function" && typeof window.getNutritionBuffer === "function" ? window.assessNutrition(window.getNutritionBuffer()) : null;
+	if (!assessment) return "";
+	if (assessment.isBalanced) {
+		return "<span class=\"readiness-line readiness-nutrition balanced\">✓ 栄養：3種類そろった。戦闘でバランス総攻撃が使える</span>";
+	}
+	if (assessment.nutrients.length === 0) {
+		return "<span class=\"readiness-line readiness-nutrition empty\">栄養：まだ空っぽ。ちがう栄養を3種類ためると、戦闘でバランス総攻撃が使える</span>";
+	}
+	const distinct = [...new Set(assessment.nutrients)];
+	const currentText = distinct.map(stageReadinessNutritionName).join("・");
+	if (assessment.repeated.length > 0) {
+		const repeatedText = assessment.repeated.map(stageReadinessNutritionName).join("・");
+		const recovery = (assessment.recoveryNutrients || []).map(stageReadinessNutritionName);
+		if (recovery.length > 0) {
+			const recoveryText = recovery.length === 1 ? recovery[0] : `${recovery.join("・")}のどれか`;
+			return `<span class="readiness-line readiness-nutrition biased">栄養：${repeatedText}が重なっている。次は${recoveryText}を食べると3種類そろい、戦闘でバランス総攻撃が使える</span>`;
+		}
+		return `<span class="readiness-line readiness-nutrition biased">栄養：${repeatedText}が重なっている。今とちがう栄養を食べて3種類にすると、戦闘でバランス総攻撃が使える</span>`;
+	}
+	const need = Math.max(0, 3 - distinct.length);
+	return `<span class="readiness-line readiness-nutrition">栄養：今は${currentText}。今とちがう栄養があと${need}種類で、戦闘でバランス総攻撃が使える</span>`;
+}
+function buildStageReadinessLevelLine(recommendedLevel, avgLevel) {
+	if (recommendedLevel == null) return `パーティ平均Lv.${avgLevel}`;
+	if (avgLevel >= recommendedLevel) return `推奨Lv.${recommendedLevel}：平均Lv.${avgLevel}で届いている`;
+	return `推奨Lv.${recommendedLevel}：平均Lv.${avgLevel}（あと${recommendedLevel - avgLevel}）`;
+}
+function getStageReadinessAvgLevel() {
+	if (typeof TRAINER === "undefined") return null;
+	const fighters = [TRAINER, ...party];
+	return Math.round(fighters.reduce((sum, f) => sum + (f.level || 1), 0) / Math.max(1, fighters.length));
+}
+// 出発前パーティのアイコン列。メイン・イベントのどちらの詳細でも下部に出すため共通化した
+// (2026/12/09: 折りたたみの中から下部アクションバーへ移した)
+function renderStagePreviewParty(show) {
+	const partyRowEl = document.getElementById("stage-detail-party");
+	const partyWrapEl = document.getElementById("stage-detail-party-wrap");
+	if (!partyRowEl) return;
+	partyRowEl.innerHTML = "";
+	if (show && typeof TRAINER !== "undefined" && typeof getFighterIconUrl === "function") {
+		const fighters = [TRAINER, ...party];
+		const labelEl = partyWrapEl ? partyWrapEl.querySelector(".party-label") : null;
+		if (labelEl) labelEl.textContent = `出発パーティ（${fighters.length}人）`;
+		fighters.forEach((f) => {
+			const slot = document.createElement("div");
+			slot.className = "stage-detail-party-slot";
+			slot.title = f.name || "";
+			try {
+				const img = document.createElement("img");
+				img.src = getFighterIconUrl(f);
+				img.alt = f.name || "";
+				slot.appendChild(img);
+			} catch (e) {}
+			partyRowEl.appendChild(slot);
+		});
+		for (let i = fighters.length; i < MAX_PARTY + 1; i++) {
+			const emptySlot = document.createElement("div");
+			emptySlot.className = "stage-detail-party-slot empty";
+			partyRowEl.appendChild(emptySlot);
+		}
+		partyRowEl.style.display = "flex";
+		if (partyWrapEl) partyWrapEl.style.display = "flex";
+	} else {
+		partyRowEl.style.display = "none";
+		if (partyWrapEl) partyWrapEl.style.display = "none";
+	}
+}
+// 胃袋0のとき、出発できないことが押す前に分かる形にする (2026/12/10 実機指摘)。
+// ボタン自体は押せるままにして、押したら非常食の案内が出る従来の導線を保つ
+function updateDepartStomachState(canDepart) {
+	const noteEl = document.getElementById("stage-depart-stomach-note");
+	const empty = canDepart && typeof stamina !== "undefined" && stamina <= 0;
+	if (noteEl) noteEl.style.display = empty ? "block" : "none";
+	btnDepart.classList.toggle("stomach-empty", empty);
+}
+function selectStage(st, tileEl) {
+	selectedEventStage = false;
+	selectedEventStageNo = null;
+	document.getElementById("stage-preview-hero")?.classList.remove("event-stage-preview");
+	if (selectedStage && selectedStage.no !== st.no) {
+		document.getElementById("stage-select-extra-details")?.removeAttribute("open");
+	}
+	document.querySelectorAll(".stage-list-item").forEach((d) => d.classList.remove("selected"));
+	if (tileEl) tileEl.classList.add("selected");
+	selectedStage = st;
+	// 「船で出航する」の出航港表示を選んだ島に合わせる (2026/12/10)
+	if (typeof window.refreshSailDepartButton === "function") window.refreshSailDepartButton();
+	const [c1, c2] = STAGE_THEME_COLORS[st.no] || STAGE_THEME_DEFAULT;
+	// 発見ゲート (sailing.ts): 未発見の島は、名前・出現する敵・風景・説明などの
+	// 詳細を伏せて「？？？」として出す。船で発見すると従来表示に戻る。
+	// フラグOFF・未解放・海に無いステージ・発見済みでは常に false。
+	const sailDiscoveryBlocked = st.unlocked && typeof window.isSailDiscoveryBlocked === "function" && window.isSailDiscoveryBlocked(st.no);
+	// 旧見出しバー互換
+	const legacyBannerEl = document.getElementById("stage-detail-banner");
+	if (legacyBannerEl) legacyBannerEl.style.background = `linear-gradient(150deg, ${c1}, ${c2})`;
+	const legacyBossWrapEl = document.getElementById("stage-detail-boss-wrap");
+	if (legacyBossWrapEl) legacyBossWrapEl.style.background = `linear-gradient(150deg, ${c1}, ${c2})`;
+	// 2026/11/09 追加: 各ステージの探索風景ジオラマ(マップ背景 + モンスター2体 + 右側アングルカメラ)
+	const stageDioramaUrlCache = {};
+	// 各ステージの出現代表モンスター(ENEMY_TYPESのインデックス)
+	const STAGE_PREVIEW_MONSTERS = {
+		1: [0, 2],
+		2: [6, 7],
+		3: [10, 11],
+		4: [14, 15],
+		5: [16, 17],
+		6: [18, 19],
+		7: [24, 26],
+		8: [30, 31],
+		9: [36, 37],
+		10: [9, 6],
+		11: [40, 0],
+		12: [5, 41],
+		13: [42, 8],
+		14: [45, 43],
+		15: [48, 46],
+		16: [51, 49],
+		101: [56, 57],
+		102: [61, 62],
+		103: [71, 72],
+		104: [43, 44],
+		105: [18, 20]
+	};
+	// 2026/11/17 追加: 「そのステージにモンスターが住んでいる」感じを出すための群れ(手前の2体のうしろに並ぶ)。
+	// ENEMY_TYPESのインデックス。ボス級は入れない。足りないステージは同じ種類を何体か並べる。
+	const STAGE_PREVIEW_CROWD = {
+		1: [
+			2,
+			4,
+			0,
+			4
+		],
+		2: [
+			8,
+			6,
+			7
+		],
+		3: [
+			12,
+			10,
+			11
+		],
+		4: [
+			14,
+			15,
+			14,
+			15
+		],
+		5: [
+			16,
+			16,
+			17
+		],
+		6: [
+			20,
+			21,
+			22,
+			19
+		],
+		7: [
+			25,
+			27,
+			28,
+			24
+		],
+		8: [
+			32,
+			33,
+			34,
+			30
+		],
+		9: [
+			38,
+			36,
+			37
+		],
+		10: [
+			6,
+			9,
+			6
+		],
+		11: [
+			0,
+			0,
+			40
+		],
+		12: [
+			41,
+			5,
+			41
+		],
+		13: [
+			8,
+			8,
+			42
+		],
+		14: [
+			43,
+			44,
+			43
+		],
+		15: [
+			46,
+			47,
+			46
+		],
+		16: [
+			49,
+			50,
+			49
+		],
+		101: [
+			56,
+			57,
+			58
+		],
+		102: [
+			61,
+			62,
+			63
+		],
+		103: [
+			71,
+			72,
+			30,
+			32
+		],
+		104: [
+			43,
+			44,
+			43,
+			44
+		],
+		105: [
+			19,
+			21,
+			22,
+			18
+		]
+	};
+	// 2026/11/25: 敵が「ばらばらに置かれた」印象にならないよう、ステージごとに
+	// 入口→道中→奥の3列を基本にした配置を持たせる。値は背景の道に沿ったXZ座標。
+	const STAGE_PREVIEW_FORMATIONS = {
+		1: [
+			[-1.65, .75],
+			[-.55, .95],
+			[.55, .9],
+			[1.6, .65],
+			[-1.1, -.45],
+			[1.15, -.35]
+		],
+		2: [
+			[1.55, .65],
+			[.55, .95],
+			[-.45, .95],
+			[-1.5, .7],
+			[.95, -.4],
+			[-.95, -.35]
+		],
+		3: [
+			[-1.65, .6],
+			[-.55, .85],
+			[.55, .85],
+			[1.65, .55],
+			[-1, -.5],
+			[1, -.45]
+		],
+		4: [
+			[-1.55, .5],
+			[-.7, .85],
+			[.1, .95],
+			[.95, .85],
+			[1.65, .45],
+			[0, -.45]
+		],
+		5: [
+			[1.6, .55],
+			[.75, .9],
+			[-.1, .95],
+			[-.95, .8],
+			[-1.65, .45],
+			[0, -.5]
+		],
+		6: [
+			[-1.55, .7],
+			[-.55, .95],
+			[.55, .9],
+			[1.55, .65],
+			[-.75, -.4],
+			[.8, -.35]
+		],
+		7: [
+			[-1.55, .55],
+			[-.6, .85],
+			[.4, .95],
+			[1.45, .65],
+			[-.9, -.45],
+			[.85, -.35]
+		],
+		8: [
+			[1.55, .6],
+			[.65, .9],
+			[-.3, .9],
+			[-1.45, .6],
+			[.95, -.4],
+			[-.9, -.35]
+		],
+		9: [
+			[-1.5, .5],
+			[-.65, .85],
+			[.25, .95],
+			[1.2, .8],
+			[1.75, .35],
+			[-.15, -.5]
+		],
+		10: [
+			[-1.45, .65],
+			[-.5, .95],
+			[.5, .95],
+			[1.45, .65],
+			[-.8, -.4],
+			[.8, -.4]
+		],
+		11: [
+			[1.5, .65],
+			[.6, .95],
+			[-.35, .9],
+			[-1.5, .55],
+			[.9, -.45],
+			[-.9, -.4]
+		],
+		12: [
+			[-1.5, .6],
+			[-.65, .95],
+			[.15, .85],
+			[1.15, .95],
+			[1.65, .45],
+			[-.15, -.5]
+		],
+		13: [
+			[1.55, .6],
+			[.65, .9],
+			[-.25, .95],
+			[-1.45, .65],
+			[-.9, -.4],
+			[.95, -.4]
+		],
+		14: [
+			[-1.5, .6],
+			[-.55, .9],
+			[.45, .95],
+			[1.55, .6],
+			[-.85, -.45],
+			[.85, -.4]
+		],
+		15: [
+			[1.55, .55],
+			[.7, .9],
+			[-.2, .95],
+			[-1.45, .6],
+			[.9, -.4],
+			[-.9, -.4]
+		],
+		16: [
+			[-1.5, .55],
+			[-.6, .9],
+			[.35, .95],
+			[1.45, .6],
+			[-.95, -.4],
+			[.85, -.38]
+		]
+	};
+	const STAGE_PREVIEW_MAP_LABELS = {
+		1: "ケーキの小道",
+		2: "和菓子の庭",
+		3: "フルーツ回廊",
+		4: "潮だまりの砦",
+		5: "精霊の水路",
+		6: "港の荷揚げ場",
+		7: "熱い鉄板通り",
+		8: "パン屋の路地",
+		9: "深海城の大広間",
+		10: "試練の祭壇前",
+		11: "灯りの深淵",
+		12: "胞子の森道",
+		13: "記憶の夕暮れ道",
+		14: "氷の回廊",
+		15: "干し柿砂丘",
+		16: "龍の谷の一本道"
+	};
+	const DEFAULT_CAMERA_CONFIG = {
+		camPos: [
+			2.9,
+			1.45,
+			2.7
+		],
+		lookAt: [
+			.1,
+			.5,
+			.1
+		],
+		fov: 40,
+		lightColor: 0xfffaed,
+		hemiSky: 0xffffff,
+		hemiGround: 4473941,
+		m1Pos: [
+			.45,
+			0,
+			.45
+		],
+		m1RotY: -Math.PI * .25,
+		m2Pos: [
+			-.85,
+			0,
+			-.2
+		],
+		m2RotY: -Math.PI * .15
+	};
+	const STAGE_PREVIEW_CAMERA_CONFIGS = {
+		// ステージ1: ケーキのしま (右斜め・親しみやすいアイレベル)
+		1: {
+			camPos: [
+				2.8,
+				1.4,
+				2.7
+			],
+			lookAt: [
+				.1,
+				.5,
+				.1
+			],
+			fov: 40,
+			lightColor: 0xfff6ec,
+			hemiSky: 0xffe8f0,
+			hemiGround: 5583684,
+			m1Pos: [
+				.45,
+				0,
+				.45
+			],
+			m1RotY: -Math.PI * .25,
+			m2Pos: [
+				-.85,
+				0,
+				-.2
+			],
+			m2RotY: -Math.PI * .15
+		},
+		// ステージ2: わがしのしま (左斜め見下ろし・月明かりと和菓子庭園の優雅なアイソメ風)
+		2: {
+			camPos: [
+				-2.9,
+				1.85,
+				2.7
+			],
+			lookAt: [
+				.1,
+				.45,
+				0
+			],
+			fov: 38,
+			lightColor: 0xfff8ee,
+			hemiSky: 0xeef5f0,
+			hemiGround: 3359795,
+			m1Pos: [
+				-.4,
+				0,
+				.35
+			],
+			m1RotY: Math.PI * .25,
+			m2Pos: [
+				.75,
+				0,
+				-.25
+			],
+			m2RotY: Math.PI * .12
+		},
+		// ステージ3: フルーツパーラーのしま (右サイド・シネマティック横長パノラマビュー)
+		3: {
+			camPos: [
+				3.6,
+				1.1,
+				.9
+			],
+			lookAt: [
+				-.1,
+				.5,
+				0
+			],
+			fov: 42,
+			lightColor: 0xfff2dc,
+			hemiSky: 0xfff5e6,
+			hemiGround: 4862544,
+			m1Pos: [
+				.55,
+				0,
+				.15
+			],
+			m1RotY: -Math.PI * .35,
+			m2Pos: [
+				-.6,
+				0,
+				-.4
+			],
+			m2RotY: -Math.PI * .2
+		},
+		// ステージ4: カニ軍団のしま (正面寄りローアングル・甲殻の砦と荒波に立ち向かう迫力)
+		4: {
+			camPos: [
+				.2,
+				.82,
+				3.2
+			],
+			lookAt: [
+				0,
+				.7,
+				0
+			],
+			fov: 43,
+			lightColor: 0xfffaea,
+			hemiSky: 0xe6f2ff,
+			hemiGround: 2241348,
+			m1Pos: [
+				.55,
+				0,
+				.2
+			],
+			m1RotY: -Math.PI * .12,
+			m2Pos: [
+				-.55,
+				0,
+				-.15
+			],
+			m2RotY: Math.PI * .12
+		},
+		// ステージ5: 海の精霊の修行の場 (海の精霊の神々しい全身と水しぶきの分身が美しく収まるアングル)
+		5: {
+			camPos: [
+				1.8,
+				1.35,
+				3.2
+			],
+			lookAt: [
+				0,
+				.75,
+				0
+			],
+			fov: 40,
+			lightColor: 0xdff4ff,
+			hemiSky: 0xd6f0ff,
+			hemiGround: 1715776,
+			m1Pos: [
+				.7,
+				0,
+				.3
+			],
+			m1RotY: -Math.PI * .22,
+			m2Pos: [
+				-.45,
+				0,
+				-.1
+			],
+			m2RotY: -Math.PI * .08
+		},
+		// ステージ6: 魚介のしま (ハイアングル鳥瞰・みなとの潮風と広がる荷揚げ場を見下ろす)
+		6: {
+			camPos: [
+				2.2,
+				2.35,
+				2.8
+			],
+			lookAt: [
+				0,
+				.35,
+				-.1
+			],
+			fov: 39,
+			lightColor: 0xfffaed,
+			hemiSky: 0xedf7ff,
+			hemiGround: 3359808,
+			m1Pos: [
+				.5,
+				0,
+				.35
+			],
+			m1RotY: -Math.PI * .28,
+			m2Pos: [
+				-.65,
+				0,
+				-.3
+			],
+			m2RotY: -Math.PI * .14
+		},
+		// ステージ7: 焼肉のしま (左サイド・熱気と煙が立ち込める迫力の鉄板ローアングル)
+		7: {
+			camPos: [
+				-2.8,
+				.85,
+				2.1
+			],
+			lookAt: [
+				.1,
+				.65,
+				-.1
+			],
+			fov: 44,
+			lightColor: 0xffe2cc,
+			hemiSky: 0xffd8c0,
+			hemiGround: 5579281,
+			m1Pos: [
+				-.4,
+				0,
+				.45
+			],
+			m1RotY: Math.PI * .26,
+			m2Pos: [
+				.75,
+				0,
+				-.1
+			],
+			m2RotY: Math.PI * .16
+		},
+		// ステージ8: パン屋さんの島 (正面寄り・焼きたてショーケースを覗き込むような温かみ)
+		8: {
+			camPos: [
+				.7,
+				1.25,
+				3.1
+			],
+			lookAt: [
+				0,
+				.5,
+				0
+			],
+			fov: 40,
+			lightColor: 0xfff3db,
+			hemiSky: 0xfffaea,
+			hemiGround: 4864036,
+			m1Pos: [
+				.5,
+				0,
+				.25
+			],
+			m1RotY: -Math.PI * .18,
+			m2Pos: [
+				-.6,
+				0,
+				-.2
+			],
+			m2RotY: Math.PI * .14
+		},
+		// ステージ9: カニロードの城 (右奥へ続く深海城内アングル・重厚な衛兵の威圧感)
+		9: {
+			camPos: [
+				2.85,
+				.9,
+				2.3
+			],
+			lookAt: [
+				-.1,
+				.72,
+				0
+			],
+			fov: 45,
+			lightColor: 0xebd6ff,
+			hemiSky: 2955832,
+			hemiGround: 1313308,
+			m1Pos: [
+				.4,
+				0,
+				.35
+			],
+			m1RotY: -Math.PI * .24,
+			m2Pos: [
+				-.75,
+				0,
+				-.2
+			],
+			m2RotY: -Math.PI * .15
+		},
+		// ステージ10: 証の祭壇 (正面・鳥居と祭壇の奥行きを見せる厳かなシンメトリー構図)
+		10: {
+			camPos: [
+				.05,
+				1.35,
+				3.4
+			],
+			lookAt: [
+				0,
+				.55,
+				0
+			],
+			fov: 37,
+			lightColor: 0xf5eeff,
+			hemiSky: 0xeee6fa,
+			hemiGround: 3352640,
+			m1Pos: [
+				.5,
+				0,
+				.1
+			],
+			m1RotY: -Math.PI * .15,
+			m2Pos: [
+				-.5,
+				0,
+				-.25
+			],
+			m2RotY: Math.PI * .12
+		},
+		// ステージ11: ？？？ (左斜め・漆黒の闇に浮かび上がるドラマチックな灯火スポットライト)
+		11: {
+			camPos: [
+				-2.3,
+				1.2,
+				2.5
+			],
+			lookAt: [
+				.1,
+				.52,
+				-.1
+			],
+			fov: 38,
+			lightColor: 0xfff0aa,
+			hemiSky: 3813445,
+			hemiGround: 1117208,
+			m1Pos: [
+				-.3,
+				0,
+				.35
+			],
+			m1RotY: Math.PI * .22,
+			m2Pos: [
+				.7,
+				0,
+				-.2
+			],
+			m2RotY: Math.PI * .15
+		},
+		// ステージ12: 不気味な森 (右奥・木陰の隙間からモンスターと目が合うサスペンス風アングル)
+		12: {
+			camPos: [
+				3.2,
+				1.3,
+				2.2
+			],
+			lookAt: [
+				-.1,
+				.58,
+				-.1
+			],
+			fov: 41,
+			lightColor: 0xddf0e6,
+			hemiSky: 2242606,
+			hemiGround: 1385501,
+			m1Pos: [
+				.5,
+				0,
+				.35
+			],
+			m1RotY: -Math.PI * .3,
+			m2Pos: [
+				-.7,
+				0,
+				-.25
+			],
+			m2RotY: -Math.PI * .16
+		},
+		// ステージ13: スイートポテトの記憶 (左斜め・夕暮れの逆光があたたかく差し込むエモーショナルビュー)
+		13: {
+			camPos: [
+				-2.4,
+				1.35,
+				2.7
+			],
+			lookAt: [
+				.1,
+				.52,
+				0
+			],
+			fov: 39,
+			lightColor: 0xffe2ba,
+			hemiSky: 0xffc499,
+			hemiGround: 4727854,
+			m1Pos: [
+				-.35,
+				0,
+				.35
+			],
+			m1RotY: Math.PI * .24,
+			m2Pos: [
+				.75,
+				0,
+				-.2
+			],
+			m2RotY: Math.PI * .14
+		},
+		// ステージ14: ひえひえの雪国 (右手前・澄んだ冷気が白く光る明るいアングル)
+		14: {
+			camPos: [
+				2.7,
+				1.25,
+				2.6
+			],
+			lookAt: [
+				-.1,
+				.55,
+				-.1
+			],
+			fov: 40,
+			lightColor: 0xdff3ff,
+			hemiSky: 0xbfe3ff,
+			hemiGround: 5929622,
+			m1Pos: [
+				.45,
+				0,
+				.35
+			],
+			m1RotY: -Math.PI * .26,
+			m2Pos: [
+				-.7,
+				0,
+				-.2
+			],
+			m2RotY: -Math.PI * .14
+		},
+		// ステージ15: ほしがきの砂漠 (左斜め・かわいた金色の光)
+		15: {
+			camPos: [
+				-2.5,
+				1.3,
+				2.6
+			],
+			lookAt: [
+				.1,
+				.55,
+				-.05
+			],
+			fov: 40,
+			lightColor: 0xffe0a8,
+			hemiSky: 0xffd49a,
+			hemiGround: 8018480,
+			m1Pos: [
+				-.4,
+				0,
+				.35
+			],
+			m1RotY: Math.PI * .24,
+			m2Pos: [
+				.7,
+				0,
+				-.2
+			],
+			m2RotY: Math.PI * .14
+		},
+		// ステージ16: 龍のひげ飴の谷 (正面やや下から・赤い熱気に浮かぶ最終章のアングル)
+		16: {
+			camPos: [
+				.4,
+				1,
+				3
+			],
+			lookAt: [
+				0,
+				.62,
+				-.1
+			],
+			fov: 42,
+			lightColor: 0xffb08a,
+			hemiSky: 0xff8f6a,
+			hemiGround: 3807768,
+			m1Pos: [
+				.55,
+				0,
+				.35
+			],
+			m1RotY: -Math.PI * .2,
+			m2Pos: [
+				-.7,
+				0,
+				-.2
+			],
+			m2RotY: Math.PI * .16
+		},
+		101: {
+			camPos: [
+				2.7,
+				1.5,
+				3.4
+			],
+			lookAt: [
+				0,
+				.62,
+				0
+			],
+			fov: 36,
+			lightColor: 0xd9ffe9,
+			hemiSky: 0x9bc8b1,
+			hemiGround: 2110766,
+			m1Pos: [
+				.48,
+				0,
+				.25
+			],
+			m1RotY: -.25,
+			m2Pos: [
+				-.62,
+				0,
+				-.18
+			],
+			m2RotY: -.12
+		},
+		102: {
+			camPos: [
+				3,
+				1.8,
+				3.8
+			],
+			lookAt: [
+				0,
+				.58,
+				0
+			],
+			fov: 34,
+			lightColor: 0xffe7bd,
+			hemiSky: 0xb8c5d1,
+			hemiGround: 3423045,
+			m1Pos: [
+				.46,
+				0,
+				.2
+			],
+			m1RotY: -.2,
+			m2Pos: [
+				-.58,
+				0,
+				-.18
+			],
+			m2RotY: -.1
+		},
+		103: {
+			camPos: [
+				2.8,
+				1.45,
+				3.2
+			],
+			lookAt: [
+				0,
+				.58,
+				0
+			],
+			fov: 35,
+			lightColor: 0xfff0cf,
+			hemiSky: 0xffd7aa,
+			hemiGround: 6439732,
+			m1Pos: [
+				.45,
+				0,
+				.22
+			],
+			m1RotY: -.24,
+			m2Pos: [
+				-.62,
+				0,
+				-.2
+			],
+			m2RotY: -.15
+		},
+		104: {
+			camPos: [
+				2.9,
+				1.7,
+				3.7
+			],
+			lookAt: [
+				0,
+				.62,
+				0
+			],
+			fov: 34,
+			lightColor: 0xd6f3ff,
+			hemiSky: 8235473,
+			hemiGround: 1516603,
+			m1Pos: [
+				.46,
+				0,
+				.2
+			],
+			m1RotY: -.2,
+			m2Pos: [
+				-.62,
+				0,
+				-.16
+			],
+			m2RotY: -.12
+		},
+		105: {
+			camPos: [
+				2.8,
+				1.4,
+				3.3
+			],
+			lookAt: [
+				0,
+				.6,
+				0
+			],
+			fov: 35,
+			lightColor: 0xcff4ff,
+			hemiSky: 9426152,
+			hemiGround: 1980996,
+			m1Pos: [
+				.46,
+				0,
+				.22
+			],
+			m1RotY: -.22,
+			m2Pos: [
+				-.6,
+				0,
+				-.18
+			],
+			m2RotY: -.14
+		}
+	};
+	function getStagePreviewDioramaUrl(stageNo) {
+		if (typeof THREE === "undefined" || typeof document === "undefined") return null;
+		if (stageDioramaUrlCache[stageNo]) return stageDioramaUrlCache[stageNo];
+		const enemyTypes = window.ENEMY_TYPES;
+		if (!enemyTypes) return null;
+		const pair = STAGE_PREVIEW_MONSTERS[stageNo] || [0, 2];
+		const type1 = enemyTypes[pair[0]];
+		const type2 = enemyTypes[pair[1]];
+		if (!type1 || !type2) return null;
+		try {
+			// 2026/11/17: 高解像度ディスプレイで約1000px幅に引き伸ばされるので、それに合わせて大きく撮る(以前は480x180でぼやけていた)
+			// 2026/12/09: プレビュー枠が高くなったため、縦も増やしてキャラが大きく見える比率にした
+			const width = 1080;
+			const height = 460;
+			const canvas = document.createElement("canvas");
+			canvas.width = width;
+			canvas.height = height;
+			const renderer = new THREE.WebGLRenderer({
+				canvas,
+				antialias: true,
+				alpha: true,
+				preserveDrawingBuffer: true
+			});
+			renderer.setSize(width, height);
+			// 2026/12/08 改善: 影とトーンマッピングで島の立体感を出す
+			renderer.shadowMap.enabled = true;
+			renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+			renderer.toneMapping = THREE.ACESFilmicToneMapping;
+			renderer.toneMappingExposure = 1.06;
+			renderer.outputEncoding = THREE.sRGBEncoding;
+			// 2026/12/03 追加(cu): 撮影中だけ台帳に載せる(ロスト時の数表示用)。撮り終わったら外す。
+			if (typeof window.gameRuntime?.registerWebglContext === "function") window.gameRuntime.registerWebglContext("ジオラマ", canvas);
+			const cfg = STAGE_PREVIEW_CAMERA_CONFIGS[stageNo] || DEFAULT_CAMERA_CONFIG;
+			const scene = new THREE.Scene();
+			const camera = new THREE.PerspectiveCamera(cfg.fov, width / height, .1, 40);
+			// ステージごとの右側カメラワーク
+			// 2026/12/09: 実機指摘で「キャラが小さく見える」ため、引きを弱めてキャラを主役に寄せた
+			// (2026/11/17に1.3まで引いていたが、枠が高くなった今は寄せても島の雰囲気が残る)
+			const PULL_BACK = stageNo >= 100 ? .9 : 1.08;
+			camera.position.set(cfg.lookAt[0] + (cfg.camPos[0] - cfg.lookAt[0]) * PULL_BACK, cfg.lookAt[1] + (cfg.camPos[1] - cfg.lookAt[1]) * PULL_BACK + .1, cfg.lookAt[2] + (cfg.camPos[2] - cfg.lookAt[2]) * PULL_BACK);
+			camera.lookAt(cfg.lookAt[0], cfg.lookAt[1] + .1, cfg.lookAt[2]);
+			// ステージの世界観に合わせたライティング
+			const hemi = new THREE.HemisphereLight(cfg.hemiSky, cfg.hemiGround, stageNo >= 100 ? 1.55 : 1.25);
+			scene.add(hemi);
+			const dir = new THREE.DirectionalLight(cfg.lightColor, stageNo >= 100 ? 1.55 : 1.2);
+			dir.position.set(4, 6, 3);
+			dir.castShadow = true;
+			dir.shadow.mapSize.set(1024, 1024);
+			dir.shadow.camera.left = -5;
+			dir.shadow.camera.right = 5;
+			dir.shadow.camera.top = 5;
+			dir.shadow.camera.bottom = -5;
+			dir.shadow.camera.far = 20;
+			dir.shadow.bias = -.002;
+			scene.add(dir);
+			// 2026/12/08 改善: 奥からのリムライトでモンスターの輪郭を立たせる
+			const rim = new THREE.DirectionalLight(cfg.lightColor, .55);
+			rim.position.set(-3, 2.5, -4);
+			scene.add(rim);
+			// ステージごとのマップ背景(床 + 壁)
+			const themeNo = stageNo;
+			const theme = typeof window.MAZE_VISUAL_THEMES !== "undefined" ? window.MAZE_VISUAL_THEMES[themeNo] || window.MAZE_VISUAL_THEMES[1] : null;
+			const floorColor = theme?.floor || 0xdd88aa;
+			const wallColor = theme?.wall || 0xbb5577;
+			// 背景(空)とかすみ: ステージの明るい色と影色を混ぜて、奥行きが出るようにする
+			// 2026/12/10 修正(実機指摘): 霧が白っぽく濃くて島の形が読み取れなかったため、
+			// 空の色を影色寄りに深くし、霧は島の範囲(カメラから約9以内)にはほぼ掛からない距離へ退けた。
+			// 全ステージ同じ基準で、遠くの海だけがやわらかくかすむ
+			const skyColor = new THREE.Color(theme?.light || "#ffe1bc").lerp(new THREE.Color(theme?.shade || "#c98270"), .62);
+			renderer.setClearColor(skyColor, 1);
+			scene.fog = new THREE.Fog(skyColor, 12, 30);
+			// 2026/12/08 改善: 空のグラデーションと島の土台・海で「島」らしく見せる
+			try {
+				const skyCanvas = document.createElement("canvas");
+				skyCanvas.width = 4;
+				skyCanvas.height = 128;
+				const sctx = skyCanvas.getContext("2d");
+				if (sctx) {
+					const grad = sctx.createLinearGradient(0, 0, 0, 128);
+					const top = new THREE.Color(theme?.light || "#ffe1bc");
+					const horizon = skyColor.clone().lerp(new THREE.Color("#ffffff"), .1);
+					grad.addColorStop(0, "#" + top.getHexString());
+					grad.addColorStop(.62, "#" + horizon.getHexString());
+					grad.addColorStop(1, "#" + skyColor.getHexString());
+					sctx.fillStyle = grad;
+					sctx.fillRect(0, 0, 4, 128);
+					const skyTex = new THREE.CanvasTexture(skyCanvas);
+					const skyPlane = new THREE.Mesh(new THREE.PlaneGeometry(40, 16), new THREE.MeshBasicMaterial({
+						map: skyTex,
+						fog: false
+					}));
+					skyPlane.position.set(0, 4.5, -11);
+					scene.add(skyPlane);
+				}
+			} catch (_) {}
+			// 島の土台(逆円錐)と海
+			const islandBase = new THREE.Mesh(new THREE.CylinderGeometry(4.6, 1.1, 1.6, 24), new THREE.MeshStandardMaterial({
+				color: theme?.shade || "#c98270",
+				roughness: .95,
+				flatShading: true
+			}));
+			islandBase.position.y = -.82;
+			scene.add(islandBase);
+			const sea = new THREE.Mesh(new THREE.CircleGeometry(16, 32), new THREE.MeshStandardMaterial({
+				color: 4171992,
+				roughness: .35,
+				metalness: .1,
+				transparent: true,
+				opacity: .92
+			}));
+			sea.rotation.x = -Math.PI / 2;
+			sea.position.y = -1.55;
+			scene.add(sea);
+			// 地面(床)
+			const floorGeo = new THREE.PlaneGeometry(14, 14);
+			const floorMat = new THREE.MeshStandardMaterial({
+				color: floorColor,
+				roughness: .85
+			});
+			const floorMesh = new THREE.Mesh(floorGeo, floorMat);
+			floorMesh.rotation.x = -Math.PI / 2;
+			floorMesh.position.y = -.01;
+			floorMesh.receiveShadow = true;
+			scene.add(floorMesh);
+			// ゆかのタイル目地。以前は線が強く、未完成のデバッグ用グリッドのように
+			// 見えていたため、ステージの床色を主役にして目地は控えめにする。
+			const gridLines = new THREE.GridHelper(14, 14, theme?.mortar || "#8b5146", theme?.mortar || "#8b5146");
+			gridLines.position.y = .002;
+			gridLines.material.transparent = true;
+			gridLines.material.opacity = .12;
+			scene.add(gridLines);
+			// 背景の壁。以前の高さ2.4の箱壁は、画面の大半を単色で埋めて
+			// 「グリッドの部屋」に見せてしまっていた。低い縁石・建物の土台程度にし、
+			// 奥の空とランドマークが見える高さへ下げる。
+			const wallGeo = new THREE.BoxGeometry(2.2, .72, .72);
+			const wallMat = new THREE.MeshStandardMaterial({
+				color: wallColor,
+				roughness: .75
+			});
+			const wallPositions = [
+				[
+					-2.6,
+					.36,
+					-2.45
+				],
+				[
+					-.9,
+					.36,
+					-2.9
+				],
+				[
+					.9,
+					.36,
+					-2.9
+				],
+				[
+					2.6,
+					.36,
+					-2.45
+				],
+				[
+					-3.4,
+					.36,
+					-.75
+				],
+				[
+					3.4,
+					.36,
+					-.75
+				]
+			];
+			// 低い壁の上に、ステージの差し色のふちどりを置く。
+			const capGeo = new THREE.BoxGeometry(2.28, .12, .8);
+			const capMat = new THREE.MeshStandardMaterial({
+				color: theme?.accent || "#fff0d4",
+				roughness: .6
+			});
+			wallPositions.forEach((pos) => {
+				const w = new THREE.Mesh(wallGeo, wallMat);
+				w.position.set(...pos);
+				scene.add(w);
+				const cap = new THREE.Mesh(capGeo, capMat);
+				cap.position.set(pos[0], pos[1] + .36 + .06, pos[2]);
+				scene.add(cap);
+			});
+			// 手前から奥へ続く探索ルートを1本置く。敵を隠さない低い床面なので、
+			// 「どこを歩く島なのか」と「背景の壁」を同時に読み取りやすくする。
+			const routeMat = new THREE.MeshStandardMaterial({
+				color: theme?.shade || "#c98270",
+				roughness: .92,
+				transparent: true,
+				opacity: .5
+			});
+			const route = new THREE.Mesh(new THREE.PlaneGeometry(6.2, 2.15), routeMat);
+			route.rotation.x = -Math.PI / 2;
+			route.position.set(0, .006, .15);
+			scene.add(route);
+			const routeEdgeMat = new THREE.MeshStandardMaterial({
+				color: theme?.accent || "#fff0d4",
+				roughness: .8,
+				transparent: true,
+				opacity: .72
+			});
+			[-1.18, 1.18].forEach((x) => {
+				const edge = new THREE.Mesh(new THREE.BoxGeometry(.07, .025, 4.8), routeEdgeMat);
+				edge.position.set(x, .025, -.25);
+				route.add(edge);
+			});
+			// 背景が「共通の壁」に見えないよう、各ステージの地形記号を奥に置く。
+			// 敵を隠さないよう低く・左右に寄せ、床の道筋と一緒にテーマを伝える。
+			const landmark = new THREE.Group();
+			const accentMat = new THREE.MeshStandardMaterial({
+				color: theme?.accent || "#fff0d4",
+				roughness: .58
+			});
+			const shadeMat = new THREE.MeshStandardMaterial({
+				color: wallColor,
+				roughness: .78
+			});
+			const addLandmarkBox = (x, y, z, sx, sy, sz, mat = accentMat) => {
+				const mesh = new THREE.Mesh(new THREE.BoxGeometry(sx, sy, sz), mat);
+				mesh.position.set(x, y, z);
+				mesh.castShadow = true;
+				landmark.add(mesh);
+			};
+			const addLandmarkCrystal = (x, z, color = theme?.accent || "#fff0d4") => {
+				const mat = new THREE.MeshStandardMaterial({
+					color,
+					roughness: .35,
+					emissive: color,
+					emissiveIntensity: .18
+				});
+				const mesh = new THREE.Mesh(new THREE.OctahedronGeometry(.22, 0), mat);
+				mesh.position.set(x, .38, z);
+				mesh.scale.y = 1.45;
+				landmark.add(mesh);
+			};
+			const addLandmarkTree = (x, z) => {
+				addLandmarkBox(x, .42, z, .14, .84, .14, shadeMat);
+				const crown = new THREE.Mesh(new THREE.SphereGeometry(.42, 10, 8), accentMat);
+				crown.position.set(x, .95, z);
+				crown.scale.y = .8;
+				landmark.add(crown);
+			};
+			const addLandmarkArch = (x, z, color = theme?.accent || "#fff0d4") => {
+				const mat = new THREE.MeshStandardMaterial({
+					color,
+					roughness: .62
+				});
+				addLandmarkBox(x - .48, .65, z, .13, 1.3, .13, mat);
+				addLandmarkBox(x + .48, .65, z, .13, 1.3, .13, mat);
+				addLandmarkBox(x, 1.25, z, 1.1, .14, .13, mat);
+			};
+			// 1〜16を4つの景観系統に分けつつ、ステージ番号ごとに色は既存テーマから取得する。
+			if ([
+				1,
+				2,
+				3,
+				8,
+				13
+			].includes(stageNo)) {
+				addLandmarkBox(-1.8, .22, -2.25, .8, .44, .5);
+				addLandmarkBox(1.7, .18, -2.15, .55, .35, .55, shadeMat);
+				if (stageNo === 2 || stageNo === 13) addLandmarkArch(0, -2.35);
+			} else if ([
+				4,
+				5,
+				6,
+				9
+			].includes(stageNo)) {
+				addLandmarkBox(-1.9, .28, -2.25, .7, .56, .7, shadeMat);
+				addLandmarkBox(1.85, .34, -2.2, .48, .68, .48);
+				addLandmarkArch(0, -2.45, theme?.accent || "#fff0d4");
+			} else if (stageNo === 10 || stageNo === 11) {
+				addLandmarkArch(0, -2.48, theme?.accent || "#fff0d4");
+				addLandmarkCrystal(-1.7, -2);
+				addLandmarkCrystal(1.7, -2);
+			} else if (stageNo === 12) {
+				addLandmarkTree(-1.9, -2.2);
+				addLandmarkTree(1.85, -2.15);
+				addLandmarkCrystal(0, -2.35, theme?.light || "#b9e4bc");
+			} else if (stageNo === 14) {
+				addLandmarkCrystal(-1.7, -2.25, "#dff6ff");
+				addLandmarkCrystal(0, -2.5, "#bde8ff");
+				addLandmarkCrystal(1.7, -2.25, "#dff6ff");
+			} else if (stageNo === 15) {
+				addLandmarkBox(-1.9, .2, -2.25, .55, .4, .55, shadeMat);
+				addLandmarkBox(1.8, .18, -2.15, .75, .36, .5);
+			} else if (stageNo === 16) {
+				addLandmarkBox(-1.8, .5, -2.25, .3, 1, .3, accentMat);
+				addLandmarkBox(1.8, .5, -2.25, .3, 1, .3, accentMat);
+				addLandmarkArch(0, -2.42, "#ffd17a");
+			} else {
+				addLandmarkBox(-1.7, .3, -2.3, .65, .6, .65, shadeMat);
+				addLandmarkBox(1.7, .3, -2.3, .65, .6, .65, accentMat);
+			}
+			scene.add(landmark);
+			// モンスター1体目(手前)
+			const m1 = type1.build ? type1.build() : null;
+			if (m1) {
+				m1.position.set(...cfg.m1Pos);
+				m1.rotation.y = cfg.m1RotY;
+				m1.traverse((o) => {
+					if (o && o.isMesh) o.castShadow = true;
+				});
+				scene.add(m1);
+			}
+			// モンスター2体目(奥)
+			const m2 = type2.build ? type2.build() : null;
+			if (m2) {
+				m2.position.set(...cfg.m2Pos);
+				m2.rotation.y = cfg.m2RotY;
+				m2.traverse((o) => {
+					if (o && o.isMesh) o.castShadow = true;
+				});
+				scene.add(m2);
+			}
+			// ---- 2026/11/17: 住んでいる感じ ----
+			// (a) 足もとの影 → 「そこに立っている」感じ
+			// (b) 手前の2体のうしろに、同じステージの仲間たちを散らして並べる
+			// (c) 地面に差し色の小さな落ちもの(クリームのつぶ・木の実など)を散らす
+			const crowd = new THREE.Group();
+			scene.add(crowd);
+			try {
+				let seed = (stageNo * 9301 + 49297) % 233280;
+				const rnd = () => {
+					seed = (seed * 9301 + 49297) % 233280;
+					return seed / 233280;
+				};
+				const addBlobShadow = (obj) => {
+					const box = new THREE.Box3().setFromObject(obj);
+					const sx = box.max.x - box.min.x, sz = box.max.z - box.min.z;
+					const r = Math.max(.2, Math.max(sx, sz) * .5 * .95);
+					const blob = new THREE.Mesh(new THREE.CircleGeometry(r, 20), new THREE.MeshBasicMaterial({
+						color: 0,
+						transparent: true,
+						opacity: .16,
+						depthWrite: false
+					}));
+					blob.rotation.x = -Math.PI / 2;
+					blob.position.set((box.max.x + box.min.x) / 2, .012, (box.max.z + box.min.z) / 2);
+					crowd.add(blob);
+				};
+				if (m1) addBlobShadow(m1);
+				if (m2) addBlobShadow(m2);
+				const camX = camera.position.x, camZ = camera.position.z;
+				const mainSpots = [[cfg.m1Pos[0], cfg.m1Pos[2]], [cfg.m2Pos[0], cfg.m2Pos[2]]];
+				const crowdSpots = STAGE_PREVIEW_FORMATIONS[stageNo] || [
+					[-1.7, .8],
+					[1.6, .8],
+					[-.9, -.45],
+					[.9, -.45]
+				];
+				const crowdList = STAGE_PREVIEW_CROWD[stageNo] || [];
+				let spotIdx = 0;
+				crowdList.forEach((typeIdx) => {
+					const ct = enemyTypes[typeIdx];
+					if (!ct || typeof ct.build !== "function") return;
+					// 手前の2体と近すぎる場所は飛ばす
+					let spot = null;
+					while (spotIdx < crowdSpots.length) {
+						const cand = crowdSpots[spotIdx++];
+						if (mainSpots.every((ms) => Math.hypot(ms[0] - cand[0], ms[1] - cand[1]) > .95)) {
+							spot = cand;
+							break;
+						}
+					}
+					if (!spot) return;
+					let cm = null;
+					try {
+						cm = ct.build();
+					} catch (e) {
+						cm = null;
+					}
+					if (!cm) return;
+					// 大きすぎる個体はおさえる
+					const h = new THREE.Box3().setFromObject(cm).getSize(new THREE.Vector3()).y;
+					const sc = (h > 1.7 ? 1.7 / h : 1) * (.88 + rnd() * .12);
+					cm.scale.multiplyScalar(sc);
+					cm.position.set(spot[0], 0, spot[1]);
+					// 道の上で同じ方向を向く。わずかな差だけ残して、敵の群れとして見せる。
+					cm.rotation.y = Math.atan2(camX - spot[0], camZ - spot[1]) + (rnd() - .5) * .28;
+					crowd.add(cm);
+					addBlobShadow(cm);
+				});
+				const dropColors = [
+					theme?.accent || "#fff0d4",
+					theme?.light || "#ffe1bc",
+					theme?.mortar || "#8b5146"
+				];
+				for (let i = 0; i < 18; i++) {
+					const s = .07 + rnd() * .1;
+					const drop = new THREE.Mesh(i % 3 === 0 ? new THREE.SphereGeometry(s, 8, 6) : new THREE.BoxGeometry(s * 1.6, s, s * 1.6), new THREE.MeshStandardMaterial({
+						color: dropColors[i % dropColors.length],
+						roughness: .7
+					}));
+					const ang = rnd() * Math.PI * 2, rad = .7 + rnd() * 2.6;
+					drop.position.set(Math.cos(ang) * rad, s * .5, Math.sin(ang) * rad - .3);
+					drop.rotation.y = rnd() * Math.PI;
+					crowd.add(drop);
+				}
+			} catch (crowdErr) {
+				console.warn("Stage crowd failed:", crowdErr);
+			}
+			renderer.render(scene, camera);
+			const dataUrl = canvas.toDataURL("image/jpeg", .9);
+			stageDioramaUrlCache[stageNo] = dataUrl;
+			// リソース破棄
+			renderer.dispose();
+			// 2026/12/03 追加(cu): dispose() だけでは WebGL コンテキストは解放されない。
+			// 撮り終わったら forceContextLoss() で明示的に返す。しないとステージ詳細を
+			// 開くたびにコンテキストが GC 待ちで積み上がる。canvas はこの関数のローカルで、以後は使わない。
+			try {
+				if (typeof renderer.forceContextLoss === "function") renderer.forceContextLoss();
+			} catch (e) {}
+			if (typeof window.gameRuntime?.unregisterWebglContext === "function") window.gameRuntime.unregisterWebglContext(canvas);
+			floorGeo.dispose();
+			floorMat.dispose();
+			wallGeo.dispose();
+			wallMat.dispose();
+			route.geometry.dispose();
+			routeMat.dispose();
+			routeEdgeMat.dispose();
+			route.traverse((o) => {
+				if (o !== route) o.geometry?.dispose?.();
+			});
+			crowd.traverse((o) => {
+				o.geometry?.dispose?.();
+				(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m?.dispose?.());
+			});
+			landmark.traverse((o) => {
+				o.geometry?.dispose?.();
+			});
+			accentMat.dispose();
+			shadeMat.dispose();
+			capGeo.dispose();
+			capMat.dispose();
+			gridLines.geometry.dispose();
+			gridLines.material.dispose();
+			if (m1) m1.traverse((o) => {
+				o.geometry?.dispose();
+				(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m?.dispose?.());
+			});
+			if (m2) m2.traverse((o) => {
+				o.geometry?.dispose();
+				(Array.isArray(o.material) ? o.material : [o.material]).forEach((m) => m?.dispose?.());
+			});
+			return dataUrl;
+		} catch (e) {
+			console.warn("Diorama render failed:", e);
+			return null;
+		}
+	}
+	// イベントタブの直接プレビューからも同じ高解像度ジオラマを使う。
+	window.getStagePreviewDioramaUrl = getStagePreviewDioramaUrl;
+	// 上部ワイド風景プレビュー (STAGE_BG_IMAGES & 3Dマップジオラマ)
+	// 未発見の間は風景も敵の姿も見せない (ジオラマ自体を生成しない)
+	const scenePreviewEl = document.getElementById("stage-detail-scene-preview");
+	const bgImage = st.unlocked && !sailDiscoveryBlocked && typeof STAGE_BG_IMAGES !== "undefined" ? STAGE_BG_IMAGES[st.no] : null;
+	const dioramaUrl = st.unlocked && !sailDiscoveryBlocked ? getStagePreviewDioramaUrl(st.no) : null;
+	const activeBg = dioramaUrl || bgImage;
+	if (scenePreviewEl) {
+		scenePreviewEl.style.background = activeBg ? `linear-gradient(90deg, rgba(18,12,20,.26), rgba(18,12,20,.02)), url('${activeBg}') center 40%/cover no-repeat` : `radial-gradient(circle at 50% 30%, rgba(255,255,255,0.4), transparent 60%), linear-gradient(135deg, ${c1}, ${c2})`;
+		scenePreviewEl.classList.toggle("has-image", !!activeBg);
+		const span = scenePreviewEl.querySelector("span");
+		if (span) span.textContent = !st.unlocked ? "🔒 ？？？" : sailDiscoveryBlocked ? "？？？" : "島の探索風景";
+	}
+	document.getElementById("stage-preview-hero")?.classList.toggle("stage-preview-locked", !st.unlocked);
+	// 画像内の敵を見落としても、出現敵を名前で確認できるようにする。
+	const enemyListEl = document.getElementById("stage-preview-enemy-list");
+	const mapLabelEl = document.getElementById("stage-preview-map-label");
+	if (mapLabelEl) mapLabelEl.textContent = !st.unlocked || sailDiscoveryBlocked ? "？？？" : STAGE_PREVIEW_MAP_LABELS[st.no] || "探索マップ";
+	if (enemyListEl) {
+		const enemyTypes = window.ENEMY_TYPES || [];
+		const pair = STAGE_PREVIEW_MONSTERS[st.no] || [];
+		const uniqueIndices = Array.from(new Set(pair.concat(STAGE_PREVIEW_CROWD[st.no] || [])));
+		enemyListEl.innerHTML = st.unlocked && !sailDiscoveryBlocked && uniqueIndices.length ? uniqueIndices.slice(0, 5).map((idx, index) => {
+			const enemy = enemyTypes[idx];
+			const name = enemy?.name || "？？？";
+			const role = index < 2 ? "代表てき" : "道中にも出現";
+			return `<span class="stage-preview-enemy-chip ${index < 2 ? "featured" : ""}"><strong>${name}</strong><small>${role}</small></span>`;
+		}).join("") : "<span class=\"stage-preview-enemy-locked\">？？？</span>";
+	}
+	// ステージごとの風景モチーフ (ジオラマ画像がある場合は非表示にしてクリアに見せる)
+	const stageArtEl = document.getElementById("stage-preview-art");
+	const stageArtSymbols = {
+		1: [
+			"🍰",
+			"🍓",
+			"🍬"
+		],
+		2: [
+			"🎋",
+			"🍡",
+			"🌙"
+		],
+		3: [
+			"🍊",
+			"🍹",
+			"🍇"
+		],
+		4: [
+			"🦀",
+			"⚓",
+			"🌊"
+		],
+		5: [
+			"🪸",
+			"💎",
+			"🫧"
+		],
+		6: [
+			"🐟",
+			"🛟",
+			"📦"
+		],
+		7: [
+			"🔥",
+			"🍳",
+			"🥩"
+		],
+		8: [
+			"🥖",
+			"🍞",
+			"🔥"
+		],
+		9: [
+			"🏰",
+			"🦀",
+			"🕯️"
+		],
+		10: [
+			"⛩️",
+			"🕯️",
+			"💜"
+		],
+		11: [
+			"🌑",
+			"🏮",
+			"✨"
+		],
+		12: [
+			"🌳",
+			"🍄",
+			"🌿"
+		],
+		13: [
+			"🍠",
+			"🌇",
+			"🌸"
+		]
+	};
+	if (stageArtEl) {
+		if (dioramaUrl || sailDiscoveryBlocked || !st.unlocked) {
+			stageArtEl.style.display = "none";
+		} else {
+			stageArtEl.style.display = "";
+			stageArtEl.dataset.stage = String(st.no);
+			stageArtEl.style.setProperty("--stage-art-light", c1 ?? "");
+			stageArtEl.style.setProperty("--stage-art-dark", c2 ?? "");
+			stageArtSymbols[st.no]?.forEach((symbol, index) => {
+				const prop = stageArtEl.querySelector(`.stage-art-prop-${[
+					"left",
+					"center",
+					"right"
+				][index]}`);
+				if (prop) prop.textContent = symbol;
+			});
+		}
+	}
+	// タイトルプレート
+	const titleNameEl = document.getElementById("stage-detail-name");
+	if (titleNameEl) {
+		titleNameEl.textContent = !st.unlocked ? `ステージ${st.no} （未解放）` : sailDiscoveryBlocked ? `${st.no}. ？？？` : `${st.no}. ${st.name}`;
+	}
+	// 推奨Lv/登場モンスターLv帯
+	const lvBadgeEl = document.getElementById("stage-detail-lv-badge");
+	const monsterLvEl = document.getElementById("stage-detail-monsterlv");
+	const readinessEl = document.getElementById("stage-detail-readiness");
+	const cautionEl = document.getElementById("stage-detail-caution");
+	const staminaCostEl = document.getElementById("stage-detail-stamina-cost");
+	if (staminaCostEl) staminaCostEl.textContent = String(typeof STAMINA_COST_STAGE !== "undefined" ? STAMINA_COST_STAGE : 1);
+	if (st.unlocked && !sailDiscoveryBlocked && typeof getStageLevelInfo === "function") {
+		const lv = getStageLevelInfo(st.no);
+		if (lvBadgeEl) {
+			lvBadgeEl.textContent = `推奨 Lv.${lv.recommended}`;
+			lvBadgeEl.style.display = "inline-flex";
+		}
+		if (monsterLvEl) {
+			monsterLvEl.textContent = `登場モンスター： Lv.${lv.minLv}〜${lv.maxLv}`;
+			monsterLvEl.style.display = "inline-flex";
+		}
+	} else {
+		if (lvBadgeEl) lvBadgeEl.style.display = "none";
+		if (monsterLvEl) monsterLvEl.style.display = "none";
+	}
+	if (readinessEl) {
+		if (st.unlocked && !sailDiscoveryBlocked && typeof TRAINER !== "undefined") {
+			const fighters = [TRAINER, ...party];
+			const avgLevel = Math.round(fighters.reduce((sum, f) => sum + (f.level || 1), 0) / Math.max(1, fighters.length));
+			const lowHpCount = fighters.filter((f) => f.hp < f.maxHp).length;
+			const emptyMpCount = fighters.filter((f) => typeof f.maxMp === "number" && f.maxMp > 0 && f.mp <= 0).length;
+			const warnings = [];
+			if (lowHpCount > 0) warnings.push(`HPが減っている ${lowHpCount}体`);
+			if (emptyMpCount > 0) warnings.push(`MPが空 ${emptyMpCount}体`);
+			if (typeof stamina !== "undefined" && stamina <= 0) warnings.push("胃袋が空っぽ");
+			const recommendedLevel = typeof getStageLevelInfo === "function" ? getStageLevelInfo(st.no).recommended : null;
+			const levelShort = recommendedLevel != null && avgLevel < recommendedLevel;
+			const nutritionLine = buildStageReadinessNutritionLine();
+			const conditionLine = warnings.length ? `<span class="readiness-line">⚠ ${warnings.join(" ／ ")}</span>` : "<span class=\"readiness-line\">✓ HP・MP・胃袋は問題なし</span>";
+			readinessEl.className = warnings.length || levelShort ? "has-warning" : "ready";
+			readinessEl.innerHTML = `<strong>出発前チェック</strong><span class="readiness-line readiness-level${levelShort ? " short" : ""}">${buildStageReadinessLevelLine(recommendedLevel, avgLevel)}</span>${conditionLine}${nutritionLine}`;
+			readinessEl.style.display = "flex";
+		} else {
+			readinessEl.style.display = "none";
+		}
+	}
+	if (cautionEl) {
+		const caution = st.unlocked && !sailDiscoveryBlocked ? getStageCaution(st.no) : "";
+		cautionEl.textContent = caution;
+		cautionEl.style.display = caution ? "block" : "none";
+	}
+	// 説明文
+	// 未発見の間はステージ説明 (島のテーマが分かる文) 自体を出さず、
+	// 船で探しに行く案内だけを出す (発見ゲートは selectStage の冒頭で判定済み)。
+	const descEl = document.getElementById("stage-detail-desc");
+	if (descEl) {
+		descEl.textContent = !st.unlocked ? `🔒 ${getStageUnlockHint(st.no)}` : sailDiscoveryBlocked ? "⛵ まだ見つけていない島。港から船で出航して、探しに行こう。" : st.desc;
+	}
+	// ステージ情報は判断に使えるものだけにする (登場モンスターLv・ギミック注意)。
+	// 雰囲気文の食材ヒントは説明文と重なるため出さない (2026/12/10 実機指摘)
+	const discoveryEl = document.getElementById("stage-detail-discovery");
+	if (discoveryEl) {
+		discoveryEl.innerHTML = "";
+		discoveryEl.className = "stage-discovery";
+		discoveryEl.style.display = "none";
+	}
+	// 出発ボタン
+	btnDepart.textContent = !st.unlocked ? "条件を満たしてね" : sailDiscoveryBlocked ? "船で探しに行こう" : "出発する";
+	btnDepart.disabled = !st.unlocked;
+	updateDepartStomachState(!!st.unlocked && !sailDiscoveryBlocked);
+	// 出発前パーティアイコン
+	renderStagePreviewParty(!!st.unlocked);
+	if (stageDetailBarEl) stageDetailBarEl.classList.add("show");
+}
+// ポップアップを閉じる(互換性維持)
+const btnStageDetailClose = document.getElementById("btn-stage-detail-close");
+if (btnStageDetailClose) {
+	btnStageDetailClose.addEventListener("click", () => {
+		if (stageDetailBarEl) stageDetailBarEl.classList.remove("show");
+		document.querySelectorAll(".stage-list-item").forEach((d) => d.classList.remove("selected"));
+		selectedStage = null;
+	});
+}
+if (stageDetailBarEl) {
+	stageDetailBarEl.addEventListener("click", (e) => {
+		if (e.target === stageDetailBarEl && btnStageDetailClose) btnStageDetailClose.click();
+	});
+}
+/**
+* 入場前の門番。鮮度を進め、胃袋が空なら非常食の会話を出すか案内して false。
+* true が返った場合だけ、呼び出し側は入場を続けてよい。
+*/
+function prepareStageEntryDeparture() {
+	if (typeof regenStamina === "function") regenStamina();
+	if (typeof tickAllFreshness === "function") tickAllFreshness();
+	if (typeof stamina !== "undefined" && stamina <= 0) {
+		// 2026/12/09 変更: 胃袋0のときは確認フロー(冷蔵庫の子を食べる導入/非常食の購入確認)を出す。
+		// 回復したら、もう一度「出発する」を押してもらう。
+		if (typeof startStomachEmptyGuidance === "function" && startStomachEmptyGuidance()) {
+			return false;
+		}
+		const helpMsg = typeof getStomachDepletedHelpMessage === "function" ? getStomachDepletedHelpMessage() : "胃袋が空っぽ……ボックスの子を食べるか、非常食で満たそう";
+		showToast(helpMsg);
+		if (typeof SFX !== "undefined" && typeof SFX.cancel === "function") SFX.cancel();
+		return false;
+	}
+	return true;
+}
+/** 入場の確定処理。胃袋の消費・食中毒の発動判定・学びの回廊の再挑戦リセット。 */
+function commitStageEntryDeparture(req) {
+	// 2026/12/11 追加(獲得台帳): この入場で得たものをクリア結果に全部出すため、
+	// 入場時点の控えを取る。ボスラッシュ・無限の島は開始側で専用ラベルに差し替える。
+	if (typeof window !== "undefined" && typeof window.beginStageRunLedger === "function") {
+		window.beginStageRunLedger({
+			kind: req.kind,
+			stageNo: req.stageNo
+		});
+	}
+	if (typeof consumeStamina === "function") consumeStamina(STAMINA_COST_STAGE);
+	// 食中毒システム (2026/08/01 追加): ステージへの入場タイミングで、食べたときに
+	// 内部で確定させておいた食中毒の発動判定を行う (12_食中毒システム シート item2)
+	if (typeof onDepartForFoodPoison === "function") onDepartForFoodPoison();
+	// 2026/08/11 追加: ステージへ入場するたびに「学びの回廊、挑戦済みフラグ」を
+	// リセットする。これにより、1階に再入場すれば回廊の鳥居がまた出るようになる
+	// (逆に言うと、同じ1階に居続ける間は一度挑戦したら鳥居は消えたまま=無限周回防止)。
+	// 従来どおりメインステージだけが対象 (イベント経由ではリセットしない)。
+	if (req.kind === "main" && req.stageNo !== null) {
+		if (typeof corridorUsedForStage !== "undefined") corridorUsedForStage[req.stageNo] = false;
+	}
+}
+window.prepareStageEntryDeparture = prepareStageEntryDeparture;
+window.commitStageEntryDeparture = commitStageEntryDeparture;
+btnDepart.addEventListener("click", () => {
+	if (!guardTutorialPortDeparture()) return;
+	const launchingEvent = selectedEventStage;
+	if (!launchingEvent && (!selectedStage || !selectedStage.unlocked)) return;
+	if (!prepareStageEntryDeparture()) return;
+	// 2026/12/03 修正(小バグS14): イベントステージの出発は、ボタンの disabled だけに頼らず、
+	// ハンドラー側でも解放チェックをする。選ばれている番号が未解放なら出発しない。
+	if (launchingEvent && selectedEventStageNo !== null && typeof isEventStageUnlocked === "function" && !isEventStageUnlocked(selectedEventStageNo)) {
+		showToast("まだ解放されていない イベントステージだよ");
+		return;
+	}
+	// 2026/12/05 追加(曜日ゲート・Phase 1): 解放済みでも、きょう閉まっている日は出発しない。
+	// 判定はこの「出発の瞬間」だけ。入場済みのステージは日付をまたいでも追い出さない。
+	if (launchingEvent && selectedEventStageNo !== null && !isEventOpenToday(selectedEventStageNo)) {
+		showToast(`🌙 きょうは閉まっているよ。つぎは${getEventNextOpenLabel(selectedEventStageNo)}に開くよ（日曜は全部開くよ）`);
+		if (typeof SFX !== "undefined" && typeof SFX.cancel === "function") SFX.cancel();
+		return;
+	}
+	// 2026/12/06 追加(船移動 Phase 1・発見ゲート、Phase 2 で全海域へ拡張): 海に
+	// 置かれた島 (全ステージの島。10・17 は海に置かない) が未発見の
+	// 間は、ステージ選択からは出発できない。初回は船で辿り着いて上陸することが
+	// 行き方になり、発見後は従来どおり即出発できる。
+	// イベント(101〜104)は海に島を持たないため発見ゲートの対象外。
+	// 判定は sailing.ts 側 (フラグOFF・未解放・対象外ステージでは常に false)。
+	const sailGateStageNo = launchingEvent ? null : selectedStage ? selectedStage.no : null;
+	if (sailGateStageNo !== null && typeof window.isSailDiscoveryBlocked === "function" && window.isSailDiscoveryBlocked(sailGateStageNo)) {
+		showToast("⛵ まだ見つけていない島だよ。港のステージ選択にある「船で出航する」から探しに行こう！");
+		if (typeof SFX !== "undefined" && typeof SFX.cancel === "function") SFX.cancel();
+		return;
+	}
+	// 2026/12/03 修正(小バグS7): 行き先の setup 関数があるかを先に確かめてからスタミナを消費する。
+	// 以前は消費が先で、関数が無いとき(島へ戻される)もスタミナが減っていた。
+	// 2026/08/10 修正(バグ): 対応するsetupStageN()が無いステージ番号(解放だけされて中身が未実装な
+	// ステージ)を選ぶと、島画面を閉じたのに何も始まらず操作不能になっていた。reloadCurrentStage()と
+	// 同じ「関数名をステージ番号から動的に探す」方式に統一し、該当関数が無い場合は安全に島へ戻す。
+	let setupFn = null;
+	if (launchingEvent) {
+		setupFn = selectedEventStageNo !== null ? window["setupStage" + selectedEventStageNo + "Floor1"] : null;
+	} else {
+		setupFn = window["setupStage" + selectedStage.no];
+	}
+	if (typeof setupFn !== "function") {
+		if (launchingEvent) {
+			showToast("イベントステージを読み込めませんでした");
+		} else {
+			closeStageSelectScreen();
+			closeIslandOverlay();
+			showToast("この先は まだ じゅんびちゅう……");
+			openIslandOverlay();
+		}
+		return;
+	}
+	commitStageEntryDeparture(launchingEvent ? {
+		kind: "event",
+		stageNo: selectedEventStageNo
+	} : {
+		kind: "main",
+		stageNo: selectedStage.no
+	});
+	// 2026/08/17 追加: 即座に切り替えず、船で港を出るカットシーンを挟んでから
+	// ステージのセットアップを呼ぶ(playDepartureCutscene内でclose処理も行う)
+	playDepartureCutscene(setupFn, launchingEvent ? selectedEventStageNo !== null ? selectedEventStageNo : 99 : selectedStage.no);
+});
+/**
+* 「船で出航する」で出航先にしたいステージ番号 (2026/12/10 実機指摘)。
+* メインタブで解放済みのステージを選んでいればその番号、イベントタブ・
+* 未選択・未解放なら null (船の停泊港から出航する従来の動き)。
+* sailing.ts のボタンの表示 (refreshSailDepartButton) と出航の実行の
+* 両方がこれを見るので、表示と実際の出航港がずれない。
+*/
+function getSailDepartStageNo() {
+	if (selectedEventStage) return null;
+	if (!selectedStage || !selectedStage.unlocked) return null;
+	return selectedStage.no;
+}
+window.getSailDepartStageNo = getSailDepartStageNo;
+/**
+* 「船で出航する」ボタン (2026/12/06 追加・船移動 Phase 1)。
+* 表示の出し分けは sailing.ts の refreshSailDepartButton が担い、
+* ステージ選択を開くたびにここから声をかける。クリックでステージ選択を
+* 閉じて航行モードへ入る (実際の開始処理は sailing.ts の startSailing)。
+* 2026/12/10 修正(実機指摘): 選んでいるステージを渡しておらず、どの島を
+* 選んでいても拠点の島の港から始まっていた。選択中のステージ番号を
+* 渡し、その島の港から出航する (港として使えない場合は sailing.ts 側の
+* ガードで停泊港へ戻る)。
+*/
+const btnSailDepartEl = document.getElementById("btn-sail-depart");
+if (btnSailDepartEl) {
+	btnSailDepartEl.addEventListener("click", () => {
+		if (typeof SFX !== "undefined" && typeof SFX.cursor === "function") SFX.cursor();
+		if (typeof window.startSailing !== "function") return;
+		const departStageNo = getSailDepartStageNo();
+		if (departStageNo !== null) window.startSailing(departStageNo);
+		else window.startSailing();
+	});
+}
+/**
+* 最終章(ステージ14〜17)の解放を、保存済みの「クリアした」記録(stage-cleared:N)から補う。
+* ステージの解放は本来「前のステージのボスを倒した瞬間」にだけ起きる。ステージ14〜17を足す前に
+* 前のステージをクリア済みのセーブでは、その瞬間がもう過ぎているため、何もしないと次が開かないままになる。
+* 何度呼んでも安全。(2026/11/20 追加、2026/12/04(eb) ステージ17まで拡張)
+*/
+function reconcileLateStageUnlocks() {
+	if (typeof STAGES === "undefined" || typeof openedChestIds === "undefined") return;
+	for (let no = 13; no <= 16; no++) {
+		if (!openedChestIds.has(`stage-cleared:${no}`)) continue;
+		const next = STAGES.find((s) => s.no === no + 1);
+		if (next && !next.unlocked) next.unlocked = true;
+	}
+}
+window.reconcileLateStageUnlocks = reconcileLateStageUnlocks;
+/**
+* 機能スイッチ(config.ts FEATURE_FLAGS)で EX を隠している間、ステージ11の解放条件を付け替える。
+* 本来ステージ11は「EXステージを7つクリア」でしか開かない。EXを隠すと永久に開かなくなるので、
+* 代わりに「ステージ10が開いた(=ステージ9をクリアした)」時点で開く。何度呼んでも安全。
+* 旧セーブ(すでにステージ10が開いているデータ)にも、ステージ選択画面を開いた時に効く。
+*/
+function reconcileFeatureFlagUnlocks() {
+	if (typeof reconcileLateStageUnlocks === "function") reconcileLateStageUnlocks();
+	// 2026/12/11 追加(試練まわりの仕様衝突点検): 試練7つクリア済みなのにステージ11が
+	// 開いていないセーブ(解放判定の瞬間を逃した・古いセーブ等)でも、ここで開く。
+	// 勝利時の判定(runExBossVictorySequence)は初回クリア時にしか走らないため、
+	// 記録と解放状態の食い違いをステージ選択・祭壇入場のたびに直す。
+	if (window.FEATURE_FLAGS?.exStages && typeof STAGES !== "undefined" && typeof exStageState !== "undefined" && Array.isArray(exStageState)) {
+		const needed = typeof EX_STAGES_NEEDED_FOR_STAGE11 !== "undefined" ? EX_STAGES_NEEDED_FOR_STAGE11 : 7;
+		const st11 = STAGES.find((s) => s.no === 11);
+		if (st11 && !st11.unlocked && exStageState.filter((s) => s.cleared).length >= needed) {
+			st11.unlocked = true;
+		}
+	}
+	if (window.FEATURE_FLAGS?.exStages) return;
+	if (typeof STAGES === "undefined") return;
+	const st10 = STAGES.find((s) => s.no === 10);
+	const st11 = STAGES.find((s) => s.no === 11);
+	if (st10 && st10.unlocked && st11 && !st11.unlocked) st11.unlocked = true;
+}
+window.reconcileFeatureFlagUnlocks = reconcileFeatureFlagUnlocks;
+/** 機能スイッチに合わせて、ステージ選択画面の入口(エクストラ/イベントのタブ・EXへの近道ボタン)を出し分ける */
+function applyFeatureFlagsToStageSelect() {
+	const flags = window.FEATURE_FLAGS || {};
+	const exTab = document.getElementById("tab-stage-ex");
+	const eventTab = document.getElementById("tab-stage-event");
+	if (exTab) exTab.style.display = flags.exStages ? "" : "none";
+	if (eventTab) eventTab.style.display = flags.eventStages ? "" : "none";
+	if (!flags.exStages) {
+		const exShortcut = document.getElementById("btn-open-ex-stage-select");
+		if (exShortcut) exShortcut.style.display = "none";
+	}
+}
+function openStageSelectScreen() {
+	if (!guardTutorialPortDeparture()) return;
+	reconcileFeatureFlagUnlocks();
+	selectedStage = null;
+	// 2026/12/06 追加(船移動 Phase 1): 「船で出航する」ボタンの表示を今の解放状態に合わせる
+	if (typeof window.refreshSailDepartButton === "function") window.refreshSailDepartButton();
+	// 2026/12/05 追加(状態の組み合わせ対策): 島側で開いたままのオーバーレイ
+	// (モーダル・確認ダイアログ・図鑑の新規登録ポップ等) をすべて閉じてから
+	// 遷移する。港の確認ダイアログ経由では確認側が先に閉じるため通常は何も
+	// 起きないが、会話や他の仕組みから直接呼ばれた場合でも「前の場面のパネルが
+	// ステージ選択の上に残る」ことがないようにする (modal-manager.ts)。
+	if (typeof closeAllVisibleOverlays === "function") closeAllVisibleOverlays();
+	window.beginGameRuntimeScope?.("stage-select");
+	selectedEventStage = false;
+	stageSelectTab = "main";
+	document.getElementById("stage-preview-hero")?.classList.remove("event-stage-preview");
+	updateStageSelectHud();
+	renderStageSelectGrid();
+	const io = document.getElementById("island-overlay");
+	if (io) io.style.display = "none";
+	if (stageSelectScreenEl) stageSelectScreenEl.style.display = "block";
+	stageSelectOpen = true;
+	// 2026/12/09 追加: 初回出航の案内(指差し)は画面表示後でないと対象を測れないため、
+	// 表示直後にもう一度だけ案内判定を走らせる (sailing.ts)。
+	if (typeof window.sailUpdateFirstDepartGuide === "function") window.sailUpdateFirstDepartGuide();
+	btnStageSelectExit?.focus();
+	// タブのメインをアクティブにする
+	const tabMain = document.getElementById("tab-stage-main");
+	const tabEx = document.getElementById("tab-stage-ex");
+	const tabEvent = document.getElementById("tab-stage-event");
+	if (tabMain) tabMain.classList.add("active");
+	if (tabEx) tabEx.classList.remove("active");
+	if (tabEvent) tabEvent.classList.remove("active");
+	// 2026/08/14 追加: 証の祭壇(ステージ10)が解放済みのときだけ、EXステージへの近道ボタンを出す
+	if (typeof btnOpenExStageSelect !== "undefined" && btnOpenExStageSelect) {
+		const st10 = typeof STAGES !== "undefined" ? STAGES.find((s) => s.no === 10) : null;
+		btnOpenExStageSelect.style.display = st10 && st10.unlocked ? "block" : "none";
+	}
+	applyFeatureFlagsToStageSelect();
+	const mc = document.getElementById("mobile-controls");
+	if (mc) mc.style.display = "none";
+	const ma = document.getElementById("mobile-action");
+	if (ma) ma.style.display = "none";
+	refreshEventTabLoginBadge();
+}
+/**
+* イベントタブのNEWバッジ (2026/12/03 追加)。
+* ログインボーナス7日目を受け取ってから、イベントタブを一度も開いていない間だけ出す。
+* タブを開いたら消える(フラグは storyFlags に保存される)。
+*/
+function refreshEventTabLoginBadge() {
+	const badge = document.getElementById("tab-stage-event-new");
+	if (!badge) return;
+	const claimed7 = typeof loginBonusClaimedDays === "number" && loginBonusClaimedDays >= 7;
+	const seen = typeof storyFlags !== "undefined" && !!storyFlags.seenEventTabAfterLogin7;
+	// 2026/12/03 追加(cw): イベントステージの解放通知も同じバッジで知らせる。
+	const unlockPending = typeof storyFlags !== "undefined" && !!storyFlags.eventUnlockBadgePending;
+	badge.style.display = claimed7 && !seen || unlockPending ? "inline-block" : "none";
+}
+function closeStageSelectScreen() {
+	// 2026/12/09 追加: 初回出航の案内(指差し)が残らないよう閉じる側でも消す
+	if (typeof window.sailHideFirstDepartGuide === "function") window.sailHideFirstDepartGuide();
+	// 2026/12/05 追加(状態の組み合わせ対策): 島へ戻る/ステージへ出発する前に、
+	// ステージ選択の上に開いたままのオーバーレイがあれば閉じる (開く側と対)。
+	if (typeof closeAllVisibleOverlays === "function") closeAllVisibleOverlays();
+	if (stageSelectScreenEl) stageSelectScreenEl.style.display = "none";
+	stageSelectOpen = false;
+	const mc = document.getElementById("mobile-controls");
+	if (mc) mc.style.removeProperty("display");
+	const ma = document.getElementById("mobile-action");
+	if (ma) ma.style.removeProperty("display");
+}
+// タブ切り替えリスナー (2026/10/29 追加)
+const tabStageMainEl = document.getElementById("tab-stage-main");
+const tabStageExEl = document.getElementById("tab-stage-ex");
+const tabStageEventEl = document.getElementById("tab-stage-event");
+if (tabStageMainEl) {
+	tabStageMainEl.addEventListener("click", () => {
+		stageSelectTab = "main";
+		selectedEventStage = false;
+		tabStageMainEl.classList.add("active");
+		tabStageExEl?.classList.remove("active");
+		tabStageEventEl?.classList.remove("active");
+		document.getElementById("stage-preview-hero")?.classList.remove("event-stage-preview");
+		renderStageSelectGrid();
+		// 「船で出航する」の出航港表示をタブに合わせる (2026/12/10)
+		if (typeof window.refreshSailDepartButton === "function") window.refreshSailDepartButton();
+	});
+}
+if (tabStageExEl) {
+	tabStageExEl.addEventListener("click", () => {
+		if (!window.FEATURE_FLAGS?.exStages) return;
+		const st10 = typeof STAGES !== "undefined" ? STAGES.find((s) => s.no === 10) : null;
+		if (st10 && st10.unlocked && typeof openExStageSelectScreen === "function") {
+			// 2026/12/12 修正(実機指摘): ここで closeStageSelectScreen() を呼ぶと
+			// stageSelectOpen が false になり、試練画面の「もどる」で戻り先が無く
+			// 真っ黒な画面になっていた。近道ボタンと同じく、ステージ選択は開いた
+			// まま試練画面を重ねる (openExStageSelectScreen が表示を切り替える)。
+			openExStageSelectScreen();
+		} else {
+			if (typeof showToast === "function") showToast("ステージ9をクリアすると 試練ステージが解放されるよ！");
+		}
+	});
+}
+if (tabStageEventEl) {
+	tabStageEventEl.addEventListener("click", () => {
+		if (!window.FEATURE_FLAGS?.eventStages) return;
+		stageSelectTab = "event";
+		selectedStage = null;
+		selectedEventStage = true;
+		tabStageMainEl?.classList.remove("active");
+		tabStageExEl?.classList.remove("active");
+		tabStageEventEl.classList.add("active");
+		// 2026/12/03 追加: イベントタブを開いたら、ログインボーナス7日目のNEWバッジを消す
+		if (typeof storyFlags !== "undefined" && !storyFlags.seenEventTabAfterLogin7) {
+			storyFlags.seenEventTabAfterLogin7 = true;
+			if (typeof saveGame === "function") saveGame(false);
+		}
+		// 2026/12/03 追加(cw): イベントステージの解放通知のバッジも、タブを開いたら消す
+		if (typeof storyFlags !== "undefined" && storyFlags.eventUnlockBadgePending) {
+			storyFlags.eventUnlockBadgePending = false;
+			if (typeof saveGame === "function") saveGame(false);
+		}
+		refreshEventTabLoginBadge();
+		renderStageSelectGrid();
+		// 「船で出航する」の出航港表示をタブに合わせる (イベントタブは停泊港から。2026/12/10)
+		if (typeof window.refreshSailDepartButton === "function") window.refreshSailDepartButton();
+	});
+}
+if (btnStageSelectExit) {
+	btnStageSelectExit.addEventListener("click", () => {
+		closeStageSelectScreen();
+		const io = document.getElementById("island-overlay");
+		if (io) io.style.display = "block";
+	});
+}
+/* ---------------------------------------------------------
+EXステージ選択画面 (2026/08/14 追加)
+証の祭壇(ステージ10)まで毎回歩いて鳥居を選び直さなくても、通常の
+ステージ選択画面から「⛩️ EXステージに いどむ」ボタンで直接、
+解放/挑戦ができるようにするための専用画面。
+--------------------------------------------------------- */
+let exStageSelectOpen = false;
+const exStageSelectScreenEl = document.getElementById("ex-stage-select-screen");
+const exStageSelectGridEl = document.getElementById("ex-stage-select-grid");
+const exStageDetailBarEl = document.getElementById("ex-stage-detail-bar");
+const btnExStageAction = document.getElementById("btn-ex-stage-action");
+const btnExStageSelectExit = document.getElementById("btn-ex-stage-select-exit");
+const btnOpenExStageSelect = document.getElementById("btn-open-ex-stage-select");
+let selectedExIdx = null;
+function renderExStageSelectGrid() {
+	if (!exStageSelectGridEl || typeof EX_STAGES === "undefined") return;
+	exStageSelectGridEl.innerHTML = "";
+	EX_STAGES.forEach((ex, i) => {
+		const st = exStageState[i];
+		if (!st) return;
+		// 2026/10/23 修正: 以前は解放済みしか並べず、鍵のかかったステージは画面に出なかった。そのため
+		// 「証をささげて解放する」ボタン(selectExStage に実装済み)にこの画面からは届かず、祭壇まで歩く必要があった。
+		// 鍵のかかったステージも暗い見た目で並べ、選ぶと証をささげて解放できるようにする(ボス名は解放するまで伏せる)。
+		const theme = typeof EX_STAGE_COLOR_THEMES !== "undefined" && EX_STAGE_COLOR_THEMES[i] ? EX_STAGE_COLOR_THEMES[i] : [0x9b1fd6, 0xff2d6b];
+		const c1 = st.unlocked ? "#" + theme[0].toString(16).padStart(6, "0") : "#4a4a58";
+		const c2 = st.unlocked ? "#" + theme[1].toString(16).padStart(6, "0") : "#2a2a34";
+		const statusIcon = !st.unlocked ? "錠" : st.cleared ? "済" : "未";
+		const tile = document.createElement("div");
+		tile.className = st.unlocked ? "stage-tile" : "stage-tile ex-stage-locked-tile";
+		tile.style.position = "relative";
+		tile.innerHTML = `
+      <span class="ex-stage-tile-status">${statusIcon}</span>
+      <div class="stage-tile-art" style="background:linear-gradient(150deg, ${c1}, ${c2});">
+        <span class="stage-tile-letter">${st.unlocked ? "誓" : "錠"}</span>
+        <span class="stage-tile-no">試練 ${i + 1}</span>
+      </div>
+      <div class="stage-tile-name">${st.unlocked ? ex.name : "？？？"}</div>`;
+		tile.addEventListener("click", () => selectExStage(i, tile));
+		exStageSelectGridEl.appendChild(tile);
+	});
+}
+function selectExStage(exIdx, tileEl) {
+	document.querySelectorAll("#ex-stage-select-grid .stage-tile").forEach((d) => d.classList.remove("selected"));
+	if (tileEl) tileEl.classList.add("selected");
+	selectedExIdx = exIdx;
+	const ex = EX_STAGES[exIdx];
+	const st = exStageState[exIdx];
+	if (!ex || !st) return;
+	const theme = typeof EX_STAGE_COLOR_THEMES !== "undefined" && EX_STAGE_COLOR_THEMES[exIdx] ? EX_STAGE_COLOR_THEMES[exIdx] : [0x9b1fd6, 0xff2d6b];
+	const c1 = "#" + theme[0].toString(16).padStart(6, "0");
+	const c2 = "#" + theme[1].toString(16).padStart(6, "0");
+	const exIconEl = document.getElementById("ex-stage-detail-icon");
+	if (exIconEl) {
+		exIconEl.textContent = st.unlocked ? "誓" : "錠";
+		exIconEl.style.background = st.unlocked ? `linear-gradient(150deg, ${c1}, ${c2})` : "linear-gradient(150deg, #4a4a58, #23232d)";
+	}
+	const exNameEl = document.getElementById("ex-stage-detail-name");
+	if (exNameEl) exNameEl.textContent = st.unlocked ? ex.name : `試練${exIdx + 1}`;
+	const exDescEl = document.getElementById("ex-stage-detail-desc");
+	if (st.unlocked) {
+		if (exDescEl) {
+			// 2026/12/06 変更(宝箱レア度): 試練の金の宝箱は再挑戦でも出る (装備1品)。いつでもねらえる。
+			// 2026/12/11 追加(試練まわりの仕様衝突点検): 試練ごとの強さの目安が無く、ステージ10の
+			// 推奨Lv1つだけでは試練1〜9の難易度差が読めなかった。EXボスは素のボスの体力1.4倍で
+			// 攻撃は同じため、目安は素のステージの推奨Lvにそろえる(数値は変えない)。
+			const lvInfo = typeof getStageLevelInfo === "function" ? getStageLevelInfo(ex.baseStage) : null;
+			const lvText = lvInfo ? `推奨 Lv.${lvInfo.recommended}（ステージ${ex.baseStage}のボスの強化版）` : "";
+			exDescEl.textContent = (st.cleared ? "クリア済み。もう一度いどんで、金の宝箱（装備）をねらおう" : "かてば きんの たからばこが てにはいる") + (lvText ? `　${lvText}` : "");
+		}
+		if (btnExStageAction) {
+			btnExStageAction.textContent = st.cleared ? "もう一度いどむ" : "いどむ";
+			btnExStageAction.disabled = false;
+		}
+	} else {
+		// 2026/10/23 変更: 証が足りないときは、どうすれば手に入るかも書く
+		if (exDescEl) {
+			exDescEl.textContent = stageProofs >= EX_STAGE_PROOF_COST ? `証を${EX_STAGE_PROOF_COST}つ ささげて解放できるよ（いま ${stageProofs}こ もっている）` : `証が たりないよ（いま ${stageProofs}こ）。ステージを クリアすると 証が もらえる`;
+		}
+		if (btnExStageAction) {
+			btnExStageAction.textContent = "証をささげて解放する";
+			btnExStageAction.disabled = stageProofs < EX_STAGE_PROOF_COST;
+		}
+	}
+	if (exStageDetailBarEl) exStageDetailBarEl.classList.add("show");
+}
+if (btnExStageAction) {
+	btnExStageAction.addEventListener("click", () => {
+		if (selectedExIdx === null) return;
+		const st = exStageState[selectedExIdx];
+		if (!st) return;
+		if (st.unlocked) {
+			// 「出発する」と同じ手順(ステージ選択・島オーバーレイを閉じてから遷移)で祭壇の決戦アリーナへ
+			closeExStageSelectScreen();
+			closeStageSelectScreen();
+			if (typeof window.consumeActiveMeal === "function") window.consumeActiveMeal();
+			closeIslandOverlay();
+			if (typeof enterExArena === "function") enterExArena(selectedExIdx);
+		} else {
+			if (typeof unlockExStage === "function") unlockExStage(selectedExIdx);
+			// 解放した直後、その場で表示を更新して続けて挑めるようにする
+			renderExStageSelectGrid();
+			const tiles = document.querySelectorAll("#ex-stage-select-grid .stage-tile");
+			selectExStage(selectedExIdx, tiles[selectedExIdx]);
+			updateExStageSelectProofUI();
+			updateExStageSelectProgressUI();
+		}
+	});
+}
+function updateExStageSelectProofUI() {
+	const el = document.getElementById("ex-stage-select-proof-count");
+	if (el) el.textContent = String(typeof stageProofs !== "undefined" ? stageProofs : 0);
+}
+/**
+* EXステージ全体の進捗(解放数/クリア数/ステージ11まであと何体か)をまとめて表示する (2026/08/14 追加)。
+* これまでは鳥居1本ずつ現地で確認しないと全体の状況が分からなかったが、
+* この画面を開けば一目で分かるようにする。
+*/
+function updateExStageSelectProgressUI() {
+	const el = document.getElementById("ex-stage-select-progress");
+	if (!el || typeof exStageState === "undefined" || typeof EX_STAGES === "undefined") return;
+	const unlockedCount = exStageState.filter((s) => s.unlocked).length;
+	const clearedCount = exStageState.filter((s) => s.cleared).length;
+	const needed = typeof EX_STAGES_NEEDED_FOR_STAGE11 !== "undefined" ? EX_STAGES_NEEDED_FOR_STAGE11 : 7;
+	const st11 = typeof STAGES !== "undefined" ? STAGES.find((s) => s.no === 11) : null;
+	let stage11Text;
+	if (st11 && st11.unlocked) {
+		stage11Text = "ステージ11 解放ずみ！";
+	} else {
+		const remain = Math.max(0, needed - clearedCount);
+		stage11Text = remain > 0 ? `ステージ11まで あと${remain}体` : "ステージ11が まもなく解放されます";
+	}
+	el.textContent = `解放： ${unlockedCount}/${EX_STAGES.length} クリア： ${clearedCount}/${EX_STAGES.length} ${stage11Text}`;
+}
+function openExStageSelectScreen() {
+	if (!exStageSelectScreenEl) return;
+	selectedExIdx = null;
+	if (exStageDetailBarEl) exStageDetailBarEl.classList.remove("show");
+	renderExStageSelectGrid();
+	updateExStageSelectProofUI();
+	updateExStageSelectProgressUI();
+	stageSelectScreenEl.style.display = "none";
+	exStageSelectScreenEl.style.display = "block";
+	exStageSelectOpen = true;
+	btnExStageSelectExit?.focus();
+	const mc = document.getElementById("mobile-controls");
+	if (mc) mc.style.display = "none";
+	const ma = document.getElementById("mobile-action");
+	if (ma) ma.style.display = "none";
+}
+function closeExStageSelectScreen() {
+	if (!exStageSelectScreenEl) return;
+	exStageSelectScreenEl.style.display = "none";
+	exStageSelectOpen = false;
+	// 呼び出し元(通常のステージ選択画面)に戻す。実際に出発する場合はこの直後に
+	// closeStageSelectScreen()が呼ばれて上書きされるので問題ない
+	if (stageSelectOpen) {
+		stageSelectScreenEl.style.display = "block";
+	} else {
+		// 2026/12/12 修正(実機指摘): 戻り先が無いまま閉じると真っ黒な画面に
+		// なるため、島の画面に戻す (二重の守り)。
+		const io = document.getElementById("island-overlay");
+		if (io) io.style.display = "block";
+	}
+}
+if (btnOpenExStageSelect) {
+	btnOpenExStageSelect.addEventListener("click", openExStageSelectScreen);
+}
+if (btnExStageSelectExit) {
+	btnExStageSelectExit.addEventListener("click", closeExStageSelectScreen);
+}
+window.addEventListener("keydown", (event) => {
+	const key = event.key.toLowerCase();
+	if (key !== "escape" && key !== "x") return;
+	if (exStageSelectOpen) {
+		event.preventDefault();
+		event.stopPropagation();
+		closeExStageSelectScreen();
+	} else if (stageSelectOpen) {
+		event.preventDefault();
+		event.stopPropagation();
+		closeStageSelectScreen();
+		const io = document.getElementById("island-overlay");
+		if (io) io.style.display = "block";
+	}
+}, true);
+/* ---------------------------------------------------------
+港 (船) との会話トリガー — 近づいて「はなす」でステージ選択画面へ
+--------------------------------------------------------- */
+/**
+* 2026/08/11 追加: 島マップの近接確認ダイアログ(港/どうぐや/ダイヤショップ/タケオさんとの会話/
+* 食事確認)のうち、どれか1つでも既に開いているかどうか。
+* どうぐやとダイヤショップの建物が近い、タケオさんの立ち位置と釣り場がそう遠くない、など
+* 立ち位置と向き次第では複数の対象に同時に反応できてしまう場面があり、既にダイアログが
+* 出ている最中に別のダイアログが上から重なって出てしまうことがあった。
+* 各ダイアログを新しく開く前に必ずこの判定を通すことで、常に1つだけしか出ないようにする。
+*/
+function isAnyIslandConfirmOpen() {
+	return typeof confirmDialogOpen !== "undefined" && confirmDialogOpen || fishingStartConfirmOpen || typeof dialogueOpen !== "undefined" && dialogueOpen || typeof eatConfirmOpen !== "undefined" && eatConfirmOpen;
+}
+/**
+* 2026/12/09 追加(実機指摘): 「話す」などの近接ヒントを隠すべき状態か。
+* 会話・確認ダイアログ・モーダル・食事演出の間は、ヒントがキャラや画面部品に
+* 重なって見えるため出さない。
+*/
+function shouldHideIslandTalkHints() {
+	if (isAnyIslandConfirmOpen()) return true;
+	if (typeof isAnyModalOpen === "function" && isAnyModalOpen()) return true;
+	if (typeof islandPlayerEatAnimation !== "undefined" && islandPlayerEatAnimation) return true;
+	if (typeof islandPlayerCookingAnimation !== "undefined" && islandPlayerCookingAnimation) return true;
+	return false;
+}
+window.shouldHideIslandTalkHints = shouldHideIslandTalkHints;
+let portPromptAnswered = false;
+function guardTutorialPortDeparture() {
+	if (typeof window.isIslandTutorialReadyToDepart !== "function" || window.isIslandTutorialReadyToDepart()) return true;
+	portPromptAnswered = true;
+	if (typeof window.showToast === "function") window.showToast("まずは 道しるべをたどって つり場へ行こう！");
+	return false;
+}
+function showPortConfirm() {
+	openConfirmDialog({
+		id: "port",
+		message: "船で ステージへ むかいますか？",
+		yesLabel: "のる",
+		noLabel: "やめる",
+		onYes: () => {
+			openStageSelectScreen();
+		},
+		onNo: () => {
+			portPromptAnswered = true;
+		}
+	});
+}
+function hidePortConfirm() {
+	if (typeof closeConfirmDialog === "function") closeConfirmDialog("port");
+}
+function updatePortProximity() {
+	if (stageSelectOpen) return;
+	const dist = Math.hypot(islandPlayer.position.x - PORT_POS.x, islandPlayer.position.z - PORT_POS.z);
+	if (dist > 2.2) {
+		portPromptAnswered = false;
+		if (typeof confirmDialogOpen !== "undefined" && confirmDialogOpen) hidePortConfirm();
+		return;
+	}
+	// スマホの「はなす」ボタンや決定キー(Z/Enter/Space)が押されたら、いつでもダイアログを開く
+	const keyDown = !!(typeof keys !== "undefined" && (keys["z"] || keys["enter"] || keys[" "]));
+	if (keyDown) {
+		portPromptAnswered = false;
+	}
+	const isConfirmOpen = typeof confirmDialogOpen !== "undefined" && confirmDialogOpen;
+	// 2026/09/15 修正(横展開調査で発見): どうぐや/ダイヤショップ/合成屋は「近づいても
+	// 反応がない」バグの対策として過去に isFacingTarget() による向き判定を撤廃し、
+	// 距離だけで反応するように緩和済み(33811ca "Relax facing-angle check for island shops"等)。
+	// 港(updatePortProximity)だけこの緩和が漏れており、他の施設と違って「船の方を
+	// 向いていないと反応しない」ままだった。他施設と挙動を揃えるため撤廃する。
+	if (!isConfirmOpen && !portPromptAnswered) {
+		// 2026/12/06 追加(船移動 Phase 1): 船移動の解放後、初めて港に近づいたときだけ、
+		// 港の整備士ムキムキマンの紹介会話で新しい行き方を教える (一度だけ)。
+		if (typeof window.isSailingUnlocked === "function" && window.isSailingUnlocked() && typeof storyFlags !== "undefined" && !storyFlags.sailingIntroSeen && typeof showDialogueOnce === "function") {
+			portPromptAnswered = true;
+			showDialogueOnce("sailingIntroSeen", [
+				{
+					name: "ムキムキマン",
+					text: "おう、来たな！ ステージ1を制したあんたには、船の操船を教える時が来たようだ！"
+				},
+				{
+					name: "ムキムキマン",
+					text: "港のステージ選択に「船で出航する」が増えたはずだ。船は自分で操れる。海を自由に進んで、島に近づいたら上陸だ！"
+				},
+				{
+					name: "ムキムキマン",
+					text: "まだ見つけていない島は、ステージ選択からは出発できない。まず船で辿り着くのが、初回の行き方だ。一度見つけた島へは、今までどおり選択からすぐ出発できるぞ。"
+				},
+				{
+					name: "ムキムキマン",
+					text: "出航はタダだ。胃袋を使うのは、島に上陸してステージに入る時だけ。気軽に海へ出な！"
+				}
+			], () => {
+				portPromptAnswered = false;
+			});
+			return;
+		}
+		// 2026/08/13 追加: タケオにまだ会っていない(オープニング直後)なら、船には乗せず引き止める
+		if (typeof storyFlags !== "undefined" && !storyFlags.metTakeo) {
+			portPromptAnswered = true;
+			if (typeof showDialogue === "function" && typeof STORY !== "undefined" && STORY.takeoBoatBlock) {
+				showDialogue(STORY.takeoBoatBlock);
+			}
+			return;
+		}
+		showPortConfirm();
+	}
+}
+// 2026/08/28 追加: const宣言がwindowに自動で乗らないバグの一括修正(詳細はconfig.ts参照)
+window.STAGE_THEME_COLORS = STAGE_THEME_COLORS;
+window.STAGE_THEME_DEFAULT = STAGE_THEME_DEFAULT;

@@ -1,0 +1,266 @@
+/* =========================================================
+ending.ts — エンディング(スタッフロール)
+2026/11/20 新規追加
+
+・ステージ17の最終戦で菌王ビブリオ大王(第3形態 のこりび菌王)を倒し、麹の精が仲間になったあと、島へ戻る直前に1回だけ流れる。
+(2026/11/30〜: その前に「最後の食卓」の会話 STORY.finalFeast を1回だけ挟む)
+(battle-ui.ts の returnToIslandAfterBoss が playEndingIfPending() を呼ぶ)
+・流れたかどうかは storyFlags.endingSeen に保存する。2周目以降のステージ17クリアでは流れない。
+・黒い画面に文字が下から上へ流れるだけの簡単なつくり。「スキップ」はいつでも押せる。
+・文字の内容は下の ENDING_* の表だけで変えられる。BGM の出どころを載せたい時は ENDING_BGM_CREDITS に書く。
+========================================================= */
+const ENDING_GAME_TITLE = "くうたび｜食べて、集めて、強くなる";
+/** たびのおわりに(食中毒予防のまとめ。ゲームの学びの締めくくり) */
+const ENDING_MESSAGE_LINES = [
+	"洗って、つけない。",
+	"冷やして、ふやさない。",
+	"干して、ふやさない。",
+	"加熱して、やっつける。",
+	"そして、いい菌とは、なかよく。"
+];
+/** 制作者の名前 */
+const ENDING_MAKER_LINES = ["クレープ"];
+/**
+* BGM の出どころ(作曲者・配布元)。ここに書くと「BGM」の見出しでスタッフロールに載る。
+* 例: ['○○ 様 (配布サイト名)']。空のままなら、BGM の欄は出ない。
+*/
+const ENDING_BGM_CREDITS = [
+	"BGM: MusMus（https://musmus.main.jp）",
+	"創作堂さくら紅葉（https://yukizakura.net/）（彼方サーバー・坂田白）",
+	"BGM: PeriTune（https://peritune.com/）"
+];
+/** 素材のクレジット。Kenney の素材は CC0(クレジットは必須ではないが、載せておくのが礼儀) */
+const ENDING_ASSET_CREDITS = [
+	"Blocky Characters",
+	"by Kenney (www.kenney.nl)",
+	"CC0 1.0 Universal"
+];
+/** 効果音の出どころ。台帳(docs/se-credits.md)と食い違わせない */
+const ENDING_SE_CREDITS = ["効果音・声素材：効果音ラボ（https://soundeffect-lab.info/）", "効果音：Kenney（https://www.kenney.nl/）"];
+let endingPending = false;
+let endingOpen = false;
+function buildEndingSections() {
+	const sections = [
+		{
+			heading: "たびのおわりに",
+			lines: ENDING_MESSAGE_LINES
+		},
+		{
+			heading: "制作",
+			lines: ENDING_MAKER_LINES
+		},
+		{
+			heading: "3Dキャラクター素材",
+			lines: ENDING_ASSET_CREDITS
+		}
+	];
+	if (ENDING_BGM_CREDITS.length > 0) sections.push({
+		heading: "BGM",
+		lines: ENDING_BGM_CREDITS
+	});
+	if (ENDING_SE_CREDITS.length > 0) sections.push({
+		heading: "効果音",
+		lines: ENDING_SE_CREDITS
+	});
+	sections.push({
+		heading: "あそんでくれた あなたへ",
+		lines: ["Thank you for playing!"]
+	});
+	return sections;
+}
+function endingFlags() {
+	return typeof window.storyFlags !== "undefined" ? window.storyFlags : {};
+}
+/** エンディングを流す。閉じたあとに onClose が1回だけ呼ばれる(閉じなくなる事故を避けるため必ず呼ぶ) */
+function showEnding(onClose) {
+	if (endingOpen) return;
+	endingOpen = true;
+	const overlay = document.createElement("div");
+	overlay.id = "ending-overlay";
+	const scroll = document.createElement("div");
+	scroll.className = "ending-scroll";
+	const title = document.createElement("div");
+	title.className = "ending-title";
+	title.textContent = ENDING_GAME_TITLE;
+	scroll.appendChild(title);
+	buildEndingSections().forEach((sec) => {
+		const block = document.createElement("div");
+		block.className = "ending-block";
+		const h = document.createElement("div");
+		h.className = "ending-heading";
+		h.textContent = sec.heading;
+		block.appendChild(h);
+		sec.lines.forEach((line) => {
+			const p = document.createElement("div");
+			p.className = "ending-line";
+			p.textContent = line;
+			block.appendChild(p);
+		});
+		scroll.appendChild(block);
+	});
+	const skipBtn = document.createElement("button");
+	skipBtn.className = "ending-skip";
+	skipBtn.textContent = "スキップ";
+	const closeBtn = document.createElement("button");
+	closeBtn.className = "ending-close";
+	closeBtn.textContent = "しまへ もどる";
+	closeBtn.style.display = "none";
+	overlay.appendChild(scroll);
+	overlay.appendChild(skipBtn);
+	overlay.appendChild(closeBtn);
+	document.body.appendChild(overlay);
+	let closed = false;
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		endingOpen = false;
+		overlay.remove();
+		const flags = endingFlags();
+		if (!flags.endingSeen) {
+			flags.endingSeen = true;
+			if (typeof window.saveGame === "function") window.saveGame(false);
+		}
+		if (onClose) onClose();
+	};
+	skipBtn.addEventListener("click", close);
+	closeBtn.addEventListener("click", close);
+	// 文字が流れきる位置と時間を、実際の高さから決める(スマホでも画面の大きさに合わせて流れる)
+	const viewH = overlay.clientHeight || window.innerHeight || 600;
+	const contentH = scroll.scrollHeight || 1200;
+	const endY = -(contentH - viewH * .55);
+	overlay.style.setProperty("--ending-end", `${endY}px`);
+	const durationSec = Math.max(20, Math.round((contentH + viewH) / 45));
+	scroll.style.animationDuration = `${durationSec}s`;
+	scroll.addEventListener("animationend", () => {
+		skipBtn.style.display = "none";
+		closeBtn.style.display = "block";
+	});
+	if (typeof playBgm === "function" && typeof BGM_PATHS !== "undefined") playBgm(BGM_PATHS.ending || BGM_PATHS.title);
+}
+/** ステージ17を最後までクリアした時に呼ぶ。まだ見ていなければ、島へ戻る時に流す */
+function queueEnding() {
+	if (!endingFlags().endingSeen) endingPending = true;
+}
+/** 島へ戻る処理から呼ぶ。流す予定があれば流して true を返す(閉じた後に after が呼ばれる) */
+/**
+* 2026/11/30 追加: スタッフロールの直前に、最後の食卓(STORY.finalFeast)を1回だけ流す。
+* 会話システム(showDialogueOnce)と STORY.finalFeast が無い時、または既に見た時は、すぐスタッフロールへ進む。
+*/
+function playFinalFeastThen(next) {
+	const canPlay = typeof showDialogueOnce === "function" && typeof STORY !== "undefined" && !!STORY.finalFeast;
+	if (!canPlay) {
+		next();
+		return;
+	}
+	if (typeof playBgm === "function" && typeof BGM_PATHS !== "undefined" && BGM_PATHS.island) playBgm(BGM_PATHS.island);
+	showDialogueOnce("finalFeast", getFinalFeastLines(), () => showFeastGroupPhoto(next));
+}
+let feastPhotoOpen = false;
+/**
+* 2026/12/04 追加(ed): 宴の締めに、仲間全員との記念撮影。
+* 「みんなで記念撮影」を押すと、party.ts の撮影用レンダラー(_captureRenderer)を
+* 流用して集合写真を撮り、PNG で保存(ダウンロード)できるようにする。
+* 新しい WebGL コンテキストは作らない。撮影の仕組みが無い環境では、
+* モーダルを出さずにそのまま次へ進む(エンディングを止めない)。
+* 写るのは getAllFighters() = 主人公+パーティ仲間(ゲスト含む)だけ。
+* 仲間にしていないキャラは写らない(finalFeast の条件分岐と同じ考え方)。
+*/
+function showFeastGroupPhoto(next) {
+	const w = window;
+	if (feastPhotoOpen || typeof w.captureGroupPhotoUrl !== "function" || typeof w.getAllFighters !== "function") {
+		next();
+		return;
+	}
+	feastPhotoOpen = true;
+	const overlay = document.createElement("div");
+	overlay.id = "feast-photo-overlay";
+	const card = document.createElement("div");
+	card.className = "feast-photo-card";
+	const title = document.createElement("div");
+	title.className = "feast-photo-title";
+	title.textContent = "最後の食卓 ― 記念撮影";
+	card.appendChild(title);
+	const lead = document.createElement("p");
+	lead.className = "feast-photo-lead";
+	lead.textContent = "宴の記念に、みんなで写真を撮ろう！";
+	card.appendChild(lead);
+	const img = document.createElement("img");
+	img.className = "feast-photo-img";
+	img.alt = "仲間全員との記念写真";
+	img.style.display = "none";
+	card.appendChild(img);
+	const note = document.createElement("p");
+	note.className = "feast-photo-note";
+	note.style.display = "none";
+	card.appendChild(note);
+	const btnRow = document.createElement("div");
+	btnRow.className = "feast-photo-buttons";
+	const photoBtn = document.createElement("button");
+	photoBtn.className = "btn feast-photo-btn";
+	photoBtn.textContent = "📸 みんなで記念撮影";
+	const saveLink = document.createElement("a");
+	saveLink.className = "btn feast-photo-save";
+	saveLink.textContent = "PNGで保存";
+	saveLink.setAttribute("download", "kuutabi-group-photo.png");
+	saveLink.style.display = "none";
+	const closeBtn = document.createElement("button");
+	closeBtn.className = "btn feast-photo-close";
+	closeBtn.textContent = "とじる";
+	btnRow.appendChild(photoBtn);
+	btnRow.appendChild(saveLink);
+	btnRow.appendChild(closeBtn);
+	card.appendChild(btnRow);
+	overlay.appendChild(card);
+	document.body.appendChild(overlay);
+	let closed = false;
+	const close = () => {
+		if (closed) return;
+		closed = true;
+		feastPhotoOpen = false;
+		overlay.remove();
+		next();
+	};
+	closeBtn.addEventListener("click", close);
+	photoBtn.addEventListener("click", () => {
+		let url = "";
+		try {
+			const members = w.getAllFighters();
+			url = w.captureGroupPhotoUrl(members) || "";
+		} catch (e) {
+			url = "";
+		}
+		if (url) {
+			img.src = url;
+			img.style.display = "block";
+			saveLink.href = url;
+			saveLink.style.display = "";
+			note.style.display = "none";
+			photoBtn.textContent = "📸 もう一度撮る";
+		} else {
+			note.textContent = "うまく撮れなかったみたい……。また今度、撮ろうね。";
+			note.style.display = "block";
+		}
+	});
+}
+/**
+* 2026/12/03 追加(dz): 宴の台本。ダークモンブランは仲間にしているときだけ登場させる。
+* 仲間にしていないときは、そのセリフ行だけ抜いて流す(他の行・順番はそのまま)。
+* 仲間かどうかの判定は、ムキムキマンの仲間化ルートと同じ getOwnedCompanionNames()
+* (捕獲済み図鑑＋パーティ＋ボックス)を使う。判定関数が無い環境では仲間なし扱いにする。
+*/
+function getFinalFeastLines() {
+	const feast = STORY.finalFeast;
+	const hasDarkMontBlanc = typeof getOwnedCompanionNames === "function" && getOwnedCompanionNames().has("ダークモンブラン");
+	if (hasDarkMontBlanc) return feast;
+	return feast.filter((line) => !(line && typeof line === "object" && line.name === "ダークモンブラン"));
+}
+function playEndingIfPending(after) {
+	if (!endingPending) return false;
+	endingPending = false;
+	playFinalFeastThen(() => showEnding(after));
+	return true;
+}
+window.showEnding = showEnding;
+window.queueEnding = queueEnding;
+window.playEndingIfPending = playEndingIfPending;
+window.showFeastGroupPhoto = showFeastGroupPhoto;

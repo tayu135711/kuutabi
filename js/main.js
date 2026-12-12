@@ -1,0 +1,2905 @@
+/* ==================================================   main.js — メインシーン初期化・プレイヤー制御・メインループ
+依存: 全JSファイル
+読み込み順: config.js → models-common/trainer/blocky-hero/villagers/scenery → party.js → island一式 → main.js → models-stage*.js・maze-*.js(後読み) → battle-*.js(後読み)
+※2026/12/04 後読み分割(第2段): ステージ用モデルと迷路一式は main.js の後ろ(後読み)に移った。タイトル表示中は未ロードで、島へ入る操作は関所(waitForFullGameScripts)が全本の完了を待つ。
+========================================================= */
+/* ---------------------------------------------------------
+タッチデバイス判定 (2026/08/13 追加・重大バグ対応)
+#mobile-controls(ジョイスティック)の表示条件が従来
+`(hover:none) and (pointer:coarse)` のCSSメディアクエリだけに頼っていたため、
+端末/ブラウザによってはこの判定が正しく効かず、スマホなのにジョイスティックが
+display:none のままで一切操作できない不具合があった。
+ここで ontouchstart / maxTouchPoints から直接タッチ対応を判定し、<html>に
+.is-touch-device クラスを付与する。CSS側(style.css)はこのクラスと
+従来のメディアクエリの両方をORで見るので、どちらか一方が真であれば
+確実にジョイスティックが表示されるようになる。 */
+if ("ontouchstart" in window || navigator.maxTouchPoints > 0) {
+	document.documentElement.classList.add("is-touch-device");
+}
+/* ---------------------------------------------------------
+メインシーン (フィールド)
+--------------------------------------------------------- */
+const container = document.getElementById("canvas-container");
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(9425128);
+scene.fog = new THREE.Fog(9425128, 30, 70);
+// 2026/08/28 追加: maze-generate.ts等30ファイル以上が window.scene 経由でこの
+// sceneを参照している(壁・迷路床の追加もこの経路)。8/25の型付けでconst化した際に
+// windowへの書き込みが漏れており、window.sceneが常にundefinedになって迷路の壁・床が
+// 一切scene.add()されないバグを引き起こしていた。他のwindow参照グローバルと同様、
+// 宣言直後に明示的にwindowへも公開する。
+window.scene = scene;
+/** フィールドカメラの基準FOV(横画面ではこの値のまま。縦画面の補正は gfxPortraitFov) */
+const FIELD_CAMERA_BASE_FOV = 45;
+const camera = new THREE.PerspectiveCamera(FIELD_CAMERA_BASE_FOV, window.innerWidth / window.innerHeight, .1, 200);
+// 2026/12/08 修正(夜間監査): フィールドの雨(weather-time.ts の getRainCamera)が
+// window.camera を読むため、scene と同じく明示的に公開する(未公開だと雨が追従しない)
+window.camera = camera;
+const renderer = new THREE.WebGLRenderer({ antialias: true });
+// 2026/12/03 追加: WebGLコンテキストロスト対策。スマホで失われると描画が止まって白い画面に
+// なる(例外が出ないのでエラーバウンダリにも引っかからない)。lost で preventDefault しないと
+// 復旧できないので必ず呼ぶ。メッセージの表示と復旧は runtime-lifecycle.ts の共通処理へ。
+if (typeof window.gameRuntime !== "undefined") {
+	renderer.domElement.addEventListener("webglcontextlost", (e) => {
+		e.preventDefault();
+		if (typeof window.gameRuntime.handleWebglContextLost === "function") window.gameRuntime.handleWebglContextLost("フィールド");
+	});
+	renderer.domElement.addEventListener("webglcontextrestored", () => {
+		if (typeof window.gameRuntime.handleWebglContextRestored === "function") window.gameRuntime.handleWebglContextRestored();
+	});
+	// 2026/12/03 追加(cu): 生きているコンテキストの台帳へ登録(ロスト時の数表示用)。
+	if (typeof window.gameRuntime.registerWebglContext === "function") window.gameRuntime.registerWebglContext("フィールド", renderer.domElement);
+}
+renderer.setSize(window.innerWidth, window.innerHeight);
+renderer.shadowMap.enabled = true;
+// 2026/09/30 修正: 「白っぽくて見づらい」の根本対応(島は同日に修正済み。island-scene.ts参照)。
+// ACESトーンマッピング+sRGB出力+ブルーム最終描画での二重適用により、実測で灰色(128)の床が
+// どんな光でも152〜218にほぼ固定されていた(暗いステージも明るいステージも同じ白っぽさ)。
+// トーンマッピングをやめ、リニア出力にして「書いた色・決めた光の強さ」がそのまま出るようにした。
+// 各ステージの光の強さ(hemi/sun)は、それに合わせて再設定(旧値は各行のコメントに残してある)。
+renderer.outputEncoding = THREE.LinearEncoding;
+renderer.toneMapping = THREE.NoToneMapping;
+renderer.toneMappingExposure = 1;
+container.appendChild(renderer.domElement);
+/* ---------------------------------------------------------
+ポストプロセス(ブルーム)
+捕獲マーカー・炎などの明るい"発光"素材だけをふわっと光らせる。
+閾値を高めにして、空や地面などの中間輝度までは光らないよう絞っている。
+--------------------------------------------------------- */
+const composer = new THREE.EffectComposer(renderer);
+composer.addPass(new THREE.RenderPass(scene, camera));
+const bloomPass = new THREE.UnrealBloomPass(new THREE.Vector2(window.innerWidth, window.innerHeight), .28, .25, .92);
+composer.addPass(bloomPass);
+bloomPass.basic.toneMapped = false;
+bloomPass.basic.needsUpdate = true;
+/* ---------------------------------------------------------
+ライティング
+--------------------------------------------------------- */
+const hemi = new THREE.HemisphereLight(0xffffff, 5597999, .67);
+scene.add(hemi);
+window.hemi = hemi;
+const sun = new THREE.DirectionalLight(0xfff6e0, .55);
+sun.position.set(15, 25, 10);
+sun.castShadow = true;
+sun.shadow.mapSize.set(1024, 1024);
+// カメラ移動中に影の境界がちらつく(shadow acne / shadow shimmering)のを抑える。
+// biasだけに頼ると地面から影が浮くため、法線方向の補正を主に使う。
+sun.shadow.normalBias = .025;
+sun.shadow.bias = -15e-5;
+// 2026/09/09 修正(ダンジョン探索刷新 Phase2): 従来は全ステージ9x9固定(最大でも±22.5)を
+// 前提に±30で足りていたが、ステージ別サイズ可変化でステージ6を15x5(X方向最大±37.5)に
+// 広げたため、影のフラスタムが足りず通路の奥だけ影が消える箇所ができていた。±40へ拡張。
+sun.shadow.camera.left = -40;
+sun.shadow.camera.right = 40;
+sun.shadow.camera.top = 40;
+sun.shadow.camera.bottom = -40;
+scene.add(sun);
+window.sun = sun;
+/** 迷路(暗い洞窟)の雰囲気から、明るい屋外の雰囲気に戻す */
+function resetFieldAtmosphere() {
+	scene.fog.color.setHex(9425128);
+	scene.fog.near = 30;
+	scene.fog.far = 70;
+	scene.background.setHex(9425128);
+	hemi.intensity = .67;
+	sun.intensity = .55;
+	// 2026/12/03 追加(dk): 雰囲気の「元」を捨てる。次の更新で初期値から取り直す。
+	if (typeof window.invalidateFieldAtmosphereBase === "function") window.invalidateFieldAtmosphereBase();
+}
+/* ---------------------------------------------------------
+地面
+--------------------------------------------------------- */
+const groundGeo = new THREE.PlaneGeometry(70, 70, 20, 20);
+const groundMat = new THREE.MeshStandardMaterial({
+	color: 7036239,
+	flatShading: true
+});
+const ground = new THREE.Mesh(groundGeo, groundMat);
+ground.rotation.x = -Math.PI / 2;
+ground.receiveShadow = true;
+scene.add(ground);
+/* ---------------------------------------------------------
+プレイヤー (トレーナーモデル)
+2026/08/06 修正: 「服」を装備していなければ裸で表示する。頭・服の
+見た目(帽子・マフラー)もフィールド上にちゃんと反映する。
+--------------------------------------------------------- */
+// 2026/12/05 変更: 生成は buildHeroModel(形態の生成入口)に集約。TRAINER.form で形態が切り替わる
+const player = buildHeroModel(TRAINER);
+if (typeof window.enhanceCharacterModel === "function") window.enhanceCharacterModel(player, {
+	outlineColor: 2760768,
+	accentColor: 8833535,
+	accentIntensity: .32
+});
+if (typeof attachEquipmentVisuals === "function") attachEquipmentVisuals(player, TRAINER);
+player.position.set(0, 0, 0);
+// 2026/10/30 調整: config.ts の定数 PLAYER_FIELD_SCALE を使い、呼吸アニメーション同期用の baseScale を明示
+const fieldScale = typeof PLAYER_FIELD_SCALE !== "undefined" ? PLAYER_FIELD_SCALE : window.PLAYER_FIELD_SCALE ?? .55;
+player.scale.set(fieldScale, fieldScale, fieldScale);
+player.userData.baseScale = fieldScale;
+if (player.userData.characterPresentation) {
+	if (!player.userData.characterPresentation.baseScale) {
+		player.userData.characterPresentation.baseScale = new THREE.Vector3();
+	}
+	player.userData.characterPresentation.baseScale.set(fieldScale, fieldScale, fieldScale);
+}
+scene.add(player);
+window.player = player;
+/**
+* 「服」の装備/解除をフィールド上の見た目にすぐ反映する (2026/08/06 追加)。
+* party.js の equipItem/unequipItem から window.refreshPlayerFieldModel() として呼ばれる。
+*/
+window.refreshPlayerFieldModel = function refreshPlayerFieldModel() {
+	if (typeof rebuildTrainerVisual !== "function") return;
+	rebuildTrainerVisual(player, TRAINER);
+	if (typeof islandPlayer !== "undefined") rebuildTrainerVisual(islandPlayer, TRAINER);
+};
+let playerAngle = 0;
+let smoothFieldMoveX = 0;
+let smoothFieldMoveZ = 0;
+let lastFieldFootstepAt = 0;
+/* ---------------------------------------------------------
+キー入力
+--------------------------------------------------------- */
+const keys = {};
+window.keys = keys;
+/* ---------------------------------------------------------
+インタラクトキー(Z / Enter / Space)の押下ラッチ (2026/12/05 追加)
+近接判定(updateTakeoProximity等)は毎フレーム keys[] を見てエッジ検出する
+方式のため、押して離すまでが1フレームより短いと(低FPS端末での速いタップ、
+FPS制限でフレームが間引かれる場合など)、押下がどのフレームにも観測されず
+取りこぼされていた。そこでインタラクトキーに限っては「離す」処理を遅延
+させる: 押下がまだどのフレームにも観測されていないうちに離された場合、
+keys[k] は true のまま保持し、そのフレームの終わりに settleInteractKeyLatch()
+が呼ばれるまでは落とさない。これにより消費側(justPressed判定)は従来どおり
+keys[] を見るだけで、短い押下でもちょうど1回だけエッジが立つ。
+長押しは従来どおり(観測済みの離しは即座に反映され、消費側のエッジ検出で
+1回だけ発火する)。移動・ダッシュ等の「押している間」系のキーは対象外。
+--------------------------------------------------------- */
+const INTERACT_LATCH_KEYS = [
+	"z",
+	"enter",
+	" "
+];
+// interactKeyUnseen[k]: 最後の押下が、まだどのフレームにも観測されていない
+// interactKeyReleasePending[k]: 未観測のまま離されたため、観測後のフレーム末尾まで keys[k]=true を保つ
+const interactKeyUnseen = {};
+const interactKeyReleasePending = {};
+function isInteractLatchKey(k) {
+	return INTERACT_LATCH_KEYS.indexOf(k) >= 0;
+}
+function latchInteractKeyPress(k) {
+	keys[k] = true;
+	interactKeyUnseen[k] = true;
+	interactKeyReleasePending[k] = false;
+}
+function latchInteractKeyRelease(k) {
+	if (interactKeyUnseen[k]) {
+		// まだ観測されていない押下: ここで落とすと取りこぼすので、観測されるまで保持する
+		interactKeyReleasePending[k] = true;
+	} else {
+		keys[k] = false;
+		interactKeyReleasePending[k] = false;
+	}
+}
+// フレームの終わり(animate()の末尾)で呼ぶ。そのフレームで消費側が観測した
+// ことにするため、未観測フラグを下ろし、保留中の離しがあればここで落とす。
+function settleInteractKeyLatch() {
+	for (const k of INTERACT_LATCH_KEYS) {
+		if (interactKeyReleasePending[k] && interactKeyUnseen[k]) {
+			keys[k] = false;
+			interactKeyReleasePending[k] = false;
+		}
+		interactKeyUnseen[k] = false;
+	}
+}
+function clearInteractKeyLatch() {
+	for (const k of INTERACT_LATCH_KEYS) {
+		interactKeyUnseen[k] = false;
+		interactKeyReleasePending[k] = false;
+	}
+}
+window.addEventListener("keydown", (e) => {
+	const k = e.key.toLowerCase();
+	if (isInteractLatchKey(k)) {
+		// キーリピート(長押し中の自動連射)は新たな押下として扱わない
+		if (!e.repeat) latchInteractKeyPress(k);
+		else keys[k] = true;
+	} else {
+		keys[k] = true;
+	}
+});
+window.addEventListener("keyup", (e) => {
+	const k = e.key.toLowerCase();
+	if (isInteractLatchKey(k)) latchInteractKeyRelease(k);
+	else keys[k] = false;
+});
+// 2026/10/22 追加: Alt+Tab・別ウィンドウ・通知などでkeyupが届かないと、
+// Shift/BのダッシュやWASD/Zが押しっぱなしになる。フォーカスが戻る前に
+// 入力状態を全消去し、探索再開時に古いキー状態を持ち越さないようにする。
+function clearStuckInputKeys() {
+	Object.keys(keys).forEach((key) => {
+		keys[key] = false;
+	});
+	clearInteractKeyLatch();
+}
+window.addEventListener("blur", clearStuckInputKeys);
+document.addEventListener("visibilitychange", () => {
+	if (document.visibilityState === "hidden") clearStuckInputKeys();
+});
+/* ---------------------------------------------------------
+スマホ向け仮想ジョイスティック
+(2026/07/26 十字キーとして追加 / 2026/08/13 アナログジョイスティックに変更)
+ベース円の中心からのドラッグ角度・距離を8方向に量子化し、
+従来と同じkeys['w'/'a'/'s'/'d']へ変換する。移動ロジック側(main.js/island.js)は
+このkeysオブジェクトしか見ていないので、一切変更しなくて済む。
+--------------------------------------------------------- */
+(function setupVirtualJoystick() {
+	const baseEl = document.getElementById("joystick-base");
+	const stickEl = document.getElementById("joystick-stick");
+	if (!baseEl || !stickEl) return;
+	const base = baseEl;
+	const stick = stickEl;
+	const DIRS = [
+		"w",
+		"a",
+		"s",
+		"d"
+	];
+	const MAX_RADIUS = 42;
+	const DEAD_ZONE = 10;
+	let activeTouchId = null;
+	// 2026/12/06 追加: 船移動のアナログ操船用に、倒し量つきのベクトルも公開する。
+	// x/y は -1〜1 (右・下がプラス、長さは最大1)。島・フィールドの移動は
+	// 従来どおり keys だけを見るので、この公開で挙動は変わらない。
+	const joyVec = {
+		x: 0,
+		y: 0,
+		active: false
+	};
+	window.getJoystickVector = () => joyVec;
+	function clearDirs() {
+		DIRS.forEach((k) => {
+			keys[k] = false;
+		});
+	}
+	function applyVector(dx, dy) {
+		const dist = Math.hypot(dx, dy);
+		if (dist < DEAD_ZONE) {
+			clearDirs();
+			return;
+		}
+		// 8方向に量子化: 角度からw/a/s/dの組み合わせ(斜めは2つ同時にtrue)を決める
+		const angle = Math.atan2(dy, dx);
+		const dir8 = Math.round(angle / (Math.PI / 4)) & 7;
+		const map = [
+			["d"],
+			["d", "s"],
+			["s"],
+			["a", "s"],
+			["a"],
+			["a", "w"],
+			["w"],
+			["w", "d"]
+		][dir8];
+		if (!map) return;
+		clearDirs();
+		map.forEach((k) => {
+			keys[k] = true;
+		});
+	}
+	function moveStick(clientX, clientY) {
+		const rect = base.getBoundingClientRect();
+		const cx = rect.left + rect.width / 2;
+		const cy = rect.top + rect.height / 2;
+		let dx = clientX - cx;
+		let dy = clientY - cy;
+		const dist = Math.hypot(dx, dy);
+		if (dist > MAX_RADIUS) {
+			dx = dx / dist * MAX_RADIUS;
+			dy = dy / dist * MAX_RADIUS;
+		}
+		stick.style.transform = `translate(${dx}px, ${dy}px)`;
+		joyVec.x = dx / MAX_RADIUS;
+		joyVec.y = dy / MAX_RADIUS;
+		joyVec.active = true;
+		applyVector(dx, dy);
+	}
+	function resetStick() {
+		stick.style.transform = "translate(0px, 0px)";
+		joyVec.x = 0;
+		joyVec.y = 0;
+		joyVec.active = false;
+		clearDirs();
+		base.classList.remove("active");
+		activeTouchId = null;
+	}
+	base.addEventListener("touchstart", (e) => {
+		e.preventDefault();
+		const t = e.changedTouches[0];
+		if (!t) return;
+		activeTouchId = t.identifier;
+		base.classList.add("active");
+		moveStick(t.clientX, t.clientY);
+	}, { passive: false });
+	base.addEventListener("touchmove", (e) => {
+		e.preventDefault();
+		for (const t of e.changedTouches) {
+			if (t.identifier === activeTouchId) moveStick(t.clientX, t.clientY);
+		}
+	}, { passive: false });
+	const endTouch = (e) => {
+		for (const t of e.changedTouches) {
+			if (t.identifier === activeTouchId) resetStick();
+		}
+	};
+	base.addEventListener("touchend", endTouch, { passive: false });
+	base.addEventListener("touchcancel", endTouch, { passive: false });
+	// マウス操作(デスクトップでの動作確認用)にも対応
+	let mouseDown = false;
+	base.addEventListener("mousedown", (e) => {
+		mouseDown = true;
+		base.classList.add("active");
+		moveStick(e.clientX, e.clientY);
+	});
+	window.addEventListener("mousemove", (e) => {
+		if (mouseDown) moveStick(e.clientX, e.clientY);
+	});
+	window.addEventListener("mouseup", () => {
+		if (mouseDown) {
+			mouseDown = false;
+			resetStick();
+		}
+	});
+})();
+/* スマホ向け「はなす」ボタン: タッチ/マウスどちらでもkeys['z']を操作する
+2026/12/05 変更: 「はなす」(z)はインタラクトキーなので押下ラッチ経由にし、
+1フレームより短いタップでも取りこぼさないようにする。デコ回転ボタン(a/d)は
+「押している間」系なので従来どおり直接操作する。 */
+document.querySelectorAll(".action-btn").forEach((btn) => {
+	const key = btn.dataset.key;
+	if (!key) return;
+	const press = (e) => {
+		e.preventDefault();
+		if (isInteractLatchKey(key)) latchInteractKeyPress(key);
+		else keys[key] = true;
+	};
+	const release = (e) => {
+		e.preventDefault();
+		if (isInteractLatchKey(key)) latchInteractKeyRelease(key);
+		else keys[key] = false;
+	};
+	btn.addEventListener("touchstart", press, { passive: false });
+	btn.addEventListener("touchend", release, { passive: false });
+	btn.addEventListener("touchcancel", release, { passive: false });
+	btn.addEventListener("mousedown", press);
+	btn.addEventListener("mouseup", release);
+	btn.addEventListener("mouseleave", release);
+});
+/* ---------------------------------------------------------
+スマホ向け操作ヒント文言の差し替え (2026/08/11 追加 / 2026/08/13 ジョイスティック表記に更新)
+タッチ端末では「WASD / 矢印キー」という表記自体が誤りで紛らわしいため、
+画面下のジョイスティックを使う旨に差し替える。対象: フィールドのHUDと島のヒント。
+--------------------------------------------------------- */
+if (document.documentElement.classList.contains("is-touch-device") || window.matchMedia && window.matchMedia("(hover: none) and (pointer: coarse)").matches) {
+	const fieldHud = document.getElementById("hud");
+	if (fieldHud) {
+		fieldHud.innerHTML = "画面下のスティックで いどう<br>てきシンボルに近づくとエンカウント";
+	}
+	const islandHintEl = document.getElementById("island-hint");
+	if (islandHintEl) {
+		islandHintEl.textContent = "画面下のスティックで あるける";
+	}
+}
+/* ---------------------------------------------------------
+ウィンドウリサイズ
+--------------------------------------------------------- */
+window.addEventListener("resize", () => {
+	camera.aspect = window.innerWidth / window.innerHeight;
+	// 2026/12/05 追加(実機報告): 縦画面ではFOV45固定だと水平視野が約22°しかなく、
+	// 「カメラの距離」を遠いにしても寄って見え、キャラが画面外へ出やすかった。
+	// 縦画面だけFOVを広げて水平視野を確保する(補正の計算は graphics-settings.ts)。
+	camera.fov = typeof window.getPortraitFov === "function" ? window.getPortraitFov(FIELD_CAMERA_BASE_FOV, camera.aspect) : FIELD_CAMERA_BASE_FOV;
+	camera.updateProjectionMatrix();
+	renderer.setSize(window.innerWidth, window.innerHeight);
+	composer.setSize(window.innerWidth, window.innerHeight);
+	// 2026/12/04 変更(後読み分割): battle-scene.ts は後読みのため、タイトル表示直後
+	// (まだ読み込み中)にリサイズされると resizeBattleCanvas が未定義のことがある。
+	// window 経由で存在確認してから呼ぶ(読み込み後は従来どおり呼ばれる)。
+	if (typeof window.resizeBattleCanvas === "function") window.resizeBattleCanvas();
+	resizeIslandCanvas();
+});
+/* ---------------------------------------------------------
+常時全画面 (2026/12/08 ユーザー指示: 切替ボタンは廃止)
+「タップしてスタート」で全画面化し、全画面が解除されたら
+次のタップ/キーで再び全画面化する。入力欄にフォーカスが
+ある間は再要求しない(ご意見箱などの入力を邪魔しないため)。
+requestFullscreen 非対応環境(iPhone Safari等)では何も起きない。
+--------------------------------------------------------- */
+let gameFullscreenWanted = false;
+let gameFullscreenHintShown = false;
+function requestGameFullscreen() {
+	try {
+		const el = document.documentElement;
+		if (!el || typeof el.requestFullscreen !== "function") return;
+		if (document.fullscreenElement) return;
+		const p = el.requestFullscreen();
+		if (p && typeof p.catch === "function") p.catch(() => {});
+	} catch (err) {}
+}
+/** タイトルの最初の操作で全画面化を始める(openTitleMenu から呼ぶ)。 */
+function armGameFullscreen() {
+	gameFullscreenWanted = true;
+	requestGameFullscreen();
+}
+function isTextInputFocused() {
+	const a = document.activeElement;
+	if (!a) return false;
+	const tag = a.tagName;
+	return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || a.isContentEditable === true;
+}
+// 2026/12/11 修正(実機報告): ゲーム画面の文字が長押し・ドラッグで選択され、
+// 青く塗られて見た目が崩れるため、入力欄以外では選択開始と長押しメニューを止める。
+function isEditableSelectionTarget(target) {
+	const el = target;
+	if (!el || typeof el.closest !== "function") return false;
+	const editable = el.closest("textarea, [contenteditable=\"true\"], [contenteditable=\"\"]");
+	if (editable) return true;
+	const input = el.closest("input");
+	if (!input) return false;
+	const type = (input.type || "text").toLowerCase();
+	return [
+		"",
+		"text",
+		"search",
+		"url",
+		"tel",
+		"email",
+		"password",
+		"number"
+	].includes(type);
+}
+function preventGameTextSelection(e) {
+	if (!isEditableSelectionTarget(e.target)) e.preventDefault();
+}
+document.addEventListener("selectstart", preventGameTextSelection, true);
+document.addEventListener("dragstart", preventGameTextSelection, true);
+document.addEventListener("contextmenu", preventGameTextSelection, true);
+function reenterGameFullscreenIfNeeded() {
+	if (!gameFullscreenWanted) return;
+	if (document.fullscreenElement) return;
+	if (isTextInputFocused()) return;
+	requestGameFullscreen();
+}
+document.addEventListener("pointerdown", (e) => {
+	// タイトル右上入口を最初に押した場合も、全画面化の開始として扱う
+	if (!gameFullscreenWanted) {
+		const target = e.target;
+		if (target && target.closest && target.closest("#title-icon-rail")) {
+			armGameFullscreen();
+			return;
+		}
+		return;
+	}
+	reenterGameFullscreenIfNeeded();
+}, true);
+document.addEventListener("keydown", reenterGameFullscreenIfNeeded, true);
+document.addEventListener("fullscreenchange", () => {
+	// キャンバスの再計算は既存の resize 経路に任せる(フィールド/島/戦闘すべて)。
+	// 縦持ちゲート(orientation-hint)はCSSの向き判定なので影響を受けない。
+	try {
+		window.dispatchEvent(new Event("resize"));
+	} catch (err) {}
+	if (!document.fullscreenElement && gameFullscreenWanted && !gameFullscreenHintShown) {
+		gameFullscreenHintShown = true;
+		if (typeof showToast === "function") showToast("タップで全画面に戻ります");
+	}
+});
+/* ---------------------------------------------------------
+カメラ追従 (フィールド見下ろし)
+--------------------------------------------------------- */
+// ステージの空気がカメラからも伝わるよう、要所だけ視点を変える。
+// 移動や迷路生成は共通のままなので、既存ステージの攻略感を壊さず差を出せる。
+const STAGE_CAMERA_OFFSETS = {
+	5: {
+		x: 0,
+		y: 9.8,
+		z: 7.2
+	},
+	6: {
+		x: 3.2,
+		y: 8.2,
+		z: 6.4
+	},
+	7: {
+		x: 0,
+		y: 7.2,
+		z: 5.1
+	},
+	9: {
+		x: 0,
+		y: 10.8,
+		z: 8
+	},
+	12: {
+		x: -2.2,
+		y: 10,
+		z: 7.7
+	},
+	13: {
+		x: 2,
+		y: 8.8,
+		z: 6.3
+	}
+};
+const _camOffset = new THREE.Vector3();
+const _camTarget = new THREE.Vector3();
+const _camLook = new THREE.Vector3();
+/* ---------------------------------------------------------
+迷宮カメラの範囲クランプ (2026/12/09 追加・実機報告対応)
+迷宮の南端などではカメラがマップの外まで出て、壁の裏側が画面を
+占め、主人公が隠れ、マップ外の空白が大きく映っていたため、カメラ
+位置を迷宮の内側に収める。ただし単純にクランプすると、南端で
+カメラがプレイヤーを追い越して視点が180度反転し、操作が逆向きに
+見える(実機報告「壁に近づくと操作反転する」)。そのため、カメラは
+常にプレイヤーの南側に最小距離を保ち、横方向のオフセットの符号も
+保つ。縮んだ分の距離は高さで補い、南の壁に主人公が隠れないように
+する。
+--------------------------------------------------------- */
+const MAZE_CAMERA_MIN_Z_OFFSET = 2.2;
+const MAZE_CAMERA_MIN_X_OFFSET = 1.2;
+function clampMazeCameraTarget(target, playerPos, camOffset, halfX, halfZ) {
+	let x = Math.max(-halfX, Math.min(halfX, target.x));
+	let z = Math.max(-halfZ, Math.min(halfZ, target.z));
+	let y = target.y;
+	// カメラがプレイヤーを追い越さない(南側に最小距離を保つ)
+	const minZ = playerPos.z + MAZE_CAMERA_MIN_Z_OFFSET;
+	if (z < minZ) {
+		y += (playerPos.z + camOffset.z - minZ) * 1;
+		z = minZ;
+	}
+	// 横方向のオフセットの符号を保つ(ステージ別の斜め視点が反転しない)
+	if (camOffset.x > 0) {
+		const minX = playerPos.x + MAZE_CAMERA_MIN_X_OFFSET;
+		if (x < minX) {
+			y += (minX - x) * .6;
+			x = minX;
+		}
+	} else if (camOffset.x < 0) {
+		const maxX = playerPos.x - MAZE_CAMERA_MIN_X_OFFSET;
+		if (x > maxX) {
+			y += (x - maxX) * .6;
+			x = maxX;
+		}
+	}
+	return {
+		x,
+		y,
+		z
+	};
+}
+if (typeof window !== "undefined") window.clampMazeCameraTarget = clampMazeCameraTarget;
+function updateCamera() {
+	// 2026/12/05 追加: 縦画面のFOV補正はここでも毎フレーム確かめる。
+	// graphics-settings.ts は後読みのため、起動直後は補正関数が無く、リサイズも
+	// 来ない端末では補正が効かないままになっていた(実測で確認)。aspect は resize
+	// ハンドラが保つので、ここでは「今の aspect に対する補正値と違うときだけ」直す。
+	if (typeof window.getPortraitFov === "function") {
+		const wantFov = window.getPortraitFov(FIELD_CAMERA_BASE_FOV, camera.aspect);
+		if (Math.abs(camera.fov - wantFov) > .01) {
+			camera.fov = wantFov;
+			camera.updateProjectionMatrix();
+		}
+	}
+	// 2026/10/16 追加: 設定の「カメラの距離」(近い=0.85 / ふつう=1 / 遠い=1.2)
+	const camDistanceScale = typeof window.getCameraDistanceScale === "function" ? window.getCameraDistanceScale() : 1;
+	// 2026/10/23 追加: 祭壇(ステージ10のハブ)では少し引いて、半円に並んだ鳥居と額がまとめて見えるようにする
+	const altarPullBack = typeof currentMapMode !== "undefined" && currentMapMode === "altar" ? 1.8 : 1;
+	const stageOffset = typeof currentStageNo === "number" ? STAGE_CAMERA_OFFSETS[currentStageNo] : null;
+	// 2026/12/09 修正: 毎フレームの Vector3 生成をやめ、使い回しの作業用ベクトルで計算する
+	_camOffset.set(stageOffset?.x ?? 0, stageOffset?.y ?? 9, stageOffset?.z ?? 7).multiplyScalar(camDistanceScale * altarPullBack);
+	_camTarget.copy(player.position).add(_camOffset);
+	// 食中毒発動時の「画面が揺れる」演出 (2026/08/01 追加)
+	if (typeof getFoodPoisonShakeOffset === "function") {
+		const shake = getFoodPoisonShakeOffset();
+		_camTarget.x += shake.x;
+		_camTarget.y += shake.y;
+	}
+	// 2026/12/09 追加(実機報告): グリッド迷宮(ミニマップ表示中)ではカメラ位置を
+	// 迷宮の内側に収める。村・島・手作りマップ(ステージ4等)には効かせない。
+	// クランプでカメラがプレイヤーを追い越すと視点が反転するため、反転防止つきの
+	// clampMazeCameraTarget を使う。
+	if (typeof currentMapMode !== "undefined" && currentMapMode === "stage" && !(typeof isCurrentVillage !== "undefined" && isCurrentVillage) && typeof minimapWrapEl !== "undefined" && minimapWrapEl && minimapWrapEl.style.display !== "none" && typeof currentMazeGrid !== "undefined" && currentMazeGrid) {
+		const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 0;
+		const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 0;
+		const cellConst = typeof window.CELL === "number" ? window.CELL : 4;
+		if (cols > 0 && rows > 0 && currentMazeGrid.length === rows && currentMazeGrid[0] && currentMazeGrid[0].length === cols) {
+			const clamped = clampMazeCameraTarget(_camTarget, player.position, _camOffset, cols * cellConst / 2 - .8, rows * cellConst / 2 - .8);
+			_camTarget.set(clamped.x, clamped.y, clamped.z);
+		}
+	}
+	// フィールド移動中の追従遅れによる画面の揺れをなくし、常に一定の視点で追従する。
+	camera.position.copy(_camTarget);
+	_camLook.copy(player.position);
+	_camLook.y += .6;
+	camera.lookAt(_camLook);
+}
+/* ---------------------------------------------------------
+丸型障害物との衝突判定 (現状は装飾岩のみ使用)
+--------------------------------------------------------- */
+function checkCollision(x, z, radius, fromX, fromZ) {
+	for (const o of obstacles) {
+		const dist = Math.hypot(x - o.x, z - o.z);
+		if (dist < radius + o.r) {
+			// 2026/11/25 追加(詰み防止): すでに輪の内側にいる(出現・ワープ・押し出しなどで入ってしまった)ときは、
+			// 外へ向かう動きだけは許す。以前は内側から出る動きまで止めて、その場から動けなくなった。
+			if (typeof fromX === "number" && typeof fromZ === "number" && dist > Math.hypot(fromX - o.x, fromZ - o.z) + 1e-6) continue;
+			return true;
+		}
+	}
+	return false;
+}
+/* ---------------------------------------------------------
+めり込み状態からの脱出救済 (2026/12/12 追加: 詰み防止)
+「移動で入れる場所は、移動で出られる」不変条件の最後の保証。
+壁・丸障害物にめり込んだ状態(跳躍やワープの着地、壁の出現などで
+起こりうる)で、入力しても0.5秒間まったく動けないときだけ、
+めり込みが深くならない経路で最も近い立てる場所へ戻す。
+立てる場所で壁を押し続けている通常の操作では発動しない。
+--------------------------------------------------------- */
+let fieldWedgeTimer = 0;
+/* ---------------------------------------------------------
+めり込み押し出し (2026/12/12 追加: 詰み不具合4の修正)
+壁セグメントの端点や角をまたいだ位置では、壁と丸障害物の
+「深くならない動きだけ許す」救済同士が競合し、全方向の
+移動が拒否されるデッドロックが起きた。移動判定の救済に
+頼らず、めり込んでいる間は毎フレーム最小の押し出しで
+めり込み自体を解消する。立てる場所(めり込みなし)では
+何もしないので通常の壁押し・操作感には影響しない。
+--------------------------------------------------------- */
+function fieldPenetrationPush(x, z) {
+	let px = 0, pz = 0, pen = 0;
+	for (const w of mazeWallColliders) {
+		const depth = wallPenetrationDepth(w, x, z, .4);
+		if (depth <= 0) continue;
+		pen = Math.max(pen, depth);
+		const cx = Math.max(w.minX, Math.min(x, w.maxX));
+		const cz = Math.max(w.minZ, Math.min(z, w.maxZ));
+		const dx = x - cx, dz = z - cz;
+		const d2 = dx * dx + dz * dz;
+		if (d2 > 0) {
+			const d = Math.sqrt(d2);
+			px += dx / d * depth;
+			pz += dz / d * depth;
+		} else {
+			// 箱の中: いちばん近い面の外へ押し出す
+			const west = x - w.minX, east = w.maxX - x, north = z - w.minZ, south = w.maxZ - z;
+			const m = Math.min(west, east, north, south);
+			if (m === west) px -= west + .4;
+			else if (m === east) px += east + .4;
+			else if (m === north) pz -= north + .4;
+			else pz += south + .4;
+		}
+	}
+	for (const o of obstacles) {
+		const reach = .5 + o.r;
+		const dx = x - o.x, dz = z - o.z;
+		const dist = Math.hypot(dx, dz);
+		if (dist >= reach) continue;
+		pen = Math.max(pen, reach - dist);
+		if (dist > 1e-6) {
+			px += dx / dist * (reach - dist);
+			pz += dz / dist * (reach - dist);
+		} else {
+			pz -= reach;
+		}
+	}
+	return {
+		px,
+		pz,
+		pen
+	};
+}
+function depenetrateFieldPosition() {
+	const p = typeof player !== "undefined" && player ? player : window.player;
+	if (!p) return false;
+	let moved = false;
+	// 壁・障害物ごとに順に押し出す(合計ベクトルだと角で打ち消し合って
+	// 止まるため)。1つ押し出すたびに次の判定は新しい位置で行う。
+	const applyPush = (px, pz) => {
+		const len = Math.hypot(px, pz);
+		if (len < 1e-6) return false;
+		const scale = Math.min(1, .25 / len);
+		let nx = p.position.x + px * scale;
+		let nz = p.position.z + pz * scale;
+		if (!isFieldPositionAllowed(nx, nz)) {
+			nx = p.position.x + px * scale * .5;
+			nz = p.position.z + pz * scale * .5;
+			if (!isFieldPositionAllowed(nx, nz)) return false;
+		}
+		p.position.x = nx;
+		p.position.z = nz;
+		moved = true;
+		return true;
+	};
+	for (let iter = 0; iter < 12; iter++) {
+		let anyPen = false;
+		for (const w of mazeWallColliders) {
+			const x = p.position.x, z = p.position.z;
+			const depth = wallPenetrationDepth(w, x, z, .4);
+			if (depth <= 0) continue;
+			anyPen = true;
+			const cx = Math.max(w.minX, Math.min(x, w.maxX));
+			const cz = Math.max(w.minZ, Math.min(z, w.maxZ));
+			const dx = x - cx, dz = z - cz;
+			const d2 = dx * dx + dz * dz;
+			if (d2 > 0) {
+				const d = Math.sqrt(d2);
+				applyPush(dx / d * (depth + .01), dz / d * (depth + .01));
+			} else {
+				const west = x - w.minX, east = w.maxX - x, north = z - w.minZ, south = w.maxZ - z;
+				const m = Math.min(west, east, north, south);
+				if (m === west) applyPush(-(west + .41), 0);
+				else if (m === east) applyPush(east + .41, 0);
+				else if (m === north) applyPush(0, -(north + .41));
+				else applyPush(0, south + .41);
+			}
+		}
+		for (const o of obstacles) {
+			const x = p.position.x, z = p.position.z;
+			const reach = .5 + o.r;
+			const dx = x - o.x, dz = z - o.z;
+			const dist = Math.hypot(dx, dz);
+			if (dist >= reach) continue;
+			anyPen = true;
+			if (dist > 1e-6) applyPush(dx / dist * (reach - dist + .01), dz / dist * (reach - dist + .01));
+			else applyPush(0, -reach);
+		}
+		if (!anyPen) break;
+	}
+	return moved;
+}
+function recoverFieldWedgeIfNeeded(dt, movingInput, movedDist) {
+	if (!movingInput || movedDist > .001) {
+		fieldWedgeTimer = 0;
+		return false;
+	}
+	fieldWedgeTimer += dt;
+	if (fieldWedgeTimer < .5) return false;
+	fieldWedgeTimer = 0;
+	const p = typeof player !== "undefined" && player ? player : window.player;
+	if (!p) return false;
+	const standable = (x, z) => isFieldPositionAllowed(x, z) && !checkCollision(x, z, .5) && !collidesWithWalls(x, z, .4);
+	const sx = p.position.x, sz = p.position.z;
+	// 2026/12/12 修正(詰み不具合5再発型): めり込んでいなくても、移動先の
+	// 重なり判定と滑りの接触条件の組み合わせで全方向が止まる状態が
+	// ありえた。立てるかどうかではなく「実際に動ける方向があるか」で
+	// 判定する。動ける方向が1つでもあれば通常の壁押しなので発動しない。
+	const canMoveSomewhere = (x, z) => {
+		for (const step of [.08, .02]) {
+			for (const [dx, dz] of [
+				[1, 0],
+				[-1, 0],
+				[0, 1],
+				[0, -1],
+				[1, 1],
+				[1, -1],
+				[-1, 1],
+				[-1, -1]
+			]) {
+				const l = Math.hypot(dx, dz);
+				const mx = dx / l * step, mz = dz / l * step;
+				let nx2 = x, nz2 = z;
+				if (isFieldPositionAllowed(nx2 + mx, nz2) && !checkCollision(nx2 + mx, nz2, .5, nx2, nz2) && !collidesWithWalls(nx2 + mx, nz2, .4, nx2, nz2)) nx2 += mx;
+				if (isFieldPositionAllowed(nx2, nz2 + mz) && !checkCollision(nx2, nz2 + mz, .5, nx2, nz2) && !collidesWithWalls(nx2, nz2 + mz, .4, nx2, nz2)) nz2 += mz;
+				if (nx2 === x && nz2 === z && mx !== 0 && mz !== 0) {
+					const diagX = x + mx, diagZ = z + mz;
+					if (isFieldPositionAllowed(diagX, diagZ) && !checkCollision(diagX, diagZ, .5, x, z) && !collidesWithWalls(diagX, diagZ, .4, x, z)) {
+						nx2 = diagX;
+						nz2 = diagZ;
+					}
+				}
+				if (Math.hypot(nx2 - x, nz2 - z) > .001) return true;
+			}
+		}
+		return false;
+	};
+	// めり込んでいる場合は従来どおり救済する。立てる場合は、全方向
+	// 止まる状態のときだけ救済する(通常の壁押しでは発動しない)。
+	if (standable(sx, sz) && canMoveSomewhere(sx, sz)) return false;
+	// 2026/12/12 修正(詰み不具合4): 直線で「深くならない」経路だけでは
+	// 壁の角をまたいだ位置から出られないことがあった。格子探索で
+	// めり込みが開始時よりほぼ深くならない範囲をたどり、最も近い
+	// 立てる場所へ戻す。戻り先は「立てる」だけでなく「実際に動ける」
+	// 場所にする(全方向停止の再発防止)。
+	const penAt = (x, z) => fieldPenetrationPush(x, z).pen;
+	const startPen = penAt(sx, sz);
+	// 立てるが全方向止まるシールでは、壁と障害物の隙間(主人公より狭い)を
+	// 通る経路しか無いことがある。壁の箱の中心に入る深さ(0.4以上)には
+	// 届かない範囲で、隙間を通る救済を許す(壁抜けにはならない)。
+	const penAllowance = standable(sx, sz) ? .35 : startPen + .1;
+	const STEP = .1, R = 3;
+	const n = Math.floor(R * 2 / STEP) + 1;
+	const ox = sx - R, oz = sz - R;
+	const idx = (i, j) => j * n + i;
+	const seen = new Uint8Array(n * n);
+	const queue = new Int32Array(n * n);
+	let qh = 0, qt = 0;
+	const si = Math.round((sx - ox) / STEP), sj = Math.round((sz - oz) / STEP);
+	seen[idx(si, sj)] = 1;
+	queue[qt++] = idx(si, sj);
+	while (qh < qt) {
+		const cur = queue[qh++];
+		const ci = cur % n, cj = Math.floor(cur / n);
+		const cx = ox + ci * STEP, cz = oz + cj * STEP;
+		if (cur !== idx(si, sj) && standable(cx, cz) && canMoveSomewhere(cx, cz)) {
+			p.position.x = cx;
+			p.position.z = cz;
+			return true;
+		}
+		for (const [di, dj] of [
+			[1, 0],
+			[-1, 0],
+			[0, 1],
+			[0, -1],
+			[1, 1],
+			[1, -1],
+			[-1, 1],
+			[-1, -1]
+		]) {
+			const ni = ci + di, nj = cj + dj;
+			if (ni < 0 || nj < 0 || ni >= n || nj >= n) continue;
+			const nk = idx(ni, nj);
+			if (seen[nk]) continue;
+			const nx2 = ox + ni * STEP, nz2 = oz + nj * STEP;
+			if (!isFieldPositionAllowed(nx2, nz2)) continue;
+			if (penAt(nx2, nz2) > penAllowance) continue;
+			seen[nk] = 1;
+			queue[qt++] = nk;
+		}
+	}
+	return false;
+}
+function isFieldPositionAllowed(x, z) {
+	const isStage4Map = currentStageNo === 4 && currentMapMode === "stage";
+	const isStage4Safe = window.isStage4SafePosition;
+	return !isStage4Map || typeof isStage4Safe !== "function" || isStage4Safe(x, z);
+}
+/* ---------------------------------------------------------
+探索中メニュー(パーティ・ずかん・リタイア確認・ミニマップ拡大など)が
+開いているかどうかの判定 (2026/08/06 追加)。
+開いている間はプレイヤー移動・敵AI・彷徨/追跡などフィールドの時間を止める。
+--------------------------------------------------------- */
+function isFieldMenuOpen() {
+	const flexOpen = (id) => document.getElementById(id)?.style.display === "flex";
+	return isAnyModalOpen() || typeof isAnyOverlayVisible === "function" && isAnyOverlayVisible() || flexOpen("party-modal") || flexOpen("dex-modal") || flexOpen("dex-new-registration") || flexOpen("battle-victory-modal") || flexOpen("inventory-modal") || flexOpen("village-shop-modal") || document.getElementById("fishing-ring-modal")?.style.display === "block" || window.confirmDialogOpen || typeof minimapZoomOpen !== "undefined" && minimapZoomOpen || typeof eatConfirmOpen !== "undefined" && eatConfirmOpen || flexOpen("fish-catch-modal") || flexOpen("evolution-modal") || flexOpen("dex-viewer-modal") || flexOpen("help-modal") || flexOpen("shrine-quiz-modal") || flexOpen("shrine-result-modal") || flexOpen("loot-reveal-modal") || flexOpen("chest-loot-modal") || flexOpen("stage-clear-modal") || flexOpen("denpa-status-modal") || flexOpen("nutrition-note-modal") || flexOpen("appearance-modal");
+}
+/* ---------------------------------------------------------
+モーダル/メニュー表示中は、フィールド操作系UIを隠す (2026/12/04 追加・実機指摘)
+#mobile-controls / #mobile-action は z-index:25 で #island-overlay(20) より
+手前に描かれるため、島メニューのパネルを開いてもスティックとはなすボタンが
+パネルの「セーブ」「復元」の上に重なって見えていた(縦持ち実機スクショ)。
+開閉箇所ごとに個別対応すると漏れるので、既存の「メニューが開いているか」
+判定(isFieldMenuOpen / isIslandMenuOpen + モーダル全般)を毎フレーム見て、
+body.field-ui-blocked を付け外しする(付け外しは状態が変わったときだけ)。
+隠し方は style.css 側の body.field-ui-blocked ルール(opacity/visibility/
+pointer-events)。各所が inline style で display を付け外しする既存の仕組み
+(店・戦闘・ステージ選択)とは干渉しないよう、display は触らない。
+--------------------------------------------------------- */
+let fieldUiBlocked = false;
+function syncFieldUiBlocked() {
+	// 2026/12/05 変更: オーバーレイの可視判定は modal-manager.ts の
+	// isAnyOverlayVisible() に一本化した (旧: ここで .modal-overlay を自前スキャン)。
+	// PvPルーム (.pvp-overlay) も対象に含まれるようになった。
+	const anyOverlayOpen = typeof isAnyOverlayVisible === "function" && isAnyOverlayVisible();
+	const islandMenuFn = window.isIslandMenuOpen;
+	const blocked = anyOverlayOpen || isFieldMenuOpen() || typeof islandMenuFn === "function" && islandMenuFn() || document.getElementById("stage-select-screen")?.style.display === "block" || document.getElementById("ex-stage-select-screen")?.style.display === "block";
+	if (blocked !== fieldUiBlocked) {
+		fieldUiBlocked = blocked;
+		document.body.classList.toggle("field-ui-blocked", blocked);
+	}
+}
+/* ---------------------------------------------------------
+縦持ちゲート (#orientation-hint) (2026/12/06 決定: 縦持ちは廃止)
+表示は CSS の (orientation: portrait) が担い、JSが止まっていても
+全画面案内だけは出る。ここでは入力とゲーム更新を止めるための状態を同期する。
+- 縦持ちの間は閉じられない。タップ・自動消去では解除しない
+- 横向きに戻るとゲートが外れ、同じ場面・同じ状態から再開する
+- 向きが切り替わるたびに入力状態を消し、回転直後に勝手に歩き出さない
+--------------------------------------------------------- */
+let portraitOrientationBlocked = false;
+function isPortraitOrientationNow() {
+	if (typeof window.matchMedia === "function") {
+		return window.matchMedia("(orientation: portrait)").matches;
+	}
+	return window.innerHeight > window.innerWidth;
+}
+function syncPortraitOrientationGate() {
+	const blocked = isPortraitOrientationNow();
+	const hint = document.getElementById("orientation-hint");
+	const changed = blocked !== portraitOrientationBlocked;
+	portraitOrientationBlocked = blocked;
+	window.portraitOrientationBlocked = blocked;
+	document.body.classList.toggle("portrait-orientation-blocked", blocked);
+	if (hint) hint.setAttribute("aria-hidden", blocked ? "false" : "true");
+	if (changed) {
+		clearStuckInputKeys();
+		if (blocked && hint) {
+			try {
+				hint.focus({ preventScroll: true });
+			} catch {
+				hint.focus();
+			}
+		}
+		syncFieldUiBlocked();
+	}
+}
+function setupOrientationHint() {
+	const blockKeyboardInput = (event) => {
+		if (!portraitOrientationBlocked) return;
+		event.preventDefault();
+		event.stopImmediatePropagation();
+	};
+	// capture で先に止めるため、戦闘・会話・タイトル等の個別 keydown へ届かない。
+	// タッチ/マウスは全画面ゲート自体が最前面で受けるので背後のボタンへ届かない。
+	window.addEventListener("keydown", blockKeyboardInput, true);
+	window.addEventListener("keyup", blockKeyboardInput, true);
+	if (typeof window.matchMedia === "function") {
+		const mq = window.matchMedia("(orientation: portrait)");
+		if (typeof mq.addEventListener === "function") mq.addEventListener("change", syncPortraitOrientationGate);
+		else if (typeof mq.addListener === "function") mq.addListener(syncPortraitOrientationGate);
+	}
+	window.addEventListener("resize", syncPortraitOrientationGate);
+	window.addEventListener("orientationchange", syncPortraitOrientationGate);
+	syncPortraitOrientationGate();
+}
+window.isPortraitOrientationBlocked = () => portraitOrientationBlocked;
+setupOrientationHint();
+/* ---------------------------------------------------------
+メインアニメーションループ
+--------------------------------------------------------- */
+const clock = new THREE.Clock();
+function animate() {
+	requestAnimationFrame(animate);
+	// 2026/10/16 追加: 設定の「最大FPS」で飛ばすフレームかどうか、FPS表示の更新(graphics-settings.ts)
+	if (typeof window.graphicsFrameGate === "function" && window.graphicsFrameGate()) return;
+	const dt = Math.min(clock.getDelta(), .05);
+	if (portraitOrientationBlocked) {
+		// 縦持ち中はゲーム更新を止める。clock の差分はここで消費済みなので、
+		// 横に戻した瞬間に大きな dt が入って場面が跳ぶことはない。
+		clearStuckInputKeys();
+		settleInteractKeyLatch();
+		return;
+	}
+	if (typeof window.updateDialogueSpeakerAnimation === "function") window.updateDialogueSpeakerAnimation(performance.now());
+	// 2026/12/04 追加(ec): 寄生虫のストーリー登場のうごめき更新(登場中だけ動く)
+	if (typeof window.updateParasiteAppearances === "function") window.updateParasiteAppearances(performance.now());
+	// 2026/12/03 追加(dk): 天気と時間帯の更新(島・迷宮の明るさ・雨・ホタル)。タイトル画面でも動く。
+	if (typeof window.updateWeatherTime === "function") window.updateWeatherTime(dt);
+	if (titleScreenOpen) {
+		// タイトル画面表示中は入力を受け付けず、島マップと歩く主人公を背景として映す
+		if (typeof window.updateTitleIslandPreview === "function") window.updateTitleIslandPreview(dt);
+		if (typeof window.updateIslandAtmosphere === "function") window.updateIslandAtmosphere(dt);
+		// 2026/09/11 修正: ブルーム追加に伴い、直接のrenderer.render()ではなくcomposer経由に変更。
+		window.islandComposer?.render();
+		// 2026/12/05 追加: タイトル画面にはインタラクトの消費側がいないため、ここで
+		// ラッチを消費して落とし、ゲーム開始時に古い押下が残らないようにする
+		settleInteractKeyLatch();
+		return;
+	}
+	// 2026/12/04 追加: モーダル/メニュー表示中はフィールド操作系UIを隠す(body.field-ui-blocked)
+	syncFieldUiBlocked();
+	const roomBattleActive = window.isRoomBattlePresentationActive === true;
+	// 2026/12/10 修正(島オーバーレイ残留の根治): 島分岐の判定は表示スタイルだけでなく
+	// islandOverlayOpen(島にいるかどうかの正)も要求する。古いタイマーや店の閉じ処理が
+	// display を書き戻しても、島を出たあとはフィールド更新が止まらない。
+	const islandFlagOpen = typeof islandOverlayOpen === "undefined" || islandOverlayOpen;
+	const islandVisible = !roomBattleActive && islandFlagOpen && document.getElementById("island-overlay")?.style.display !== "none";
+	const shopVisible = document.getElementById("shop-screen")?.style.display === "block";
+	// 2026/08/02 修正: ダイヤショップ画面がこの分岐に登録されておらず、開いても何も描画されない
+	// (真っ暗な画面になる)バグがあったため追加。
+	const diamondShopVisible = document.getElementById("diamond-shop-screen")?.style.display === "block";
+	// 2026/08/13 追加: 食材合成屋画面もここに登録しないと開いても真っ暗になる
+	const fusionShopVisible = document.getElementById("fusion-shop-screen")?.style.display === "block";
+	// 2026/12/11 修正: ステージ7の熱ゲージは場面分岐の外で毎フレーム判定する。
+	// フィールド分岐の中だけで呼んでいたため、島へ戻ったあとも表示が残っていた。
+	if (typeof updateStage7HeatGauge === "function") updateStage7HeatGauge();
+	// 2026/12/03 追加: フィールド探索中は、戦闘の先読み(そのステージで出る敵と今の味方の
+	// モデル事前生成+シェーダーの事前コンパイル)を済ませておく。エンカウントの瞬間に
+	// 重い処理が来ないようにするため。先読み側でステージごとに1回だけ実行される。
+	if (!roomBattleActive && !islandVisible && !shopVisible && !diamondShopVisible && !fusionShopVisible && typeof window.prewarmBattleForStage === "function") {
+		window.prewarmBattleForStage(currentStageNo || 1);
+	}
+	if (roomBattleActive) {
+		if (typeof updateBattleClock === "function") updateBattleClock();
+		updateAttackMotions();
+		if (typeof updateLockOnReticle === "function") updateLockOnReticle();
+		if (typeof window.updateCharacterPresentation === "function") {
+			[...window.allyModels || [], ...window.enemyBattleModels || []].forEach((model) => {
+				window.updateCharacterPresentation(model, performance.now());
+			});
+		}
+		battleComposer.render();
+	} else if (islandVisible) {
+		// 島マップ
+		if (typeof window.updateIslandPlayer === "function") window.updateIslandPlayer(dt);
+		if (typeof window.updateIslandAtmosphere === "function") window.updateIslandAtmosphere(dt);
+		// 2026/09/11 修正: ブルーム追加に伴い、直接のrenderer.render()ではなくcomposer経由に変更。
+		window.islandComposer?.render();
+	} else if (shopVisible) {
+		// どうぐや (2026/07/27 追加: 画面遷移した専用シーン)
+		if (typeof window.updateSweetPotatoIdle === "function") window.updateSweetPotatoIdle(dt);
+		window.shopRenderer?.render(window.shopScene, window.shopCamera);
+	} else if (diamondShopVisible) {
+		// ダイヤショップ (2026/08/02 追加: どうぐやと同じ構造の専用シーン)
+		if (typeof window.updateSquidMerchantIdle === "function") window.updateSquidMerchantIdle(dt);
+		window.diamondShopRenderer?.render(window.diamondShopScene, window.diamondShopCamera);
+	} else if (fusionShopVisible) {
+		// 食材合成屋 (2026/08/13 追加: どうぐや/ダイヤショップと同じ構造の専用シーン)
+		if (typeof window.updateFusionMerchantIdle === "function") window.updateFusionMerchantIdle(dt);
+		window.fusionShopRenderer?.render(window.fusionShopScene, window.fusionShopCamera);
+	} else if (!battleState && (typeof confirmDialogOpen !== "undefined" && confirmDialogOpen || dialogueOpen || typeof fishingStartConfirmOpen !== "undefined" && fishingStartConfirmOpen || typeof stageSelectOpen !== "undefined" && stageSelectOpen || typeof window.nightmareStagingActive !== "undefined" && window.nightmareStagingActive || isFieldMenuOpen())) {} else if (!battleState) {
+		// フィールド探索
+		if (typeof regenStamina === "function") regenStamina();
+		if (typeof updateChestAnimations === "function") updateChestAnimations();
+		if (typeof window.updateLateStageEventMechanic === "function") window.updateLateStageEventMechanic(dt);
+		if (typeof window.updateStage4RopeBridge === "function") window.updateStage4RopeBridge(dt);
+		if (typeof window.updateStage9CrestPuzzle === "function") window.updateStage9CrestPuzzle();
+		// 食中毒システム (2026/08/01 追加): このelse-if節自体が「戦闘中でない」場合にしか
+		// 実行されないので、戦闘中は自然にtickが呼ばれず、発動が持ち越される
+		if (typeof tickFoodPoisonEffect === "function") tickFoodPoisonEffect(dt * 1e3);
+		let dx = 0, dz = 0;
+		if (keys["w"] || keys["arrowup"]) dz -= 1;
+		if (keys["s"] || keys["arrowdown"]) dz += 1;
+		if (keys["a"] || keys["arrowleft"]) dx -= 1;
+		if (keys["d"] || keys["arrowright"]) dx += 1;
+		let desiredDx = dx, desiredDz = dz;
+		// 2026/12/07 追加(ステージ2もち兵隊): 突進イベント中はプレイヤーの移動だけを止める。
+		// 敵AIとカメラは止めない(突進の動きを見せるため)。解除は戦闘開始時(triggerEncounter)と
+		// 場面切替時(各ステージのセットアップ冒頭)に行う。
+		if (window.fieldEventLock) {
+			desiredDx = 0;
+			desiredDz = 0;
+			smoothFieldMoveX = 0;
+			smoothFieldMoveZ = 0;
+		}
+		if (desiredDx !== 0 || desiredDz !== 0) {
+			if (typeof applyFoodPoisonMovementJitter === "function") {
+				const jittered = applyFoodPoisonMovementJitter(desiredDx, desiredDz);
+				desiredDx = jittered.dx;
+				desiredDz = jittered.dz;
+			}
+			const len = Math.hypot(desiredDx, desiredDz);
+			desiredDx /= len;
+			desiredDz /= len;
+		}
+		const moveBlend = 1 - Math.exp(-14 * dt);
+		smoothFieldMoveX += (desiredDx - smoothFieldMoveX) * moveBlend;
+		smoothFieldMoveZ += (desiredDz - smoothFieldMoveZ) * moveBlend;
+		dx = smoothFieldMoveX;
+		dz = smoothFieldMoveZ;
+		// 2026/12/09 追加(わな): とげ・杵で硬直中は入力で動けない
+		if (typeof window.isPlayerTrapStunned === "function" && window.isPlayerTrapStunned()) {
+			dx = 0;
+			dz = 0;
+		}
+		const movingInput = Math.hypot(dx, dz) > .001;
+		const eventDrift = typeof window.getLateStageEventDrift === "function" ? window.getLateStageEventDrift() : {
+			dx: 0,
+			dz: 0
+		};
+		const stage4Drift = typeof window.getStage4RopeBridgeDrift === "function" ? window.getStage4RopeBridgeDrift() : {
+			dx: 0,
+			dz: 0
+		};
+		// 2026/12/09 追加(わな): 炭酸ふきだしの押し戻しは入力なしでも効くようドリフトに含める
+		const sodaPush = typeof window.getSodaPushVelocity === "function" ? window.getSodaPushVelocity(player.position.x, player.position.z) : {
+			x: 0,
+			z: 0
+		};
+		const driftX = eventDrift.dx + stage4Drift.dx + sodaPush.x;
+		const driftZ = eventDrift.dz + stage4Drift.dz + sodaPush.z;
+		const hasMovement = movingInput || Math.hypot(driftX, driftZ) > .01;
+		if (hasMovement) {
+			const stage12SpeedMult = typeof getStage12MovementSpeedMult === "function" ? getStage12MovementSpeedMult() : 1;
+			// 2026/09/24 追加: 図鑑コンプリート報酬の歩行速度アップ(dexSpeedBonusMult)を反映
+			const dexSpeedMult = typeof dexSpeedBonusMult === "number" ? dexSpeedBonusMult : 1;
+			// 2026/10/07 追加: Bダッシュ(Shift/Bキーで1.45倍速ダッシュ)
+			const wantsDash = !!(keys["shift"] || keys["b"] || keys["B"] || typeof window.isPointerDashHeld === "function" && window.isPointerDashHeld());
+			// 2026/12/09 追加(わな): はちみつ粘着床の上ではダッシュできない
+			const onHoneyTrap = typeof window.isOnHoneyTrap === "function" && window.isOnHoneyTrap(player.position.x, player.position.z);
+			const isDashing = typeof window.updateDashStamina === "function" ? window.updateDashStamina(dt, wantsDash && movingInput && !onHoneyTrap, movingInput) : wantsDash && movingInput && !onHoneyTrap;
+			const dashMult = isDashing ? 1.45 : 1;
+			// 2026/12/03 追加(dk): 天気による移動速度(晴れ=1.05倍、くもり=0.95倍、雨=0.9倍)。
+			const weatherMoveMult = typeof window.getWeatherMoveSpeedMult === "function" ? window.getWeatherMoveSpeedMult() : 1;
+			// 2026/12/09 追加(わな): はちみつ粘着床の上では移動速度が半分
+			const trapMoveMult = typeof window.getTrapMoveSpeedMult === "function" ? window.getTrapMoveSpeedMult(player.position.x, player.position.z) : 1;
+			const moveSpeed = PLAYER_SPEED * stage12SpeedMult * dexSpeedMult * dashMult * weatherMoveMult * trapMoveMult;
+			let velX = dx * moveSpeed + driftX;
+			let velZ = dz * moveSpeed + driftZ;
+			// 2026/12/09 追加(チョコの川): 川の中では移動ベクトルの上流成分を
+			// 打ち消し、ダッシュでも上流へ進めないようにする。川へ入る直前の
+			// 移動でも効くよう、現在位置と移動先の両方で川を判定する。
+			// 下流への運搬は updateSurpriseElements 側のドリフトが従来どおり行う。
+			if (typeof window.getChocoRiverDriftAt === "function" && typeof window.chocoRiverRemoveUpstreamComponent === "function") {
+				const riverDrift = window.getChocoRiverDriftAt(player.position.x, player.position.z) ?? window.getChocoRiverDriftAt(player.position.x + velX * dt, player.position.z + velZ * dt);
+				if (riverDrift) {
+					const adjusted = window.chocoRiverRemoveUpstreamComponent(velX, velZ, riverDrift);
+					velX = adjusted.x;
+					velZ = adjusted.z;
+				}
+			}
+			// 2026/12/09 追加(迷宮再設計 Phase 3・ステージ6): 回転寿司のベルトの
+			// 帯の中では逆向きに歩けない(チョコの川と同じ上流成分の打ち消し)。
+			// 運搬は updateStage6Belt 側のドリフトが行う。
+			if (typeof window.getStage6BeltDriftAt === "function" && typeof window.chocoRiverRemoveUpstreamComponent === "function") {
+				const beltDrift = window.getStage6BeltDriftAt(player.position.x, player.position.z) ?? window.getStage6BeltDriftAt(player.position.x + velX * dt, player.position.z + velZ * dt);
+				if (beltDrift) {
+					const adjusted = window.chocoRiverRemoveUpstreamComponent(velX, velZ, beltDrift);
+					velX = adjusted.x;
+					velZ = adjusted.z;
+				}
+			}
+			// 2026/12/09 追加(迷宮再設計 Phase 2): ゼリーの床の上では滑り方向の
+			// 速度に置き換わり、入力では止まれない (終了判定は updateJellyFloors 側)。
+			if (typeof window.getJellySlideVelocity === "function") {
+				const jellyVel = window.getJellySlideVelocity(player.position.x, player.position.z, velX, velZ);
+				velX = jellyVel.x;
+				velZ = jellyVel.z;
+			}
+			// 炭酸ふきだしの押し戻しは driftX/driftZ 側で加算済み
+			const moveX = velX * dt;
+			const moveZ = velZ * dt;
+			// 2026/08/12 修正: 島マップと同じ問題で、X/Zをまとめて1回だけ判定していたため、
+			// 岩やコンテナ・壁の角に斜めに接触すると移動が完全にキャンセルされ、
+			// すべるように避けられず操作性が悪かった。X軸・Z軸を別々に判定し、
+			// 片方だけでも進めるならその分だけ進めるようにする。
+			let nx = player.position.x;
+			let nz = player.position.z;
+			const prevX = nx, prevZ = nz;
+			// 2026/12/12 修正(詰み不具合4): 1フレームの移動を0.1刻みに分ける。
+			// 大きな歩幅のまま判定すると壁の角を飛び越えてめり込み位置へ
+			// 入り込むことがあるため、刻んで判定して食い込み自体を防ぐ。
+			const subSteps = Math.max(1, Math.ceil(Math.max(Math.abs(moveX), Math.abs(moveZ)) / .1));
+			const subX = moveX / subSteps, subZ = moveZ / subSteps;
+			for (let s = 0; s < subSteps; s++) {
+				const fromX = nx, fromZ = nz;
+				const tryX = nx + subX;
+				if (!checkCollision(tryX, nz, .5, nx, nz) && !collidesWithWalls(tryX, nz, .4, nx, nz)) {
+					nx = tryX;
+				}
+				const tryZ = nz + subZ;
+				if (!checkCollision(nx, tryZ, .5, nx, nz) && !collidesWithWalls(nx, tryZ, .4, nx, nz)) {
+					nz = tryZ;
+				}
+				// 2026/12/12 追加(詰み不具合5再発型): 軸ごとの移動が両方とも
+				// 拒否されても、斜めの移動先自体は空いていることがある
+				// (壁の角と障害物の組み合わせで軸成分だけが当たる)。その場合は
+				// 斜めの移動先をまとめて判定し、進めるなら進む。
+				if (nx === fromX && nz === fromZ && subX !== 0 && subZ !== 0) {
+					const diagX = fromX + subX, diagZ = fromZ + subZ;
+					if (!checkCollision(diagX, diagZ, .5, fromX, fromZ) && !collidesWithWalls(diagX, diagZ, .4, fromX, fromZ)) {
+						nx = diagX;
+						nz = diagZ;
+					}
+				}
+			}
+			player.position.x = nx;
+			player.position.z = nz;
+			// 2026/12/12 追加(詰み不具合4): めり込んだ状態は毎フレーム押し出して解消する
+			depenetrateFieldPosition();
+			nx = player.position.x;
+			nz = player.position.z;
+			// 2026/12/12 追加(詰み防止): めり込み状態で入力しても動けない場合の脱出救済
+			recoverFieldWedgeIfNeeded(dt, movingInput, Math.hypot(nx - prevX, nz - prevZ));
+			if (movingInput) {
+				const targetAngle = Math.atan2(dx, dz);
+				let angleDelta = targetAngle - playerAngle;
+				while (angleDelta > Math.PI) angleDelta -= Math.PI * 2;
+				while (angleDelta < -Math.PI) angleDelta += Math.PI * 2;
+				playerAngle += angleDelta * (1 - Math.exp(-18 * dt));
+				player.rotation.y = playerAngle;
+				window.playerAngle = playerAngle;
+			}
+			// 2026/09/16 追加: 「足音が無い」との指摘を受けて追加(島側と同じ間引き方式)。
+			if (nx !== prevX || nz !== prevZ) {
+				const nowMs = performance.now();
+				const footstepInterval = isDashing ? 190 : 280;
+				if (nowMs - lastFieldFootstepAt > footstepInterval) {
+					lastFieldFootstepAt = nowMs;
+					if (typeof SFX !== "undefined" && typeof SFX.footstep === "function") SFX.footstep();
+				}
+			}
+		}
+		if (!hasMovement && typeof window.updateDashStamina === "function") window.updateDashStamina(dt, false, false);
+		// 2026/12/12 追加(詰み不具合4): 入力が無くても、動く壁などが
+		// 食い込んできた場合は押し出して解消する(立てる場所では何もしない)
+		if (!hasMovement) depenetrateFieldPosition();
+		updateWalkAnimation(player, dt, Math.hypot(dx * PLAYER_SPEED + driftX, dz * PLAYER_SPEED + driftZ) > .05);
+		if (typeof window.updateCharacterPresentation === "function") window.updateCharacterPresentation(player, performance.now());
+		if (typeof window.updateDashGaugeAnchor === "function") window.updateDashGaugeAnchor(player, camera);
+		updateFieldFollowers(dt);
+		updateTorches();
+		if (typeof updateMazeWarpZones === "function") updateMazeWarpZones(dt);
+		updateSeaStageFloor();
+		// 2026/12/03 追加: ステージ2の池・ステージ6の川の水面の揺れ
+		if (typeof updateMazeWaterSurfaces === "function") updateMazeWaterSurfaces();
+		updateHealSpots();
+		updateHealSpotTrigger();
+		// 2026/12/03 追加(dh): 動くチョコ壁の更新(会話・メニュー表示中はこの分岐に入らないので自然に止まる)
+		if (typeof updateMovingChocolateWalls === "function") updateMovingChocolateWalls(dt);
+		// 2026/12/03 追加(dj): 驚き要素5つの更新(会話・メニュー表示中はこの分岐に入らないので自然に止まる)
+		if (typeof updateSurpriseElements === "function") updateSurpriseElements(dt);
+		// 2026/12/09 追加(迷宮再設計 Phase 1): ステージ1の橋・ろうそく・ヒント会話の更新
+		if (typeof updateStage1FieldObjects === "function") updateStage1FieldObjects();
+		if (typeof updatePuddingFloors === "function") updatePuddingFloors(dt);
+		if (typeof window.updateMysteryElderTrigger === "function") window.updateMysteryElderTrigger();
+		// 学びの回廊の入口(2026/08/04 追加)
+		if (typeof updateCorridorEntrances === "function") updateCorridorEntrances();
+		if (typeof updateCorridorEntranceProximity === "function") updateCorridorEntranceProximity();
+		if (typeof updateShrineGateProximity === "function") updateShrineGateProximity();
+		if (typeof updateAltarGateProximity === "function") updateAltarGateProximity();
+		// 2026/12/10 追加(無限の島): 帰還の門の近接判定と進行表示
+		if (typeof window.infiniteIslandUpdate === "function") window.infiniteIslandUpdate();
+		if (typeof updateVillagerIdle === "function") updateVillagerIdle(dt);
+		if (typeof updateVillagerProximity === "function") updateVillagerProximity();
+		// 2026/12/03 追加(df): 迷宮のトレーナーNPC(視界チェック・「！」・Z話しかけ)
+		if (typeof updateMazeTrainers === "function") updateMazeTrainers(dt);
+		if (typeof updateVillageTown === "function") updateVillageTown();
+		if (typeof updateStage8GuardHint === "function") updateStage8GuardHint();
+		// 2026/12/09 追加(迷宮再設計 Phase 3): ステージ8の発酵・食べられる壁・窯の判定
+		if (typeof updateStage8Field === "function") updateStage8Field(dt);
+		// 2026/12/09 追加(迷宮再設計 Phase 3): ステージ7の網・ポップコーン・火柱の更新
+		if (typeof updateStage7Gimmicks === "function") updateStage7Gimmicks(dt);
+		if (typeof updateStage6Tide === "function") updateStage6Tide();
+		// 2026/12/09 追加(迷宮再設計 Phase 3): ステージ6のベルト・金の皿の門・滝・漂流瓶
+		if (typeof updateStage6Belt === "function") updateStage6Belt(dt);
+		// 2026/12/09 追加(迷宮再設計 Phase 3): ステージ5の光運びの毎フレーム判定
+		if (typeof window.updateStage5SpiritLight === "function") window.updateStage5SpiritLight(dt);
+		// 会話キャラクターの歩み寄り/退場演出 (2026/08/14 追加)
+		if (typeof updateDialogueEntrance === "function") updateDialogueEntrance(dt);
+		// 2026/07/27 修正(重要バグ): 隠し要素(Zキーで調べる宝箱・モンスター)の
+		// 更新関数がどこからも呼ばれておらず、機能していなかった。ここで呼び出す。
+		if (typeof updateStageInteractables === "function") updateStageInteractables(dt);
+		// 2026/12/03 追加(dm): 隠し部屋（ひび割れた壁のヒント・Z破壊・クイズ）
+		if (typeof updateHiddenRooms === "function") updateHiddenRooms(dt);
+		if (typeof updateSwitchButtons === "function") updateSwitchButtons();
+		// 2026/12/09 追加(迷宮再設計 Phase 2): 栄養の扉・ひび割れの隠し・
+		// 落とし穴の隠し・ゼリーの床の毎フレーム判定
+		if (typeof window.updateNutritionDoors === "function") window.updateNutritionDoors();
+		if (typeof window.updateCrackedSecrets === "function") window.updateCrackedSecrets(dt);
+		if (typeof window.updateHiddenPitfalls === "function") window.updateHiddenPitfalls(dt);
+		if (typeof window.updateJellyFloors === "function") window.updateJellyFloors(dt);
+		// 2026/12/09 追加: わな4種の毎フレーム判定
+		if (typeof window.updateMazeTraps === "function") window.updateMazeTraps(dt);
+		if (typeof window.updateStage2Watergate === "function") window.updateStage2Watergate();
+		if (typeof window.updateStage3FakeRoom === "function") window.updateStage3FakeRoom();
+		if (typeof window.updateStage3RipeFloors === "function") window.updateStage3RipeFloors(dt);
+		// ステージ11「消えゆく灯り」ギミック (2026/08/12 追加)
+		if (typeof updateStage11Darkness === "function") updateStage11Darkness(dt);
+		if (typeof updateStage11LightOfferings === "function") updateStage11LightOfferings(dt);
+		if (typeof window.updateStage11Chase === "function") window.updateStage11Chase(dt);
+		if (typeof window.updateNightmareClownChase === "function") window.updateNightmareClownChase(dt);
+		// ステージ12「不気味な森」ギミック (2026/08/15 追加。手作りダンジョンの部屋固有処理)
+		if (typeof updateStage12TorchPuzzle === "function") updateStage12TorchPuzzle();
+		if (typeof updateStage12Pitfall === "function") updateStage12Pitfall();
+		// 2026/12/02 追加: 部屋4(松明6本)・部屋5(崩れる床・幅広)の毎フレーム処理
+		if (typeof updateStage12Room4TorchPuzzle === "function") updateStage12Room4TorchPuzzle();
+		if (typeof updateStage12Room5Pitfall === "function") updateStage12Room5Pitfall();
+		if (typeof updateStage12BogAnimations === "function") updateStage12BogAnimations(dt);
+		// 2026/08/16 追加: 装飾の人魂(will-o-wisp)を漂わせる
+		if (typeof updateWillOWisps === "function" && typeof stage12Wisps !== "undefined" && stage12Wisps.length) {
+			updateWillOWisps(stage12Wisps, dt);
+		}
+		updateExploration();
+		if (typeof window.updateStairsStepUp === "function") window.updateStairsStepUp(dt);
+		// 2026/12/09 追加(実機報告の再発防止): ダイアログが開いていないのに promptOpen だけ
+		// 残っている場合は古い待ち状態として戻す(戦闘割り込み等で外から閉じられた場合の保険)。
+		if (bossGate && bossGate.promptOpen && !window.confirmDialogOpen) bossGate.promptOpen = false;
+		if (currentMapMode === "stage" && bossGate && bossGate.x !== null && bossGate.z !== null && !bossGate.triggered && !bossGate.promptOpen) {
+			const gate = bossGate;
+			const gateX = gate.x;
+			const gateZ = gate.z;
+			if (gateX === null || gateZ === null) return;
+			const gateDist = Math.hypot(player.position.x - gateX, player.position.z - gateZ);
+			// 2026/12/08 変更: 階段ゲートは登りきった踊り場でだけ確認を出す
+			// (以前は階段の下に立っただけで出ていた)。ボスゲートは従来どおり距離で出す。
+			// 2026/12/10 修正: 判定を座標の閾値(北へ0.6以上)から「階段の上段
+			// (高さ2.0以上)に立っていること」へ変えた。丸い村(ステージ5・13)では
+			// 外周の壁が近く閾値を満たす場所が無く、ダイアログが永遠に出なかった。
+			const stairsAtTop = gate.kind !== "stairs" || typeof window.stairsGateAtTop === "function" && window.stairsGateAtTop(player.position.x, player.position.z);
+			if (gateDist < 2 && stairsAtTop && !gate.promptAnswered) {
+				// 2026/10/01 追加: ステージ1の村のチュートリアル中は、やることを終えるまでゲートが開かない(village-town.ts)。
+				// 閉じている間はタケオが理由を話し、離れるまで再度は出さない
+				if (typeof window.villageGateBlocked === "function" && window.villageGateBlocked()) gate.promptAnswered = true;
+				else if (typeof window.warehouse102GateBlocked === "function" && window.warehouse102GateBlocked()) gate.promptAnswered = true;
+				else if (typeof window.market103GateBlocked === "function" && window.market103GateBlocked()) gate.promptAnswered = true;
+				else if (typeof window.station104GateBlocked === "function" && window.station104GateBlocked()) gate.promptAnswered = true;
+				else if (typeof window.stage2MochiGateBlocked === "function" && window.stage2MochiGateBlocked()) gate.promptAnswered = true;
+				else showGateConfirm();
+			} else if (gate.promptAnswered && (gateDist > 3.2 || gate.kind === "stairs" && (player.position.z - gateZ > 1.6 || Math.abs(player.position.x - gateX) > 1.6))) {
+				gate.promptAnswered = false;
+			}
+		}
+		// 敵のAI (彺徨 + 追跡 + エンカウント)
+		const WANDER_SPEED = .72;
+		const CHASE_SPEED = 1.65;
+		for (const e of enemies) {
+			if (!e.alive) continue;
+			// 2026/12/09 追加(敵の離れすぎ対策): ホーム未設定の敵(spawnEnemy以外の生成経路)は
+			// 初回AIで現在位置をホームにする(配置直後なので配置位置と一致する)。
+			if (typeof e.homeX !== "number" || typeof e.homeZ !== "number") {
+				e.homeX = e.mesh.position.x;
+				e.homeZ = e.mesh.position.z;
+			}
+			const distToPlayer = Math.hypot(player.position.x - e.mesh.position.x, player.position.z - e.mesh.position.z);
+			// 敵の正面の視界 cone + 壁チェック。壁越し・背後からは追跡しない。
+			// 2026/12/05 性能対策: 毎フレーム敵ごとに Vector3 を3個確保していたのを、
+			// 成分ごとの計算に置き換えた (facing・正規化した toPlayer の内積と等価)。
+			const toPx = player.position.x - e.mesh.position.x;
+			const toPz = player.position.z - e.mesh.position.z;
+			const dirLen = Math.sqrt(toPx * toPx + toPz * toPz);
+			const inVisionCone = dirLen > .01 && (Math.sin(e.mesh.rotation.y) * toPx + Math.cos(e.mesh.rotation.y) * toPz) / dirLen >= (e.visionAngle || Math.cos(Math.PI * .34));
+			// 2026/12/03 追加(dk): 天気による敵の視界(くもり=0.8倍、雨=0.9倍)。見つかりにくくなる。
+			const weatherVisionMult = typeof window.getWeatherVisionMult === "function" ? window.getWeatherVisionMult() : 1;
+			// 2026/12/09 追加(迷宮再設計 Phase 3): ステージ5で精霊の光を持つと敵の感知範囲が少し広がる
+			const spiritVisionMult = typeof window.getStage5SpiritVisionMult === "function" ? window.getStage5SpiritVisionMult() : 1;
+			const canSeePlayer = !e.isGuardBoss && dirLen <= (e.visionRange || 8.5) * weatherVisionMult * spiritVisionMult && inVisionCone && isLineOfSightClear(e.mesh.position.x, e.mesh.position.z, player.position.x, player.position.z);
+			// 一度見つけた敵は、視界から少し外れても近距離だけ追跡を維持する。
+			const isFleeing = !!e.fleeWhenSpotted && canSeePlayer && dirLen < 6.5;
+			// 2026/12/03 追加(値引きシール見直し): 値引きシールの敵を初めて見つけたときだけ説明を出す。
+			// トーストで出す(会話モーダルだと読んでいる間に逃げられてしまうため)。種類ごとに1回ずつ。
+			// フラグは storyFlags に残す(旧セーブでも未設定→未表示として扱うので互換あり)。
+			if (e.isDiscountSticker && canSeePlayer && typeof window.showToast === "function" && typeof storyFlags !== "undefined") {
+				const stickerFlag = e.discountTier === "50" ? "seenHalfPriceSticker" : "seenDiscountSticker";
+				if (!storyFlags[stickerFlag]) {
+					storyFlags[stickerFlag] = true;
+					if (typeof window.saveGame === "function") window.saveGame(false);
+					window.showToast(e.discountTier === "50" ? "半額シールのてきだ！ 経験値がさらにたくさんもらえる超レアなてきだよ！ 弁当につめると★5確定だけど、すぐに逃げるから気をつけて！" : "値引きシールのてきは、経験値がたくさんもらえるレアなてきだよ！ 弁当につめると★5確定だけど、すぐに逃げるから気をつけて！", { duration: 5200 });
+				}
+			}
+			const isChasing = !isFleeing && (canSeePlayer || e.wasChasing && dirLen < 3.6 && isLineOfSightClear(e.mesh.position.x, e.mesh.position.z, player.position.x, player.position.z));
+			// 追跡モードの記憶が切り替わったときに「！」マーカーを切り替える
+			if (isChasing !== e.wasChasing) {
+				e.wasChasing = isChasing;
+				// 追跡開始: マーカーを赤い山に(最終表示は視線判定で決める)
+				e.alertMarkerOn = isChasing;
+				if (e.mesh.userData.chaseMarker) {
+					e.mesh.userData.chaseMarker.material.color.setHex(isChasing ? 0xff2020 : 0xffe45e);
+				}
+			}
+			if (e.chargeToPlayer) {
+				// === 突進イベント (2026/12/07 追加: ステージ2もち兵隊) ===
+				// 視界判定なしでプレイヤーへ一直線に駆け寄る。接触判定は下の共通処理が担う。
+				// 壁に引っかかって届かない場合の保険として、一定時間で強制的に戦闘へ入る。
+				const CHARGE_SPEED = 6.8;
+				const dirX = player.position.x - e.mesh.position.x;
+				const dirZ = player.position.z - e.mesh.position.z;
+				const dirLen = Math.sqrt(dirX * dirX + dirZ * dirZ);
+				if (dirLen > .1) {
+					const ndx = dirX / dirLen;
+					const ndz = dirZ / dirLen;
+					const enx = e.mesh.position.x + ndx * CHARGE_SPEED * dt;
+					const enz = e.mesh.position.z + ndz * CHARGE_SPEED * dt;
+					if (!collidesWithWalls(enx, enz, .65) && isFieldPositionAllowed(enx, enz)) {
+						e.mesh.position.x = enx;
+						e.mesh.position.z = enz;
+					} else {
+						const side = Math.random() < .5 ? 1 : -1;
+						const ex2 = e.mesh.position.x + -ndz * side * CHARGE_SPEED * dt;
+						const ez2 = e.mesh.position.z + ndx * side * CHARGE_SPEED * dt;
+						if (!collidesWithWalls(ex2, ez2, .65) && isFieldPositionAllowed(ex2, ez2)) {
+							e.mesh.position.x = ex2;
+							e.mesh.position.z = ez2;
+						}
+					}
+					e.mesh.rotation.y = Math.atan2(ndx, ndz);
+				}
+				e.alertMarkerOn = true;
+				if (e.mesh.userData.chaseMarker) {
+					e.mesh.userData.chaseMarker.material.color.setHex(0xff2020);
+				}
+				if (e.chargeStartedAt && performance.now() - e.chargeStartedAt > 4500) {
+					// 届かないまま時間が過ぎたら、その場で戦闘を始める(イベントが止まらないための保険)
+					e.chargeToPlayer = false;
+					triggerEncounter(e);
+				}
+			} else if (e.chaseEvent || e.stage7Lured) {
+				// === 追跡イベント (2026/12/08 追加: ステージ11「おにぎりの亡霊」) ===
+				// 2026/12/10 追加: ステージ7の網で寄せた敵(stage7Lured)も同じ追跡の動きを使う。
+				// ただし寄せた敵は通常の雑魚なので、戦闘の逃走判定(chaseEvent)には含めない。
+				// 迷路の壁を考慮した最短経路(BFS)でプレイヤーを追う。戦闘直後の猶予中は止まる。
+				const CHASE_EVENT_SPEED = 4.35;
+				e.alertMarkerOn = true;
+				if (e.mesh.userData.chaseMarker) {
+					e.mesh.userData.chaseMarker.material.color.setHex(0xff2020);
+				}
+				if (performance.now() > encounterGraceUntil) {
+					e.chasePathTimer = (e.chasePathTimer || 0) - dt;
+					const grid = typeof currentMazeGrid !== "undefined" ? currentMazeGrid : null;
+					if ((e.chasePathTimer || 0) <= 0 && grid && typeof mazeFindPath === "function") {
+						e.chasePathTimer = .4;
+						const from = worldToCell(e.mesh.position.x, e.mesh.position.z);
+						const to = worldToCell(player.position.x, player.position.z);
+						e.chasePath = mazeFindPath(grid, from.r, from.c, to.r, to.c);
+					}
+					let targetX = player.position.x;
+					let targetZ = player.position.z;
+					if (Array.isArray(e.chasePath) && e.chasePath.length > 0) {
+						const next = e.chasePath[0];
+						targetX = cellToWorldX(next.c);
+						targetZ = cellToWorldZ(next.r);
+						if (Math.hypot(targetX - e.mesh.position.x, targetZ - e.mesh.position.z) < .5) {
+							e.chasePath.shift();
+							if (e.chasePath.length > 0) {
+								targetX = cellToWorldX(e.chasePath[0].c);
+								targetZ = cellToWorldZ(e.chasePath[0].r);
+							}
+						}
+					}
+					const dirX = targetX - e.mesh.position.x;
+					const dirZ = targetZ - e.mesh.position.z;
+					const dirLen = Math.sqrt(dirX * dirX + dirZ * dirZ);
+					if (dirLen > .05) {
+						const ndx = dirX / dirLen;
+						const ndz = dirZ / dirLen;
+						const enx = e.mesh.position.x + ndx * CHASE_EVENT_SPEED * dt;
+						const enz = e.mesh.position.z + ndz * CHASE_EVENT_SPEED * dt;
+						if (!collidesWithWalls(enx, enz, .65) && isFieldPositionAllowed(enx, enz)) {
+							e.mesh.position.x = enx;
+							e.mesh.position.z = enz;
+						} else if (Array.isArray(e.chasePath)) {
+							e.chasePath = [];
+							e.chasePathTimer = 0;
+						}
+						e.mesh.rotation.y = Math.atan2(ndx, ndz);
+					}
+				}
+			} else if (isChasing) {
+				// === 追跡モード: プレイヤーに向かって突進 ===
+				e.wanderTimer = 0;
+				// 2026/08/03 追加: 敵ごとのスピード差(chaseSpeedMult)を反映
+				const speedMult = e.chaseSpeedMult || 1;
+				// 2026/12/05 性能対策: Vector3 の確保をやめ、成分計算に置き換えた (正規化した dir と等価)
+				const dirX = player.position.x - e.mesh.position.x;
+				const dirZ = player.position.z - e.mesh.position.z;
+				const dirLen = Math.sqrt(dirX * dirX + dirZ * dirZ);
+				if (dirLen > .1) {
+					const ndx = dirX / dirLen;
+					const ndz = dirZ / dirLen;
+					const enx = e.mesh.position.x + ndx * CHASE_SPEED * speedMult * dt;
+					const enz = e.mesh.position.z + ndz * CHASE_SPEED * speedMult * dt;
+					if (!collidesWithWalls(enx, enz, .65) && isFieldPositionAllowed(enx, enz) && isLineOfSightClear(enx, enz, player.position.x, player.position.z)) {
+						e.mesh.position.x = enx;
+						e.mesh.position.z = enz;
+					} else {
+						// 壁に当たったとき: 少し横に逃げて持って再追跡 (perp = (-ndz, ndx))
+						const side = Math.random() < .5 ? 1 : -1;
+						const ex2 = e.mesh.position.x + -ndz * side * CHASE_SPEED * speedMult * dt;
+						const ez2 = e.mesh.position.z + ndx * side * CHASE_SPEED * speedMult * dt;
+						if (!collidesWithWalls(ex2, ez2, .65) && isFieldPositionAllowed(ex2, ez2) && isLineOfSightClear(ex2, ez2, player.position.x, player.position.z)) {
+							e.mesh.position.x = ex2;
+							e.mesh.position.z = ez2;
+						}
+					}
+					e.mesh.rotation.y = Math.atan2(ndx, ndz);
+				}
+			} else if (!e.isGuardBoss) {
+				// === 彺徨モード: 配置位置(ホーム)のまわりを徘徊し、離れすぎたら戻る ===
+				// 2026/12/09 変更(敵の離れすぎ対策): 現在位置中心のランダムウォークをやめ、
+				// pickEnemyWanderTarget でホーム中心の徘徊先を選ぶ。追跡・逃走で離れた敵は
+				// 帰宅モードで配置位置へ戻るため、同種の敵が壁を挟んで散らばらない。
+				e.wanderTimer -= dt;
+				if (isFleeing) {
+					e.wanderTimer = 0;
+					e.returningHome = false;
+				} else if (e.wanderTimer <= 0) {
+					e.wanderTimer = 2 + Math.random() * 3;
+					pickEnemyWanderTarget(e);
+				}
+				// 帰宅中は迷路の経路(BFS)で壁を回り込んで戻る。経路が無い場面では直進+横逃げ。
+				let targetX = e.wanderTarget.x;
+				let targetZ = e.wanderTarget.z;
+				if (!isFleeing && e.returningHome) {
+					// homeX/homeZ はループ冒頭で必ず初期化済み
+					const homeX = e.homeX;
+					const homeZ = e.homeZ;
+					const homeDistNow = Math.hypot(e.mesh.position.x - homeX, e.mesh.position.z - homeZ);
+					if (homeDistNow < .6) {
+						e.returningHome = false;
+						e.wanderTimer = 0;
+					} else if (updateEnemyHomeProgress(e, homeDistNow, dt)) {
+						// 詰みで帰巣を打ち切った。このフレームはその場に留まり、
+						// 次フレームで新しいホーム近くの徘徊先を選ぶ
+						targetX = e.mesh.position.x;
+						targetZ = e.mesh.position.z;
+					} else {
+						const grid = typeof currentMazeGrid !== "undefined" ? currentMazeGrid : null;
+						if (grid && typeof mazeFindPath === "function" && typeof worldToCell === "function") {
+							e.homePathTimer = (e.homePathTimer || 0) - dt;
+							if ((e.homePathTimer || 0) <= 0) {
+								e.homePathTimer = .4;
+								const from = worldToCell(e.mesh.position.x, e.mesh.position.z);
+								const to = worldToCell(homeX, homeZ);
+								e.homePath = mazeFindPath(grid, from.r, from.c, to.r, to.c);
+							}
+							if (Array.isArray(e.homePath) && e.homePath.length > 0) {
+								const next = e.homePath[0];
+								targetX = cellToWorldX(next.c);
+								targetZ = cellToWorldZ(next.r);
+								if (Math.hypot(targetX - e.mesh.position.x, targetZ - e.mesh.position.z) < .5) {
+									e.homePath.shift();
+									if (e.homePath.length > 0) {
+										targetX = cellToWorldX(e.homePath[0].c);
+										targetZ = cellToWorldZ(e.homePath[0].r);
+									}
+								}
+							}
+						}
+					}
+				}
+				// 2026/12/05 性能対策: Vector3 の確保をやめ、成分計算に置き換えた (正規化した dir と等価)
+				const dirX = isFleeing ? e.mesh.position.x - player.position.x : targetX - e.mesh.position.x;
+				const dirZ = isFleeing ? e.mesh.position.z - player.position.z : targetZ - e.mesh.position.z;
+				const dirLen = Math.sqrt(dirX * dirX + dirZ * dirZ);
+				if (dirLen > .1) {
+					const ndx = dirX / dirLen;
+					const ndz = dirZ / dirLen;
+					const moveSpeed = isFleeing ? WANDER_SPEED * 1.55 * (e.fleeSpeedMult || 1) : e.returningHome ? WANDER_SPEED * 1.5 : WANDER_SPEED;
+					const enx = e.mesh.position.x + ndx * moveSpeed * dt;
+					const enz = e.mesh.position.z + ndz * moveSpeed * dt;
+					if (!collidesWithWalls(enx, enz, .65) && isFieldPositionAllowed(enx, enz)) {
+						e.mesh.position.x = enx;
+						e.mesh.position.z = enz;
+					} else if (!isFleeing && e.returningHome) {
+						// 帰宅中の壁衝突: 経路を引き直し、横へ逃げて回り込む(壁に張り付かない)
+						e.homePath = [];
+						e.homePathTimer = 0;
+						const side = Math.random() < .5 ? 1 : -1;
+						const ex2 = e.mesh.position.x + -ndz * side * moveSpeed * dt;
+						const ez2 = e.mesh.position.z + ndx * side * moveSpeed * dt;
+						if (!collidesWithWalls(ex2, ez2, .65) && isFieldPositionAllowed(ex2, ez2)) {
+							e.mesh.position.x = ex2;
+							e.mesh.position.z = ez2;
+						}
+					} else {
+						e.wanderTimer = 0;
+					}
+					e.mesh.rotation.y = Math.atan2(ndx, ndz);
+				}
+			}
+			// 敷波浮遊 (Y軍バウンス)。突進中は跳ねながら駆け寄る動きにする(2026/12/07)
+			e.mesh.position.y = e.chargeToPlayer ? Math.abs(Math.sin(performance.now() / 95 + e.mesh.id)) * .24 : Math.sin(performance.now() / 400 + e.mesh.id) * .08;
+			if (typeof window.updateCharacterPresentation === "function") window.updateCharacterPresentation(e.mesh, performance.now());
+			// エンカウント判定 (戦闘終了直後の猶予中は発生しない)
+			// 2026/12/03 追加(dj): 落とし穴で落下中はエンカウントしない(落下の遷移を壊さないため)
+			if (distToPlayer < ENCOUNTER_DIST && performance.now() > encounterGraceUntil && !window.surprisePitfallFalling) {
+				// 2026/10/07 追加: 敵の背後から接触した場合に「先制こうげきチャンス！」
+				const enemyRotY = e.mesh.rotation.y || 0;
+				const enemyForwardX = Math.sin(enemyRotY);
+				const enemyForwardZ = Math.cos(enemyRotY);
+				const toPlayerX = player.position.x - e.mesh.position.x;
+				const toPlayerZ = player.position.z - e.mesh.position.z;
+				const dot = enemyForwardX * toPlayerX + enemyForwardZ * toPlayerZ;
+				// 敵の前方とプレイヤーの位置ベクトルの内積が負なら背後から接触
+				// 2026/12/11 追加: ステージ11の亡霊(ghostReturnOnCatch)は捕まると戦闘ではなく
+				// 振り出しへ戻される。ピエロ・寄せた敵は従来どおり戦闘になる。
+				if (e.ghostReturnOnCatch && typeof window.onStage11GhostCaught === "function") {
+					window.onStage11GhostCaught();
+				} else {
+					window.isPreemptiveStrike = !e.isBoss && dot < -.3;
+					triggerEncounter(e);
+				}
+			}
+		}
+		// マップ探索中のモンスターLv表示 (2026/08/15追加・仕様会議④)
+		if (typeof updateEnemyLevelLabels === "function") updateEnemyLevelLabels();
+		// 宝箱: 確認ダイアログを挟まず、近づいてZ/Enter/Spaceを押すだけで開ける。
+		// マウスへ手を伸ばさなくても探索を続けられるよう、通常箱も特別箱も同じ操作に統一する。
+		if (typeof confirmDialogOpen === "undefined" || !confirmDialogOpen) {
+			const chestKeyDown = !!(keys["z"] || keys["enter"] || keys[" "]);
+			const chestJustPressed = chestKeyDown && !chestInteractKeyWasDown;
+			chestInteractKeyWasDown = chestKeyDown;
+			for (const chest of chests) {
+				if (chest.opened) continue;
+				const cd = Math.hypot(player.position.x - chest.mesh.position.x, player.position.z - chest.mesh.position.z);
+				if (cd < 1.4) {
+					if (chestJustPressed) {
+						openChest(chest);
+						break;
+					}
+					if (performance.now() > chestHintUntil) {
+						chestHintUntil = performance.now() + 1800;
+						if (typeof showToast === "function") showToast(`${interactKeyLabel()}で あける`);
+					}
+				}
+			}
+		}
+	} else {
+		// バトル中: 探索中のLvラベルは全て隠す
+		for (const label of mapEnemyLabelPool) label.style.display = "none";
+		// 2026/09 追加: スローモーション用の仮想時計(battle-scene.ts)を進める。
+		// この呼び出しはバトル中の分岐にしかないため、フィールド探索側の
+		// 挙動・タイミングには一切影響しない。
+		if (typeof updateBattleClock === "function") updateBattleClock();
+		updateAttackMotions();
+		if (typeof updateLockOnReticle === "function") updateLockOnReticle();
+		if (typeof window.updateCharacterPresentation === "function") {
+			[...window.allyModels || [], ...window.enemyBattleModels || []].forEach((model) => window.updateCharacterPresentation(model, performance.now()));
+		}
+		// 2026/09/11 修正: ブルーム追加に伴い、直接のrenderer.render()ではなくcomposer経由に変更。
+		battleComposer.render();
+	}
+	// 2026/09/18 修正(重大バグ): updateMazeFishingGate()は元々「探索中(フィールド)」の
+	// 分岐内だけで呼ばれていたが、2026/08/14にisFieldMenuOpen()へ
+	// fishing-ring-modal(あわせ中のリング)のdisplay判定が追加されたことで、
+	// リングが表示されている間(=まさにZキーで「あわせ」を行いたい瞬間)は
+	// isFieldMenuOpen()がtrueになり、上のif/else if連鎖が「操作を止める」側の
+	// 分岐に入ってしまい、updateMazeFishingGate()自体が呼ばれず、Zキー判定
+	// (justPressed)が一切実行されなくなっていた。関数内部で既に
+	// dialogueOpen/confirmDialogOpen/fishingStartConfirmOpen/battleStateを
+	// 自前でガードしているため、ここで分岐の外に出して毎フレーム呼ぶことで解決する。
+	if (!roomBattleActive && !islandVisible && !shopVisible && !diamondShopVisible && !fusionShopVisible) {
+		if (typeof updateMazeFishingGate === "function") updateMazeFishingGate();
+	}
+	updateCamera();
+	// 島・ショップ画面では専用Rendererだけを描画する。
+	// 以前は見えていないフィールド用のcomposerまで毎フレーム動かしており、
+	// bloom + 3D描画が二重に走って島マップやショップが重くなっていた。
+	const mainSceneVisible = !roomBattleActive && !islandVisible && !shopVisible && !diamondShopVisible && !fusionShopVisible;
+	if (mainSceneVisible) {
+		updateFieldShadowMapState();
+		composer.render();
+	}
+	// 2026/12/05 追加: インタラクトキーの押下ラッチをこのフレームで観測済みにし、
+	// 保留中の離し(1フレームより短い押下)があればここで落とす。消費側の近接判定は
+	// すべてこの呼び出しより前に走るため、短い押下でも1回だけエッジが立つ。
+	// FPS制限でフレームが間引かれた場合はこの呼び出し自体が走らないので、
+	// ラッチは次の実フレームまで保持される(取りこぼし防止)。
+	settleInteractKeyLatch();
+}
+/* ---------------------------------------------------------
+フィールドの影マップ更新制御 (2026/12/05 追加)
+影マップの中身は「太陽の位置」と「影を落とす物の位置」だけで決まる。
+カメラの移動や、時間帯・天気による光の強さ・色の変化では変わらない
+(太陽の位置は全シーンとも初期化時に固定で、時間帯では動かない)。
+フィールド探索中はプレイヤー・敵 (毎フレーム上下に浮遊する)・仕掛けが
+動くので描き直しが要るが、2フレームに1回の間引きで足りる(下の
+2026/12/09 の間引き参照)。一方、会話・確認ダイアログ・ステージ選択・
+フィールドメニューの表示中と戦闘中は、上の分岐でフィールド側の更新が
+止まり、影を落とす物が動かない。そこで影マップの再描画を止めて
+使い回し、その場面に入った最初の1回とステージ生成が変わったとき
+だけ描き直す (影の形・濃さ・範囲は一切変えない)。
+停止中も動き続ける例外があり、その間は通常更新に戻す:
+・寄生虫のストーリー登場 (フィールドにいる間、揺れ・出没を続ける)
+・迷宮の釣りゲートのマーカー (分岐の外で毎フレーム上下する)
+会話中の話者の小さな跳ね (上下±3.5cm) は影マップの1テクセル
+(約7.8cm) 未満なので、影の見た目には出ない。
+--------------------------------------------------------- */
+let fieldShadowFrozen = false;
+let fieldShadowFreezeGeneration = null;
+/* ---------------------------------------------------------
+影キャスターの間引きと影マップ更新の間引き (2026/12/09 追加)
+実機報告「迷宮1階で歩くとカクカクする」の切り分けで、探索中の
+描画コストの大半が影マップの毎フレーム再描画だった(ステージ1の
+1階で影パス約480ドローコールに対し本描画は約86。影を落とす
+メッシュ501個のうち約半数は半径0.2未満の小物や高さ0.12未満の
+床飾りで、影マップの1テクセル(約7.8cm)に対して影が数テクセル
+以下にしかならず見た目に出ない)。そこで:
+・ステージ生成のたびに、見た目に出ない小さい/平らなキャスターの
+castShadow を外す(キャラ本体・敵・味方の配下は除く)。
+・探索中は影マップを2フレームに1回だけ描き直す(動く影の遅れは
+最大1フレーム分で、歩行速度でも影のずれは数cm程度)。
+影の形・濃さ・範囲とゲームの数値・仕様は変えない。
+--------------------------------------------------------- */
+let fieldShadowCulledGeneration = null;
+let fieldShadowFrameCount = 0;
+const _shadowCullScale = new THREE.Vector3();
+function cullTinyFieldShadowCasters() {
+	const keepRoots = new Set();
+	if (typeof player !== "undefined" && player) keepRoots.add(player);
+	if (typeof enemies !== "undefined" && Array.isArray(enemies)) {
+		for (const e of enemies) if (e && e.mesh) keepRoots.add(e.mesh);
+	}
+	if (typeof fieldPartyModels !== "undefined" && Array.isArray(fieldPartyModels)) {
+		for (const m of fieldPartyModels) if (m) keepRoots.add(m);
+	}
+	const rootOf = (o) => {
+		let cur = o;
+		while (cur) {
+			if (keepRoots.has(cur)) return cur;
+			cur = cur.parent;
+		}
+		return null;
+	};
+	// キャラ配下は後でまとめて判定する(小さい部品だけでできたキャラの
+	// 影が丸ごと消えないよう、キャラごとに大きい部品を必ず残すため)
+	const keptParts = new Map();
+	scene.traverse((o) => {
+		const mesh = o;
+		if (!mesh.isMesh || !mesh.castShadow || !mesh.geometry) return;
+		const geo = mesh.geometry;
+		if (!geo.boundingSphere) geo.computeBoundingSphere();
+		if (!geo.boundingBox) geo.computeBoundingBox();
+		if (!geo.boundingSphere || !geo.boundingBox) return;
+		mesh.getWorldScale(_shadowCullScale);
+		const r = geo.boundingSphere.radius * Math.max(_shadowCullScale.x, _shadowCullScale.y, _shadowCullScale.z);
+		const h = (geo.boundingBox.max.y - geo.boundingBox.min.y) * _shadowCullScale.y;
+		const root = rootOf(mesh);
+		if (root) {
+			const list = keptParts.get(root) || [];
+			list.push({
+				mesh,
+				r
+			});
+			keptParts.set(root, list);
+			return;
+		}
+		if (r < .2 || h < .12) mesh.castShadow = false;
+	});
+	// キャラ配下は体の影を残すため、目・頬などのごく小さい部品だけ外す。
+	// ただしキャラごとに大きい部品5つは必ず残し、影が消えないようにする
+	for (const list of keptParts.values()) {
+		list.sort((a, b) => b.r - a.r);
+		for (let i = 5; i < list.length; i++) {
+			const part = list[i];
+			if (part && part.r < .12) part.mesh.castShadow = false;
+		}
+	}
+}
+function updateFieldShadowMapState() {
+	const generation = typeof mazeSceneGeneration === "number" ? mazeSceneGeneration : null;
+	fieldShadowFrameCount++;
+	// ステージ生成はフレームをまたいで段階的に進むことがあるため、
+	// 生成直後だけでなく定期的にも間引きをかけ直す(対象は外した分だけ
+	// 減っていくので、走査はすぐ軽くなる)
+	if (generation !== fieldShadowCulledGeneration || fieldShadowFrameCount % 60 === 0) {
+		cullTinyFieldShadowCasters();
+		fieldShadowCulledGeneration = generation;
+	}
+	// 探索分岐に入らない条件 (=フィールドの更新が止まる条件) と同じ式で判定する
+	const castersStopped = !!battleState || typeof confirmDialogOpen !== "undefined" && confirmDialogOpen || dialogueOpen || typeof fishingStartConfirmOpen !== "undefined" && fishingStartConfirmOpen || typeof stageSelectOpen !== "undefined" && stageSelectOpen || isFieldMenuOpen();
+	const parasiteActive = typeof window.hasFieldParasiteAppearance === "function" && window.hasFieldParasiteAppearance();
+	const fishingGateActive = typeof window.isMazeFishingGateActive === "function" && window.isMazeFishingGateActive();
+	if (!castersStopped || parasiteActive || fishingGateActive) {
+		// 探索中は2フレームに1回だけ影を描き直す(凍結からの復帰と
+		// ステージ生成直後はその場で1回描き直す)
+		renderer.shadowMap.autoUpdate = false;
+		if (fieldShadowFrozen || generation !== fieldShadowFreezeGeneration || fieldShadowFrameCount % 2 === 0) {
+			renderer.shadowMap.needsUpdate = true;
+		}
+		fieldShadowFrozen = false;
+		fieldShadowFreezeGeneration = generation;
+		return;
+	}
+	if (!fieldShadowFrozen) {
+		renderer.shadowMap.autoUpdate = false;
+		renderer.shadowMap.needsUpdate = true;
+		fieldShadowFrozen = true;
+		fieldShadowFreezeGeneration = generation;
+	} else if (generation !== fieldShadowFreezeGeneration) {
+		renderer.shadowMap.needsUpdate = true;
+		fieldShadowFreezeGeneration = generation;
+	}
+}
+/* ---------------------------------------------------------
+エンカウント演出: 「！」ポップ → 黒フェードアウト → バトル開始 → フェードイン
+(2026/08/15修正・仕様会議④: 旧仕様は0.12秒フラッシュ+0.12秒後に即切り替えで
+ほぼ一瞬だった。「てれてれてれ…ジャジャーン」のような溜めのある演出にしたい、
+との要望を受けて、「！」ポップ→ゆっくり暗転→バトル開始(暗転中に裏で切り替え)
+→フェードインの4段階に作り直した)
+--------------------------------------------------------- */
+const encounterFlashEl = document.getElementById("encounter-flash");
+const encounterExclaimEl = document.getElementById("encounter-exclaim");
+let encounterLocked = false;
+/**
+* 2026/12/09 追加(敵の離れすぎ対策): 徘徊先は配置位置(ホーム)のまわりだけから選ぶ。
+* 以前は現在位置中心のランダムウォークだったため、時間が経つほど敵が迷宮中へ
+* 散らばり、同種の敵同士が壁を挟んで離れたり、配置設計(台帳の間隔)が崩れていた。
+* ホームから離れすぎていたら帰宅モード(returningHome)にして、配置位置へ戻す。
+*/
+const ENEMY_HOME_RADIUS = 3.4;
+const ENEMY_HOME_STUCK_SECONDS = 4;
+function pickEnemyWanderTarget(e) {
+	if (typeof e.homeX !== "number" || typeof e.homeZ !== "number") {
+		e.homeX = e.mesh.position.x;
+		e.homeZ = e.mesh.position.z;
+	}
+	const dist = Math.hypot(e.mesh.position.x - e.homeX, e.mesh.position.z - e.homeZ);
+	if (dist > ENEMY_HOME_RADIUS) {
+		e.wanderTarget.set(e.homeX, 0, e.homeZ);
+		e.homePathTimer = 0;
+		// 2026/12/10 修正(再点検): 進捗監視のリセットは「帰巣に入った瞬間」と
+		// 「追跡などでホームから大きく離れ直したとき」だけにする。帰巣中の
+		// 選び直し(2〜5秒ごと)で毎回リセットすると、壁に張り付いた敵の
+		// 打ち切り(4秒)が選び直しのたびに振り出しに戻り大幅に遅れていた。
+		if (!e.returningHome || typeof e.homeBestDist !== "number" || dist > e.homeBestDist + ENEMY_HOME_RADIUS) {
+			e.homeBestDist = dist;
+			e.homeStuckTimer = 0;
+		}
+		e.returningHome = true;
+		return;
+	}
+	e.returningHome = false;
+	const ang = Math.random() * Math.PI * 2;
+	const rad = Math.random() * ENEMY_HOME_RADIUS * .85;
+	e.wanderTarget.set(e.homeX + Math.cos(ang) * rad, 0, e.homeZ + Math.sin(ang) * rad);
+}
+/**
+* 帰巣の進捗監視 (2026/12/09 夜間点検で追加)。
+* BFS経路が無い場面では直進+横逃げだけになるため、経路が塞がれると
+* 壁へ無期限に押し続けていた。ホーム距離が ENEMY_HOME_STUCK_SECONDS 秒
+* 縮まらなければ詰みとみなし、ホームを現在位置へ再設定して通常徘徊へ戻す。
+* @returns 詰みで帰巣を打ち切ったなら true
+*/
+function updateEnemyHomeProgress(e, homeDistNow, dt) {
+	if (typeof e.homeBestDist !== "number" || homeDistNow < e.homeBestDist - .05) {
+		e.homeBestDist = homeDistNow;
+		e.homeStuckTimer = 0;
+		return false;
+	}
+	e.homeStuckTimer = (e.homeStuckTimer || 0) + dt;
+	if (e.homeStuckTimer < ENEMY_HOME_STUCK_SECONDS) return false;
+	e.homeX = e.mesh.position.x;
+	e.homeZ = e.mesh.position.z;
+	e.returningHome = false;
+	e.homePath = [];
+	e.homeBestDist = undefined;
+	e.homeStuckTimer = 0;
+	e.wanderTimer = 0;
+	return true;
+}
+// 2026/12/07 追加(敵船戦闘の遷移修正): hooks は演出の前後で呼び出し側の
+// 画面切替を差し込むための任意コールバック。
+// - beforeBattleStart: 黒フェードが掛かり切った直後、startBattle の直前に呼ばれる。
+//   敵船戦闘ではここで島オーバーレイを隠す (演出中に隠すとメインループが
+//   フィールド分岐へ入り、航行画面の代わりにマップが一瞬見えてしまうため)。
+// - onAbort: 場面切替ガードで演出ごと中止したときと、startBattle が例外で
+//   失敗したときに呼ばれる。呼び出し側は戦闘前の状態へ戻す。
+function triggerEncounter(e, hooks) {
+	if (encounterLocked) return;
+	encounterLocked = true;
+	const callHook = (fn) => {
+		if (!fn) return;
+		try {
+			fn();
+		} catch (err) {
+			console.error("エンカウント演出フック失敗：", err);
+		}
+	};
+	// 2026/12/04 追加(判断バッチ): 場面の世代(mazeSceneGeneration)を控える。
+	// 演出タイマー(260ms+460ms)の間にゲート移動・場面切替が起きると、切り替わった先の
+	// 場面で古い敵との戦闘が始まってしまうため、発火時に世代が変わっていたら開始しない。
+	// (maze-generate.ts の chestGeneration / biteGeneration と同じ既存パターン)
+	const encounterGeneration = typeof mazeSceneGeneration === "number" ? mazeSceneGeneration : null;
+	const encounterSceneChanged = () => encounterGeneration !== null && typeof mazeSceneGeneration === "number" && mazeSceneGeneration !== encounterGeneration;
+	// 2026/12/07 変更(ステージ2もち兵隊): イベント敵のフラグは接触時ではなく勝利時に立てる
+	// (battle-commands.ts の markEventBattleVictory)。強制戦闘イベントでは
+	// 逃走・全滅したら再び発生し、勝ったら再発生しない、という扱いにするため。
+	// 突進イベントの敵は、戦闘が始まった時点で突進を終え、入力ロックも解く。
+	if (e?.eventStoryKey) {
+		enemies.forEach((fe) => {
+			if (fe && fe.eventStoryKey === e.eventStoryKey) fe.chargeToPlayer = false;
+		});
+	}
+	if (window.fieldEventLock) window.fieldEventLock = false;
+	if (typeof SFX !== "undefined" && SFX.encounterJingle) SFX.encounterJingle();
+	// ① 「てれてれてれ…」に相当する予備動作:「！」を弾ませてポップ
+	if (encounterExclaimEl) {
+		encounterExclaimEl.classList.remove("show");
+		// リフローを挟んでアニメーションを再トリガー
+		void encounterExclaimEl.offsetWidth;
+		encounterExclaimEl.classList.add("show");
+	}
+	// ② 少し間を置いてから、ゆっくり黒フェードアウト(「ジャジャーン」)
+	setTimeout(() => {
+		// 2026/12/04 追加(判断バッチ): 場面が切り替わっていたら演出ごと中止する
+		if (encounterSceneChanged()) {
+			encounterLocked = false;
+			callHook(hooks?.onAbort);
+			return;
+		}
+		if (encounterFlashEl) {
+			encounterFlashEl.style.transition = "opacity 0.42s ease-in";
+			encounterFlashEl.style.opacity = "1";
+		}
+		// ③ 画面が黒い間にバトルへ切り替え
+		setTimeout(() => {
+			// 2026/12/04 追加(判断バッチ): 世代ガード。場面が変わっていたら戦闘を開始せず、
+			// 黒フェードを戻してロックだけ解除する(ゲート確認等と戦闘開始が重なるのを防ぐ)。
+			if (encounterSceneChanged()) {
+				if (encounterFlashEl) {
+					encounterFlashEl.style.transition = "opacity 0.3s ease-out";
+					encounterFlashEl.style.opacity = "0";
+				}
+				encounterLocked = false;
+				callHook(hooks?.onAbort);
+				return;
+			}
+			// 2026/08/04 修正(バグ): startBattle(e)の中で例外が起きると、直後の
+			// encounterLocked = false が実行されずロックされたままになり、以降ずっと
+			// モンスターにぶつかっても戦闘が始まらなくなる不具合があった。
+			// try/finally で「何が起きても必ずロックを解除する」ようにして再発を防ぐ。
+			try {
+				// 黒フェードが掛かり切ったこの瞬間に、呼び出し側の画面切替を行う
+				// (敵船戦闘: 島オーバーレイを隠す)。startBattle より前に済ませる。
+				callHook(hooks?.beforeBattleStart);
+				startBattle(e);
+			} catch (err) {
+				console.error("startBattle失敗：", err);
+				callHook(hooks?.onAbort);
+			} finally {
+				// ④ 黒い状態を少し保ってから、バトル画面へフェードイン
+				setTimeout(() => {
+					if (encounterFlashEl) {
+						encounterFlashEl.style.transition = "opacity 0.5s ease-out";
+						encounterFlashEl.style.opacity = "0";
+					}
+					encounterLocked = false;
+				}, 160);
+			}
+		}, 460);
+	}, 260);
+}
+window.triggerEncounter = triggerEncounter;
+/* ---------------------------------------------------------
+マップ探索中: モンスター頭上のLv表示ラベル (2026/08/15追加・仕様会議④)
+3D座標をスクリーン座標へ投影し、DOMラベルを敵の数だけプールして使い回す。
+色分け: プレイヤーより高Lv=赤文字、低Lv=青文字、同Lv=無色
+--------------------------------------------------------- */
+const mapEnemyLabelsEl = document.getElementById("map-enemy-labels");
+const mapEnemyLabelPool = [];
+/**
+* 汎用の画面フラッシュ(2026/08/15追加・仕様会議⑩)
+* バトル中専用のtriggerBattleFlash()と違い、島の各種モーダル(ガチャなど)からも
+* 呼べる、戦闘に依存しない軽量なフラッシュ演出。
+*/
+const screenFlashGlobalEl = document.getElementById("screen-flash-global");
+function triggerScreenFlashGlobal(color = "#ffffff", peak = .45) {
+	if (!screenFlashGlobalEl) return;
+	// 2026/10/16 追加: 設定の「画面のフラッシュ」(なし=0 / よわい=0.5 / ふつう=1)
+	peak *= typeof window.getFlashScale === "function" ? window.getFlashScale() : 1;
+	if (peak <= .005) return;
+	screenFlashGlobalEl.style.background = color;
+	screenFlashGlobalEl.style.transition = "none";
+	screenFlashGlobalEl.style.opacity = String(peak);
+	requestAnimationFrame(() => {
+		screenFlashGlobalEl.style.transition = "opacity 0.5s ease-out";
+		screenFlashGlobalEl.style.opacity = "0";
+	});
+}
+/**
+* フィールド/島画面用の軽量な画面揺れ(地鳴り)演出 (2026/08/16 追加)。
+* triggerBattleFlash/triggerScreenFlashGlobal と同じ発想で、戦闘中の
+* triggerCameraShake()とは別に、探索中でも呼べる軽量版として用意した。
+* #canvas-containerにCSSアニメーションクラスを一時的に付け外しする方式。
+*/
+const canvasContainerEl = document.getElementById("canvas-container");
+function triggerFieldRumble(durationMs = 1400) {
+	if (!canvasContainerEl) return;
+	// 2026/10/16 追加: 設定の「画面のゆれ」が「なし」なら、フィールドの地鳴りも止める(今までは戦闘のゆれだけが対象だった)
+	if (typeof window.getScreenShakeScale === "function" && window.getScreenShakeScale() === 0) return;
+	const shakeScale = typeof window.getScreenShakeScale === "function" ? window.getScreenShakeScale() : 1;
+	// 2026/12/10 修正(設定の効き点検): 「よわい」でも最大の揺れのままだったので、振幅にも倍率を掛ける
+	canvasContainerEl.style.setProperty("--rumble-scale", String(shakeScale));
+	canvasContainerEl.classList.remove("field-rumble");
+	void canvasContainerEl.offsetWidth;
+	canvasContainerEl.classList.add("field-rumble");
+	setTimeout(() => canvasContainerEl.classList.remove("field-rumble"), durationMs);
+}
+function getPlayerReferenceLevel() {
+	// 現在のパーティの平均Lvを「プレイヤーのLv」の目安として使う
+	if (!party || party.length === 0) return 1;
+	const total = party.reduce((sum, f) => sum + (f.level || 1), 0);
+	return total / party.length;
+}
+// 2026/12/05 性能対策: 投影用の使い回しベクトル (updateEnemyLevelLabels 専用)
+const enemyLabelProjV = typeof THREE !== "undefined" ? new THREE.Vector3() : null;
+/**
+* プレイヤーから敵への視線が壁で遮られていないか (2026/12/09 追加)。
+* 迷宮の中ではグリッドのセル間視線判定を使い、プレイヤーと敵のセルが
+* 変わったときだけ再判定する(毎フレーム全敵に重い判定をしない)。
+* 迷宮の外(島・船など)では従来の壁AABB判定にフォールバックする。
+*/
+function isEnemyVisibleFromPlayer(e, playerCell) {
+	const grid = typeof currentMazeGrid !== "undefined" ? currentMazeGrid : null;
+	const inMaze = typeof currentMapMode !== "undefined" && currentMapMode === "stage" && !(typeof isCurrentVillage !== "undefined" && isCurrentVillage) && !!grid && !!playerCell;
+	if (inMaze && typeof window.mazeGridLineOfSightClear === "function") {
+		const cols = typeof window.MAZE_COLS === "number" ? window.MAZE_COLS : 15;
+		const rows = typeof window.MAZE_ROWS === "number" ? window.MAZE_ROWS : 15;
+		const clampCell = (cell) => ({
+			r: Math.max(0, Math.min(rows - 1, cell.r)),
+			c: Math.max(0, Math.min(cols - 1, cell.c))
+		});
+		const pc = clampCell(playerCell);
+		const ec = clampCell(worldToCell(e.mesh.position.x, e.mesh.position.z));
+		const losKey = `${pc.r},${pc.c}|${ec.r},${ec.c}`;
+		if (e.__losKey !== losKey) {
+			e.__losKey = losKey;
+			e.__losClear = window.mazeGridLineOfSightClear(grid, cols, rows, pc.r, pc.c, ec.r, ec.c);
+		}
+		return !!e.__losClear;
+	}
+	if (typeof isLineOfSightClear === "function" && typeof player !== "undefined" && player) {
+		return isLineOfSightClear(player.position.x, player.position.z, e.mesh.position.x, e.mesh.position.z);
+	}
+	return true;
+}
+function updateEnemyLevelLabels() {
+	if (!mapEnemyLabelsEl) return;
+	const w = renderer.domElement.clientWidth || window.innerWidth;
+	const h = renderer.domElement.clientHeight || window.innerHeight;
+	const playerLv = getPlayerReferenceLevel();
+	// 2026/12/09 追加: 壁越しの敵にはLvラベルと「！」を出さない。
+	// プレイヤーのセルは1回だけ求め、敵ごとの視線判定はセル変化時のみ行う。
+	const playerCell = typeof player !== "undefined" && player && typeof worldToCell === "function" ? worldToCell(player.position.x, player.position.z) : null;
+	let shown = 0;
+	for (const e of enemies) {
+		if (!e.alive || !e.mesh) continue;
+		const losClear = isEnemyVisibleFromPlayer(e, playerCell);
+		const labelVisible = typeof window.shouldShowEnemyFieldLabel === "function" ? window.shouldShowEnemyFieldLabel(e, losClear) : losClear;
+		// 「！」マーカーの最終表示(表示希望 × 視線・ミミック判定)。変化時だけ書く。
+		const marker = e.mesh.userData ? e.mesh.userData.chaseMarker : null;
+		if (marker) {
+			const markerVisible = labelVisible && !!e.alertMarkerOn;
+			if (marker.visible !== markerVisible) marker.visible = markerVisible;
+		}
+		if (!labelVisible || typeof e.displayLevel !== "number") continue;
+		// カメラ前方にいるかどうか(背後のラベルが画面端に貼り付くのを防ぐ)
+		// 2026/12/09 変更: ボス級は頭の高さ(labelHeight)に合わせてラベルを出す。通常の敵は従来通り1.9。
+		const labelY = typeof e.labelHeight === "number" && Number.isFinite(e.labelHeight) ? e.labelHeight : 1.9;
+		const v = enemyLabelProjV ? enemyLabelProjV.set(e.mesh.position.x, e.mesh.position.y + labelY, e.mesh.position.z) : new THREE.Vector3(e.mesh.position.x, e.mesh.position.y + labelY, e.mesh.position.z);
+		v.project(camera);
+		if (v.z > 1) continue;
+		let label = mapEnemyLabelPool[shown];
+		if (!label) {
+			label = document.createElement("div");
+			label.className = "map-enemy-lv-label";
+			mapEnemyLabelsEl.appendChild(label);
+			mapEnemyLabelPool.push(label);
+		}
+		// 2026/12/05 性能対策: 整数ピクセル・文言・クラスが前フレームと同じなら
+		// DOM への書き込みを省く (毎フレーム全ラベル書き換えによる再計算を避ける)。
+		const leftPx = Math.round((v.x * .5 + .5) * w);
+		const topPx = Math.round((-v.y * .5 + .5) * h);
+		const lvText = `Lv.${e.displayLevel}`;
+		const lvClass = e.displayLevel > playerLv + .4 ? "lv-higher" : e.displayLevel < playerLv - .4 ? "lv-lower" : "";
+		const writeKey = `${leftPx}|${topPx}|${lvText}|${lvClass}`;
+		const labelAny = label;
+		if (labelAny.__perfKey !== writeKey) {
+			labelAny.__perfKey = writeKey;
+			label.style.display = "block";
+			label.style.left = `${leftPx}px`;
+			label.style.top = `${topPx}px`;
+			if (label.textContent !== lvText) label.textContent = lvText;
+			label.classList.remove("lv-higher", "lv-lower");
+			if (lvClass) label.classList.add(lvClass);
+		} else if (label.style.display !== "block") {
+			label.style.display = "block";
+		}
+		shown++;
+	}
+	// 余ったプール要素は非表示に
+	for (let i = shown; i < mapEnemyLabelPool.length; i++) {
+		mapEnemyLabelPool[i].style.display = "none";
+	}
+}
+/**
+* 「にげる」成功時に、その敵をプレイヤーから引き離す (2026/07/24 追加)
+* 戦闘終了直後にすぐ同じ敵とまたエンカウントしてしまう問題への対応。
+* 追跡状態もリセットするので、しばらくは追ってこない。
+*/
+function pushEnemyAway(enemy) {
+	if (!enemy || !enemy.mesh) return;
+	const dx = enemy.mesh.position.x - player.position.x;
+	const dz = enemy.mesh.position.z - player.position.z;
+	const len = Math.hypot(dx, dz) || 1;
+	const nx = enemy.mesh.position.x + dx / len * FLEE_PUSHBACK_DIST;
+	const nz = enemy.mesh.position.z + dz / len * FLEE_PUSHBACK_DIST;
+	if (!collidesWithWalls(nx, nz, .65)) {
+		enemy.mesh.position.x = nx;
+		enemy.mesh.position.z = nz;
+	}
+	enemy.wasChasing = false;
+	enemy.wanderTimer = 1.5 + Math.random();
+	enemy.alertMarkerOn = false;
+	if (enemy.mesh.userData.chaseMarker) {
+		enemy.mesh.userData.chaseMarker.visible = false;
+	}
+}
+/* ---------------------------------------------------------
+ボスの間ゲート確認ダイアログ (2026/07/24 追加)
+以前は門に近づくと自動でボスの間に遷移していたが、
+「戻れません」という重要な選択を無警告で確定させてしまうのは
+親切でないため、はい/いいえを選べるようにした。
+2026/09/03 修正: 汎用ConfirmDialog(confirm-dialog.ts)に移行。
+window同期を手動で書く必要がなくなったので、その分の同期漏れバグが構造的に無くなる。
+--------------------------------------------------------- */
+function showGateConfirm() {
+	if (!bossGate) return;
+	const gate = bossGate;
+	// 2026/12/03 修正(バグ修正の弾・M3): 開けたときだけ promptOpen を立てる。
+	// 旧: 開く前に立てていたので、他のダイアログが開いているときに上書きされて
+	// promptOpen がずっと true のままになり、扉をロックすることがあった。
+	const opened = openConfirmDialog({
+		message: (gate.label || "ボスの間へ すすみますか？") + "\n" + (gate.desc || "この先に入ると、たおすまで もどれません"),
+		onYes: () => {
+			const action = gate.nextAction;
+			gate.triggered = true;
+			// 2026/08/01 修正(バグ): ゲート遷移の待機中(300ms)にモンスターに接触されると
+			// battleState が立ってしまい action() がスキップされ、かつ triggered=true が
+			// 残るため二度とダイアログが出ず詰み状態になっていた。
+			// 遷移が完了するまでエンカウントを一時的にロックして競合を防ぐ。
+			encounterLocked = true;
+			gate.promptOpen = false;
+			// 2026/12/03 追加(dc): 階段のときは「2かいへ のぼる…」ローディングを出す。
+			// 2かいのセットアップは同期的に重いので、表示→rAF×2で描画→実行→非表示の流れにする。
+			// ボスの間は従来どおり(ローディングなし)。
+			const isStairs = gate.kind === "stairs";
+			const hideStairsLoading = () => {
+				if (isStairs && typeof window.hideTransitionLoading === "function") window.hideTransitionLoading();
+			};
+			if (isStairs && typeof window.showTransitionLoading === "function") {
+				// 2026/12/07 追加(ロード画面の見直し): 行き先(ステージ名)と、そのステージの
+				// 種族に合う豆知識を出す。
+				const stairInfo = typeof window.getStageLoadingInfo === "function" && typeof currentStageNo === "number" ? window.getStageLoadingInfo(currentStageNo) : null;
+				window.showTransitionLoading("stairs", stairInfo ? {
+					destination: stairInfo.name,
+					tipContext: {
+						kind: "stairs",
+						species: stairInfo.species
+					}
+				} : undefined);
+			}
+			// 2026/08/17 追加(バグ対策・たくあんたく報告): ステージ12ボスの間で、ボスモデルの
+			// 生成コード側の不具合(存在しないThree.jsコンストラクタの呼び出し)が原因で
+			// action()の途中で例外が発生し、それ以降の処理(ボス配置など)が実行されずに
+			// 「何もいない部屋」のまま操作だけはできてしまう、という詰み状態が起きていた。
+			// 個別の原因(models-stage12.js側)は直したが、同種の不具合が今後どこかで
+			// 再発した場合にも「静かに詰む」のではなく、必ずプレイヤーに気づける形で
+			// 安全に島へ戻せるよう、ここでも保険としてtry/catchを掛けておく。
+			const runGateAction = () => {
+				// 2026/12/09 追加: 遷移の直前に戦闘が始まっていたら遷移せず、ゲートを再挑戦可能に戻す
+				if (battleState) {
+					gate.triggered = false;
+					gate.promptAnswered = false;
+					hideStairsLoading();
+					return;
+				}
+				if (typeof action !== "function") {
+					hideStairsLoading();
+					return;
+				}
+				try {
+					action();
+				} catch (err) {
+					console.error("ボスの間セットアップ失敗：", err);
+					gate.triggered = false;
+					gate.promptAnswered = false;
+					showToast("……何かが おかしい。安全な場所まで もどります。");
+					if (typeof openIslandOverlay === "function") openIslandOverlay();
+				} finally {
+					hideStairsLoading();
+				}
+			};
+			setTimeout(() => {
+				if (battleState) {
+					// 万が一タイミングの隙間で戦闘が始まっていた場合はリセットして再挑戦可能にする
+					gate.triggered = false;
+					gate.promptAnswered = false;
+					encounterLocked = false;
+					hideStairsLoading();
+					return;
+				}
+				encounterLocked = false;
+				// 階段は重いセットアップの前に1フレーム譲ってローディングを描画させる。
+				if (isStairs && typeof window.afterTwoFrames === "function") {
+					window.afterTwoFrames(runGateAction);
+				} else {
+					runGateAction();
+				}
+			}, 300);
+		},
+		onNo: () => {
+			gate.promptAnswered = true;
+			gate.promptOpen = false;
+		}
+	});
+	if (opened) gate.promptOpen = true;
+}
+/* ---------------------------------------------------------
+/* ---------------------------------------------------------
+いやしのいずみで回復するか確認するダイアログ (2026/08/14 追加)
+これまでは近づくだけで自動的に全回復していたが、宝箱と同じパターンで
+「回復しますか？」を選べるようにする。
+2026/09/01 修正: 汎用ConfirmDialog(confirm-dialog.ts)に移行。
+--------------------------------------------------------- */
+let pendingHealSpot = null;
+// 2026/12/06 修正(癒しの泉の手の向き): 腕が体のどちら側にあるかで「外向き」の符号を決める。
+// ブロッキー主人公は armL が +x 側、手続きモデル(人間・ゴーレム・おばけ)は armL が -x 側に
+// あり、固定符号の z 回転では片方の系統で手が内側へ寄ってしまう。親座標系での
+// arm.position.x の符号がそのまま外向きの符号になる。
+function armOutwardSign(arm) {
+	return arm && arm.position && arm.position.x < 0 ? -1 : 1;
+}
+window.armOutwardSign = armOutwardSign;
+// 癒しの泉で回復を受ける姿勢の腕クォータニオン(ピーク姿勢。純関数でテスト可能)。
+// 合成順: 前へ上げる(pitch -1.35) * 外へ開く(spread) * 手のひらを上に向けるねじり(twist)。
+// 手続き人間の手は親指が内側・前側に付いているため、ねじりなしでは手のひらが上を向いても
+// 親指が内側に残る(解剖学的にありえない向き)。±90° ねじることで手のひらが上・親指が外になる。
+// ブロッキーは素の合成で手のひら(前面)が上・親指側が外になるのでねじりは不要。
+function computeSpringHealArmQuaternion(sideSign, usePalmTwist, shimmer) {
+	const qAxis = (ax, ay, az, angle) => {
+		const s = Math.sin(angle / 2);
+		return {
+			x: ax * s,
+			y: ay * s,
+			z: az * s,
+			w: Math.cos(angle / 2)
+		};
+	};
+	const qMul = (a, b) => ({
+		x: a.w * b.x + a.x * b.w + a.y * b.z - a.z * b.y,
+		y: a.w * b.y - a.x * b.z + a.y * b.w + a.z * b.x,
+		z: a.w * b.z + a.x * b.y - a.y * b.x + a.z * b.w,
+		w: a.w * b.w - a.x * b.x - a.y * b.y - a.z * b.z
+	});
+	const pitch = qAxis(1, 0, 0, -1.35);
+	const spread = qAxis(0, 0, 1, sideSign * .2 + shimmer);
+	const twist = qAxis(0, 1, 0, usePalmTwist ? sideSign * Math.PI / 2 : 0);
+	return qMul(qMul(pitch, spread), twist);
+}
+window.computeSpringHealArmQuaternion = computeSpringHealArmQuaternion;
+function playSpringHealMotion() {
+	const model = window.player;
+	const u = model && model.userData;
+	if (!u) return;
+	if (!u.armL || !u.armR) {
+		if (u.isBlockyHero && typeof window.playBlockyHeroClip === "function") {
+			window.playBlockyHeroClip(model, "interact-right");
+		}
+		return;
+	}
+	// 2026/12/06 修正(癒しの泉の手の向き): 開始時点の腕の角度(歩行の振りの途中など)を
+	// そのまま土台にすると、左右で高さの違う手になる。開始姿勢はクォータニオンで保持し、
+	// 左右対称なピーク姿勢へ lift で寄せることで、ピークでは必ず左右対称になる。
+	const leftBaseQ = u.armL.quaternion.clone();
+	const rightBaseQ = u.armR.quaternion.clone();
+	const leftSide = armOutwardSign(u.armL);
+	const rightSide = armOutwardSign(u.armR);
+	// 手続き人間(heroForm なし・非ブロッキー)だけ手のひらのねじりが要る
+	const usePalmTwist = !u.isBlockyHero && !u.heroForm;
+	const bodyBaseZ = model.rotation.z;
+	const startedAt = performance.now();
+	const duration = 1800;
+	const motionUntil = startedAt + duration;
+	u.fieldHealMotionUntil = motionUntil;
+	if (u.isBlockyHero) u.blockyMixerPaused = true;
+	const animate = () => {
+		if (u.fieldHealMotionUntil !== motionUntil) return;
+		const t = Math.min(1, (performance.now() - startedAt) / duration);
+		const smooth = (value) => value * value * (3 - 2 * value);
+		const lift = t < .28 ? smooth(t / .28) : t < .72 ? 1 : 1 - smooth((t - .72) / .28);
+		const shimmer = t > .2 && t < .78 ? Math.sin(t * Math.PI * 12) * .035 : 0;
+		// 2026/12/03(第14弾 di): 両腕を前に出す形に直した。以前は z を左右に ±2.45(約140°)回して
+		// いたので、腕が胴体を突き抜けて食い込んでいた。
+		// 2026/12/06 修正(癒しの泉の手の向き): 固定符号(左+0.28・右-0.28)では手続きモデル
+		// (armL が -x 側)で手が内側へ寄り、-1.15 の上げ角では手が水平より下に垂れて
+		// 「手の向きがおかしい」見え方になっていた。ピーク姿勢を左右対称な正準姿勢
+		// (前へ -1.35・外へ 0.20・手のひら上向き)にして、開始姿勢から寄せる形に変えた。
+		// 前へ上げる向きの符号は、料理の「さし出す」動き(island-stage.ts)や
+		// ムキムキマンの金づち振り(island-scene.ts)と同じ向き。
+		const applyArm = (arm, baseQ, side, shimmerArm) => {
+			const target = computeSpringHealArmQuaternion(side, usePalmTwist, shimmerArm);
+			arm.quaternion.copy(baseQ).slerp(new THREE.Quaternion(target.x, target.y, target.z, target.w), lift);
+		};
+		applyArm(u.armL, leftBaseQ, leftSide, shimmer);
+		applyArm(u.armR, rightBaseQ, rightSide, -shimmer);
+		model.rotation.z = bodyBaseZ + Math.sin(t * Math.PI) * .035;
+		if (t >= 1) {
+			u.armL.quaternion.copy(leftBaseQ);
+			u.armR.quaternion.copy(rightBaseQ);
+			model.rotation.z = bodyBaseZ;
+			u.fieldHealMotionUntil = 0;
+			if (u.isBlockyHero) u.blockyMixerPaused = false;
+			return;
+		}
+		requestAnimationFrame(animate);
+	};
+	requestAnimationFrame(animate);
+}
+function showHealSpotConfirm(spot) {
+	pendingHealSpot = spot;
+	// 2026/12/03 修正(バグ修正の弾・M3): 開けたときだけ promptOpen を立てる(扉と同じ理由)。
+	const opened = openConfirmDialog({
+		message: "いやしのいずみで やすんで みかた全員のHP/MPを 回復しますか？",
+		yesLabel: "やすむ",
+		noLabel: "やめる",
+		onYes: () => {
+			const s = pendingHealSpot;
+			pendingHealSpot = null;
+			if (s) {
+				s.promptOpen = false;
+				s.promptAnswered = true;
+				const healed = healPartyFully();
+				playSpringHealMotion();
+				showToast(healed ? "いやしのいずみで やすんだ！ なかまが ぜんかいふくした！" : "いやしのいずみで やすんだ！");
+			}
+		},
+		onNo: () => {
+			if (pendingHealSpot) {
+				pendingHealSpot.promptOpen = false;
+				pendingHealSpot.promptAnswered = true;
+			}
+			pendingHealSpot = null;
+		}
+	});
+	if (opened) spot.promptOpen = true;
+}
+/* ---------------------------------------------------------
+タイトル画面 (2026/07/26 追加)
+「はじめから」「つづきから」を選ぶまでゲームを開始しない。
+セーブデータが無い場合は「つづきから」を押せないようにする。
+--------------------------------------------------------- */
+let titleScreenOpen = true;
+const titleScreenEl = document.getElementById("title-screen");
+const btnTitleNew = document.getElementById("btn-title-new");
+const btnTitleContinue = document.getElementById("btn-title-continue");
+const titleTipEl = document.getElementById("title-tip");
+const settingsBtn = document.getElementById("btn-title-settings");
+/* ---------------------------------------------------------
+読み込み中オーバーレイ (2026/12/09 追加)
+重い同期処理の前に表示し、実際に描画されるまで待ってから処理を始める。
+表示中は下の操作を受け付けない(連打防止)。失敗経路でも必ず消す。
+--------------------------------------------------------- */
+let loadingOverlayCount = 0;
+function showLoadingOverlay(text = "読み込み中……") {
+	loadingOverlayCount++;
+	const el = document.getElementById("loading-overlay");
+	if (!el) return;
+	const textEl = document.getElementById("loading-overlay-text");
+	if (textEl) textEl.textContent = text;
+	el.classList.add("show");
+	el.setAttribute("aria-hidden", "false");
+}
+function hideLoadingOverlay() {
+	loadingOverlayCount = Math.max(0, loadingOverlayCount - 1);
+	if (loadingOverlayCount > 0) return;
+	const el = document.getElementById("loading-overlay");
+	if (!el) return;
+	el.classList.remove("show");
+	el.setAttribute("aria-hidden", "true");
+}
+function isLoadingOverlayVisible() {
+	return loadingOverlayCount > 0;
+}
+async function withLoadingOverlay(text, fn) {
+	showLoadingOverlay(text);
+	// オーバーレイが実際に描画されるまで待つ(2フレーム)。同じフレームで重い処理を
+	// 始めると、表示される前に画面が固まって見えるため。
+	// 2026/12/09: rAFが止まる環境(非表示タブ等)で読み込みが始まらなくならないよう、
+	// 150msのタイムアウトと早い方で進める。
+	await Promise.race([new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve()))), new Promise((resolve) => setTimeout(resolve, 150))]);
+	try {
+		return await fn();
+	} finally {
+		hideLoadingOverlay();
+	}
+}
+window.showLoadingOverlay = showLoadingOverlay;
+window.hideLoadingOverlay = hideLoadingOverlay;
+window.withLoadingOverlay = withLoadingOverlay;
+window.isLoadingOverlayVisible = isLoadingOverlayVisible;
+const settingsModal = document.getElementById("audio-settings-modal");
+settingsBtn?.addEventListener("click", () => {
+	settingsModal?.classList.add("show");
+	settingsModal?.setAttribute("aria-hidden", "false");
+});
+document.getElementById("btn-audio-settings-close")?.addEventListener("click", () => {
+	settingsModal?.classList.remove("show");
+	settingsModal?.setAttribute("aria-hidden", "true");
+	if (titleScreenOpen) refreshTitleSaveButtons();
+});
+/* ---------------------------------------------------------
+タップしてスタート → メニュー (2026/12/06 追加・タイトル作り込み)
+商業ゲームのタイトル画面をお手本に、表示直後はロゴと
+「タップしてスタート」だけを見せ、タップ/キーでメニューを開く。
+既存の入口(つづきから/はじめから/設定)とキーボード操作はそのまま。
+--------------------------------------------------------- */
+let titleMenuOpen = false;
+// メニューを開く前はボタンへキーボードフォーカスが入らないようにする
+document.querySelectorAll("#title-menu .title-btn").forEach((b) => {
+	b.tabIndex = -1;
+});
+/**
+* セーブの有無でタイトルメニューを出し分ける (2026/12/08 ユーザー指定)。
+* セーブが無い初回は「はじめから」だけ(「つづきから」は非表示)。
+* セーブがある場合は「つづきから」を主(大きく)、「はじめから」を副(小さく控えめ)にする。
+*/
+function refreshTitleSaveButtons() {
+	const hasSave = typeof hasSaveData === "function" && hasSaveData();
+	if (btnTitleContinue) {
+		btnTitleContinue.hidden = !hasSave;
+		btnTitleContinue.disabled = !hasSave;
+		btnTitleContinue.tabIndex = hasSave && titleMenuOpen ? 0 : -1;
+		btnTitleContinue.classList.toggle("title-btn-primary", hasSave);
+		btnTitleContinue.classList.toggle("title-btn-secondary", !hasSave);
+	}
+	if (btnTitleNew) {
+		btnTitleNew.classList.toggle("title-btn-primary", !hasSave);
+		btnTitleNew.classList.toggle("title-btn-secondary", hasSave);
+		btnTitleNew.classList.toggle("title-btn-sub", hasSave);
+	}
+	return hasSave;
+}
+refreshTitleSaveButtons();
+// 2026/12/09 追加: ファイル読み込み(save.ts)成功時にタイトル側からも呼べるよう公開する
+window.refreshTitleSaveButtons = refreshTitleSaveButtons;
+// 右上入口(お知らせ等)は「タップしてスタート」の前から押せるよう、配線とバッジ取得を先に始める
+try {
+	if (window.OnlineHub) window.OnlineHub.wireMenuButton();
+} catch (err) {}
+function openTitleMenu() {
+	if (!titleScreenOpen || titleMenuOpen) return;
+	titleMenuOpen = true;
+	// 「タップしてスタート」の操作で常時全画面を始める(2026/12/08 ユーザー指示)
+	armGameFullscreen();
+	// 2026/12/08 追加(フェーズ3): タイトルメニューを開いた時点でクラウドセーブを初期化する
+	try {
+		const cs = window.CloudSave;
+		if (cs) {
+			cs.wireSettings();
+			void cs.init();
+		}
+		if (window.OnlineHub) window.OnlineHub.wireMenuButton();
+	} catch (err) {}
+	titleScreenEl?.classList.add("title-menu-open");
+	// セーブの出し分けを最新化し、表示中のボタンだけフォーカス可能にする
+	const hasSave = refreshTitleSaveButtons();
+	document.querySelectorAll("#title-menu .title-btn").forEach((b) => {
+		b.tabIndex = !b.hidden && !b.disabled ? 0 : -1;
+	});
+	if (typeof SFX !== "undefined" && typeof SFX.menu === "function") SFX.menu();
+	// キーボード派のために、開いたら主ボタン(セーブあり=つづきから / なし=はじめから)へフォーカスを移す
+	const first = hasSave ? btnTitleContinue : btnTitleNew;
+	first?.focus();
+}
+const titleTapStartEl = document.getElementById("title-tap-start");
+titleTapStartEl?.addEventListener("click", openTitleMenu);
+titleTapStartEl?.addEventListener("keydown", (e) => {
+	if (e.key === "Enter" || e.key === " ") {
+		e.preventDefault();
+		openTitleMenu();
+	}
+});
+// 画面のどこをタップしてもメニューを開く(ボタン類の操作は除く)
+titleScreenEl?.addEventListener("pointerdown", (e) => {
+	if (titleMenuOpen) return;
+	const target = e.target;
+	if (target && target.closest("button, .modal-overlay")) return;
+	openTitleMenu();
+});
+document.addEventListener("keydown", (e) => {
+	if (!titleScreenOpen || titleMenuOpen) return;
+	if (window.confirmDialogOpen) return;
+	if (document.querySelector(".modal-overlay.show, .modal-overlay[aria-hidden=\"false\"]")) return;
+	if (e.key === "Enter" || e.key === " " || e.key === "ArrowUp" || e.key === "ArrowDown") {
+		e.preventDefault();
+		openTitleMenu();
+	}
+});
+/* ---------------------------------------------------------
+タイトル下部の読み込みステータス (2026/12/06 追加・タイトル作り込み)
+後読みスクリプトの実進捗を「ゲームのデータを読み込んでいます 68%」と
+表示し、そろったら「準備ができました！」を出して消える。
+--------------------------------------------------------- */
+const titleLoadStatusEl = document.getElementById("title-load-status");
+let titleLoadStatusTimer = null;
+function updateTitleLoadStatus() {
+	if (!titleLoadStatusEl) return;
+	const w = window;
+	const progress = typeof w.getGameScriptLoadProgress === "function" ? w.getGameScriptLoadProgress() : null;
+	const fullyLoaded = typeof w.isGameFullyLoaded === "function" && w.isGameFullyLoaded();
+	if (fullyLoaded || progress && progress.percent >= 100) {
+		titleLoadStatusEl.textContent = "準備ができました！";
+		if (titleLoadStatusTimer !== null) {
+			clearInterval(titleLoadStatusTimer);
+			titleLoadStatusTimer = null;
+		}
+		window.setTimeout(() => titleLoadStatusEl.classList.add("title-load-done"), 1500);
+		return;
+	}
+	if (progress) {
+		titleLoadStatusEl.textContent = `ゲームのデータを読み込んでいます ${progress.percent}%`;
+	}
+}
+if (titleLoadStatusEl) {
+	updateTitleLoadStatus();
+	titleLoadStatusTimer = window.setInterval(updateTitleLoadStatus, 200);
+}
+// 2026/11/11 追加: タイトル画面を ↑↓ で選び Enter で決められるようにする(ゲームらしい操作感)。
+// モーダル(設定・見た目選択・確認ダイアログ)が開いている間は何もしない。
+document.addEventListener("keydown", (e) => {
+	if (!titleScreenOpen || e.key !== "ArrowUp" && e.key !== "ArrowDown") return;
+	// 2026/12/06 追加(タイトル作り込み): メニューが開く前の矢印キーは「メニューを開く」側で処理する
+	if (!titleMenuOpen) return;
+	if (window.confirmDialogOpen) return;
+	if (document.querySelector(".modal-overlay.show, .modal-overlay[aria-hidden=\"false\"]")) return;
+	// 非表示(セーブなし時の「つづきから」)には止まらない
+	const items = Array.from(document.querySelectorAll("#title-menu .title-btn")).filter((b) => !b.disabled && !b.hidden);
+	if (!items.length) return;
+	const cur = items.indexOf(document.activeElement);
+	const next = cur < 0 ? e.key === "ArrowDown" ? 0 : items.length - 1 : (cur + (e.key === "ArrowDown" ? 1 : items.length - 1)) % items.length;
+	e.preventDefault();
+	items[next].focus();
+	if (typeof SFX !== "undefined" && typeof SFX.select === "function") SFX.select();
+});
+function refreshTitleTip() {
+	if (!titleTipEl || typeof getLoadingTip !== "function") return;
+	const tip = getLoadingTip();
+	if (!tip) return;
+	titleTipEl.textContent = `豆知識： ${tip.title} — ${tip.content}`;
+}
+if (typeof playBgm === "function") playBgm(BGM_PATHS.title);
+refreshTitleTip();
+// 2026/12/04 追加(BGM監査): 起動直後の playBgm は、ブラウザの自動再生ポリシーで
+// ブロックされることがある(特にスマホ)。その場合タイトル画面が無音のままになるため、
+// 最初のユーザー操作(タップ/キー)のタイミングで、タイトル表示中かつBGMが止まっている
+// ときだけ鳴らし直す。タイトルを閉じた後は一切関与しない(戦闘中の静寂演出などを邪魔しない)。
+const retryTitleBgmOnFirstGesture = () => {
+	window.removeEventListener("pointerdown", retryTitleBgmOnFirstGesture);
+	window.removeEventListener("keydown", retryTitleBgmOnFirstGesture);
+	if (!titleScreenOpen || typeof playBgm !== "function") return;
+	const el1 = document.getElementById("bgm-player");
+	const el2 = document.getElementById("bgm-player-2");
+	const anyPlaying = !!el1 && !el1.paused || !!el2 && !el2.paused;
+	if (!anyPlaying) playBgm(BGM_PATHS.title);
+};
+window.addEventListener("pointerdown", retryTitleBgmOnFirstGesture);
+window.addEventListener("keydown", retryTitleBgmOnFirstGesture);
+refreshTitleSaveButtons();
+// 2026/10/19 修正: セーブデータが無い初回起動でも、タイトル画面(メニュー・設定・豆知識)を必ず表示する。
+// 以前は起動0.7秒後に見た目選択が自動で開き、タイトルを飛ばしていた。
+// 初回は「つづきから」が無効になるだけで、「はじめから」を押すと見た目選択→漂着の導入へ進む。
+function closeTitleScreen() {
+	titleScreenOpen = false;
+	// 2026/12/09 追加(フェーズ5追加APIの点検): ゲーム開始時点で、受け取り済み
+	// プレゼントの未付与分(セーブが無くてタイトルで付与できなかった分)を付与する。
+	try {
+		if (window.OnlineHub) window.OnlineHub.processPendingGrants();
+	} catch (err) {}
+	// 2026/12/06 追加(タイトル作り込み): 読み込みステータスのポーリングを止める
+	if (titleLoadStatusTimer !== null) {
+		clearInterval(titleLoadStatusTimer);
+		titleLoadStatusTimer = null;
+	}
+	if (titleScreenEl) titleScreenEl.style.display = "none";
+	// 2026/08/11 修正: タイトル画面の半透明背景から島メニュー/dpad等が
+	// 透けて見えていたバグ対応。ゲーム開始まではbodyにこのクラスを付けて
+	// 該当UIを完全に隠す(display:none)。
+	document.body.classList.remove("title-screen-active");
+}
+/**
+* タイトル画面を再表示する (2026/12/09 追加・島メニュー「タイトルに戻る」)。
+* closeTitleScreen の逆操作。セーブの出し分け・読み込み表示・タイトルBGMを
+* そろえ直し、「つづきから」でそのまま島へ戻れる状態にする。
+* タイトルメニューは開いたまま戻す(closeTitleScreen は titleMenuOpen を
+* 落とさないため、通常はそのまま見える)。万一閉じていたら開き直す。
+*/
+function reopenTitleScreen() {
+	titleScreenOpen = true;
+	if (titleScreenEl) titleScreenEl.style.display = "";
+	document.body.classList.add("title-screen-active");
+	// 読み込み表示: closeTitleScreen で止めたポーリングを再開し、
+	// 読み込み済みなら「準備ができました！」を出してから消える通常の流れに戻す
+	if (titleLoadStatusEl) {
+		titleLoadStatusEl.classList.remove("title-load-done");
+		updateTitleLoadStatus();
+		if (titleLoadStatusTimer === null) {
+			titleLoadStatusTimer = window.setInterval(updateTitleLoadStatus, 200);
+		}
+	}
+	if (!titleMenuOpen) {
+		openTitleMenu();
+	} else {
+		const hasSave = refreshTitleSaveButtons();
+		document.querySelectorAll("#title-menu .title-btn").forEach((b) => {
+			b.tabIndex = !b.hidden && !b.disabled ? 0 : -1;
+		});
+		(hasSave ? btnTitleContinue : btnTitleNew)?.focus();
+	}
+	refreshTitleTip();
+	if (typeof playBgm === "function") playBgm(BGM_PATHS.title);
+}
+// 2026/12/09 追加: 島メニュー「タイトルに戻る」。誤タップ防止に確認を挟み、
+// セーブに成功したときだけタイトルへ移る(失敗したら島に留まって知らせる)。
+// 島メニューは島でしか開けないため、戦闘中・航行中の遷移はここでは扱わない。
+document.getElementById("btn-return-title")?.addEventListener("click", () => {
+	if (titleScreenOpen) return;
+	if (typeof openConfirmDialog !== "function") return;
+	openConfirmDialog({
+		message: "セーブしてタイトルに戻りますか？",
+		yesLabel: "タイトルに戻る",
+		noLabel: "やめる",
+		initialFocus: "no",
+		keyboardFollowsFocus: true,
+		onYes: () => {
+			const saved = typeof saveGame === "function" ? saveGame(false) : false;
+			if (!saved) {
+				if (typeof showToast === "function") showToast("セーブできませんでした。タイトルに戻るのをやめました。");
+				return;
+			}
+			// メニューパネルと開いているモーダル・デコモードを残さない
+			document.getElementById("island-menu-dropdown-panel")?.classList.remove("open");
+			document.getElementById("btn-island-menu-toggle")?.classList.remove("open");
+			try {
+				if (typeof window.setDecorationMode === "function") window.setDecorationMode(false);
+			} catch (err) {}
+			try {
+				if (typeof window.closeAllVisibleOverlays === "function") window.closeAllVisibleOverlays();
+			} catch (err) {}
+			reopenTitleScreen();
+		}
+	});
+});
+/* ---------------------------------------------------------
+後読みスクリプトの関所 (2026/12/04 追加)
+src/main.ts はタイトルを早く出すため、legacyScripts の後半(戦闘・対戦・
+画質設定・見た目選択)をバックグラウンドで読み込む。島へ入る操作
+(つづきから/はじめから/エラー復帰)は、それらが全部そろってからでないと
+未ロードの機能を呼んで壊れる。そろっていれば true を返して即続行し、
+まだなら遷移ローディングを出して、そろった時点で onReady を呼び直す
+(false を返す)。読み込み自体が失敗していたらトーストで知らせて進ませない。
+入口(src/main.ts)が無い環境(単体テスト等)では従来どおり即続行する。
+--------------------------------------------------------- */
+let fullGameScriptsWaitPending = false;
+function waitForFullGameScripts(onReady) {
+	const w = window;
+	if (typeof w.isGameFullyLoaded !== "function" || w.isGameFullyLoaded()) return true;
+	if (fullGameScriptsWaitPending) return false;
+	fullGameScriptsWaitPending = true;
+	if (typeof w.showTransitionLoading === "function") w.showTransitionLoading("start");
+	const finishWait = () => {
+		fullGameScriptsWaitPending = false;
+		if (typeof w.hideTransitionLoading === "function") w.hideTransitionLoading();
+	};
+	w.gameFullyLoaded.then(() => {
+		finishWait();
+		onReady();
+	}, () => {
+		finishWait();
+		if (typeof showToast === "function") showToast("読み込みに失敗した部分があります。ページを再読み込みしてください。");
+	});
+	return false;
+}
+/** 「はじめから」確定後の実際の処理(確認ダイアログが無い/はいを押した後に呼ぶ) */
+function startNewGameConfirmed() {
+	// 見た目選択(appearance-chooser.ts)は後読み。そろうまで関所で待つ。
+	if (!waitForFullGameScripts(startNewGameConfirmed)) return;
+	// 2026/12/09: セーブ消去と見た目選択の開始は軽い処理なので同期実行する。
+	// 重い導入開始は見た目選択の完了時(appearance-chooser側)の読み込み表示で覆う。
+	if (typeof deleteSave === "function") deleteSave();
+	// ストーリーの既読フラグもリセット。bossBalance20261211 は「既存セーブの仲間へ
+	// 基礎値の差分を一度だけ加算する移行」(save.ts) の実施済み印で、新規セーブの
+	// 仲間は新しい基礎値で捕獲されるため、最初から実施済みにしておく
+	// (無いと初回リロードで差分が二重に加算されてしまう。2026/12/12 点検で検出)。
+	if (typeof storyFlags !== "undefined") storyFlags = { bossBalance20261211: true };
+	window.storyFlags = storyFlags;
+	openAppearanceChooser(() => {
+		closeTitleScreen();
+		// 2026/08/02 修正: 以前は島のフルUIが先に表示されてから会話が後からかぶる順序になっており、
+		// 「なぜもう島にいるのか」の文脈がないまま拠点画面を見せてしまっていた。
+		// 漂着カットシーン(黒画面→嵐→パン→会話→UIフェードイン)を経由するように変更。
+		if (typeof playArrivalCutscene === "function") {
+			playArrivalCutscene();
+		} else if (typeof openIslandOverlay === "function") {
+			openIslandOverlay();
+			if (typeof showDialogue === "function" && STORY.opening) {
+				setTimeout(() => showDialogue(STORY.opening), 400);
+			}
+		}
+	});
+}
+/**
+* 今のセーブの進行を、消えるものが分かる形で短く表す(安全に読める範囲だけ)。
+* 読めない場合は空文字を返し、呼び出し側は汎用の警告文にする。
+*/
+function describeCurrentSaveProgress() {
+	try {
+		const raw = localStorage.getItem(SAVE_KEY);
+		if (!raw) return "";
+		const data = JSON.parse(raw);
+		if (!data || typeof data !== "object") return "";
+		const parts = [];
+		const stages = Array.isArray(data.stages) ? data.stages : [];
+		let highestUnlocked = 0;
+		for (const s of stages) {
+			if (s && s.unlocked && typeof s.no === "number" && s.no > highestUnlocked) highestUnlocked = s.no;
+		}
+		if (highestUnlocked > 1) {
+			const defs = window.STAGES || [];
+			const def = defs.find((s) => s.no === highestUnlocked);
+			parts.push(def && def.name ? `ステージ${highestUnlocked}「${def.name}」まで進んだ記録` : `ステージ${highestUnlocked}まで進んだ記録`);
+		} else if (highestUnlocked === 1) {
+			parts.push("はじめたばかりの記録");
+		}
+		const partyCount = Array.isArray(data.party) ? data.party.length : 0;
+		const boxCount = Array.isArray(data.box) ? data.box.length : 0;
+		if (partyCount + boxCount > 0) parts.push(`仲間${partyCount + boxCount}人`);
+		return parts.join("・");
+	} catch (err) {
+		return "";
+	}
+}
+if (btnTitleNew) {
+	btnTitleNew.addEventListener("click", () => {
+		if (typeof SFX !== "undefined" && typeof SFX.menu === "function") SFX.menu();
+		const needsConfirm = typeof hasSaveData === "function" && hasSaveData();
+		// 2026/09/10 修正: セーブデータ削除という取り返しのつかない操作の確認だけが
+		// ブラウザ標準のconfirm()のままで、ゲーム内の統一ConfirmDialogと見た目が
+		// 食い違って唐突に見えていたバグ対応。汎用ConfirmDialogに乗せ替えた。
+		if (!needsConfirm) {
+			startNewGameConfirmed();
+			return;
+		}
+		// 2026/12/08 追加(誤タップ防止): 消える進行を明記し、安全側の「やめる」に
+		// 初期フォーカスを置く。キーボード決定もフォーカス側に従わせる。
+		const progress = describeCurrentSaveProgress();
+		const cloudNote = (() => {
+			try {
+				const cs = window.CloudSave;
+				return cs && typeof cs.isReady === "function" && cs.isReady() ? "\nサーバーの記録も、新しい冒険の記録に変わります。" : "";
+			} catch (err) {
+				return "";
+			}
+		})();
+		openConfirmDialog({
+			message: progress ? `今の記録（${progress}）が消えて、はじめからになります。${cloudNote}\n本当にはじめから遊びますか？` : `セーブデータを けして、はじめから あそびますか？${cloudNote}`,
+			yesLabel: "はじめから",
+			noLabel: "やめる",
+			initialFocus: "no",
+			keyboardFollowsFocus: true,
+			onYes: () => startNewGameConfirmed(),
+			onNo: () => {
+				btnTitleNew.focus();
+			}
+		});
+	});
+}
+/** 「つづきから」の実際の処理(関所を通った後に呼ぶ) */
+function startContinueGame() {
+	// 2026/12/03 修正(バグ修正の弾・S1): loadGame() が false を返したら島に入らない。
+	// 壊れたセーブで真っさらな島に入ると、次のセーブで壊れたセーブとバックアップを
+	// 上書きしてしまう。バックアップからの復元を案内して、タイトル画面に留まる。
+	if (typeof loadGame === "function") {
+		const loaded = loadGame(false);
+		if (!loaded) {
+			// 2026/12/10 追加(旧クライアントのバージョンずれ対策): 未来版セーブは
+			// バックアップ復元の案内へ回さず、更新案内を出す(tryRestoreSaveBackup
+			// 側でも同じ分岐を持つが、無い場合の文言もそろえる)。
+			if (typeof window.isFutureSaveLoadFailed === "function" && window.isFutureSaveLoadFailed()) {
+				if (typeof window.showFutureSaveMessage === "function") window.showFutureSaveMessage();
+				else if (typeof showToast === "function") showToast("新しいバージョンのセーブです。ゲームを更新してください");
+			} else if (typeof window.tryRestoreSaveBackup === "function") window.tryRestoreSaveBackup();
+			else if (typeof showToast === "function") showToast("セーブデータを よめませんでした……");
+			return;
+		}
+	}
+	closeTitleScreen();
+	if (typeof openIslandOverlay === "function") openIslandOverlay();
+}
+if (btnTitleContinue) {
+	btnTitleContinue.addEventListener("click", () => {
+		if (btnTitleContinue.disabled || isLoadingOverlayVisible()) return;
+		if (typeof SFX !== "undefined" && typeof SFX.menu === "function") SFX.menu();
+		const runContinue = () => {
+			void withLoadingOverlay("読み込み中……", async () => {
+				startContinueGame();
+				// 島が表示された直後の1フレームまで表示を続ける
+				await new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+			});
+		};
+		// 島の先(ステージ・戦闘)は後読み分に依存する。そろうまで関所で待つ。
+		if (!waitForFullGameScripts(runContinue)) return;
+		runContinue();
+	});
+}
+/* ---------------------------------------------------------
+エラーバウンダリ (2026/10/22 追加)
+ゲーム中に未処理の例外が発生した場合、画面を止めずに
+「島に戻りますか？」のリカバリUIを表示する。
+同じページでは最初の1回だけ表示し、連鎖エラーで
+何度もダイアログが出ないようにする。
+--------------------------------------------------------- */
+{
+	let errorRecoveryShown = false;
+	function showErrorRecovery(errorInfo) {
+		if (errorRecoveryShown) return;
+		errorRecoveryShown = true;
+		console.error("[エラーバウンダリ]", errorInfo);
+		// オーバーレイを動的に生成(HTMLに依存しない)
+		const overlay = document.createElement("div");
+		overlay.id = "error-recovery-overlay";
+		overlay.style.cssText = "position:fixed;inset:0;z-index:999999;background:rgba(0,0,0,.75);display:flex;align-items:center;justify-content:center;";
+		overlay.innerHTML = `<div style="background:#2a1f33;border:3px solid #ff6b6b;border-radius:14px;padding:24px;max-width:min(88vw,420px);color:#fff;text-align:center;font-family:sans-serif;">
+      <h2 style="margin:0 0 12px;font-size:1.2em;">⚠️ エラーが発生しました</h2>
+      <p style="margin:0 0 8px;font-size:.85em;color:#ccc;">ゲームを続けられなくなった可能性があります。</p>
+      <p style="margin:0 0 16px;font-size:.75em;color:#999;word-break:break-all;max-height:80px;overflow:auto;">${errorInfo.replace(/</g, "&lt;").replace(/>/g, "&gt;").slice(0, 300)}</p>
+      <div style="display:flex;gap:10px;justify-content:center;flex-wrap:wrap;">
+        <button id="err-goto-island" style="background:var(--green,#4caf50);color:#fff;border:none;border-radius:8px;padding:10px 20px;font-size:1em;cursor:pointer;">🏝️ 島に戻る</button>
+        <button id="err-reload" style="background:#666;color:#fff;border:none;border-radius:8px;padding:10px 20px;font-size:1em;cursor:pointer;">🔄 リロード</button>
+        <button id="err-dismiss" style="background:transparent;color:#999;border:1px solid #666;border-radius:8px;padding:10px 20px;font-size:.9em;cursor:pointer;">このまま続ける</button>
+      </div>
+    </div>`;
+		document.body.appendChild(overlay);
+		overlay.querySelector("#err-goto-island")?.addEventListener("click", () => {
+			const goIsland = () => {
+				overlay.remove();
+				errorRecoveryShown = false;
+				try {
+					if (typeof saveGame === "function") saveGame(false);
+					if (typeof openIslandOverlay === "function") openIslandOverlay();
+				} catch {
+					location.reload();
+				}
+			};
+			// 2026/12/04 追加(後読み分割): タイトル表示中のエラー復帰でも、後読み分が
+			// そろうまでは島へ入らない(関所)。そろったら goIsland を呼び直す。
+			if (!waitForFullGameScripts(goIsland)) return;
+			goIsland();
+		});
+		overlay.querySelector("#err-reload")?.addEventListener("click", () => {
+			try {
+				if (typeof saveGame === "function") saveGame(false);
+			} catch {}
+			location.reload();
+		});
+		overlay.querySelector("#err-dismiss")?.addEventListener("click", () => {
+			overlay.remove();
+			errorRecoveryShown = false;
+		});
+	}
+	window.addEventListener("error", (e) => {
+		// リソース読み込みエラー(img/audio/scriptの404等)は無視し、実行時エラーだけ拾う
+		if (e.target && e.target !== window) return;
+		// 2026/10/23 追加: 「ResizeObserver loop …」はブラウザが画面の大きさの変化を通知しきれなかった時に出す無害な通知で、
+		// ゲームの不具合ではない(Chrome等で表示が変わった瞬間に出ることがある)。エラー画面を出すと遊びを止めてしまうので無視する。
+		if (/ResizeObserver loop/i.test(e.message || "")) return;
+		showErrorRecovery(e.message || String(e.error));
+	});
+	window.addEventListener("unhandledrejection", (e) => {
+		showErrorRecovery(String(e.reason));
+	});
+}
+/* ---------------------------------------------------------
+起動
+--------------------------------------------------------- */
+// 2026/10/16 追加: 保存してある画質設定(解像度・影・ブルーム)を、フィールド/島/戦闘の描画へ反映する。
+// 3つの描画とフィールドの太陽(sun)が出来た後でないと反映できないので、起動の直前のここで1回呼ぶ。
+if (typeof window.applyGraphicsSettings === "function") window.applyGraphicsSettings();
+// 2026/12/05 追加: 初期表示が縦画面のときも、リサイズを待たずにFOV補正を効かせる
+// (graphics-settings.ts は後読みのため、カメラ生成時点では補正関数が無いことがある)
+if (typeof window.getPortraitFov === "function") {
+	camera.fov = window.getPortraitFov(FIELD_CAMERA_BASE_FOV, camera.aspect);
+	camera.updateProjectionMatrix();
+}
+animate();
