@@ -1,0 +1,42 @@
+/* =========================================================
+island-help.ts — いつでも見返せる操作・ルール説明
+========================================================= */
+const helpModal = document.getElementById("help-modal");
+const helpOpenButton = document.getElementById("btn-open-help");
+const helpCloseButton = document.getElementById("btn-help-close");
+// 2026/12/05 追加(FTUEフォローアップ): 「デコモード」節の静的文面はPC前提
+// (クリック/A/Dキー)なので、タッチ端末では実際の操作に読み替える。
+// 島NPCのヒント書き換え(2026/12/05 FTUE監査)と同じ流儀。
+const helpDecoModeText = document.getElementById("help-deco-mode-text");
+if (helpDecoModeText && typeof isCoarsePointerDevice === "function" && isCoarsePointerDevice()) {
+	helpDecoModeText.textContent = "島メニューの「島をデコる」を押すと上空から島を見下ろします。「家具をえらぶ」で家具を選び、置く場所をタップして、緑の輪が出たら「ここに置く」で設置します。向きは↺↻ボタンで変えられます。置いた家具をタップすると移動・回転・片付けができ、「元に戻す」も使えます。「おわる」で通常視点に戻ります。";
+}
+function openHelpBook() {
+	const guide = document.getElementById("help-current-guide-text");
+	if (guide) {
+		const cleared = typeof getIslandGrowthStageCount === "function" ? getIslandGrowthStageCount() : 0;
+		guide.textContent = cleared <= 0 ? "パーティを確認して、島の外へ出よう。" : cleared === 1 ? "もちものを見て、食べものを準備して出発しよう。" : cleared === 2 ? "料理・おべんとうで、栄養をそろえて出発しよう。" : cleared < 5 ? "栄養の組み合わせを試しながら、次の島を目指そう。" : "やること帳を確認して、未体験の機能を1つ試してみよう。";
+	}
+	if (helpModal) openModal("help-modal");
+	helpCloseButton?.focus();
+}
+function closeHelpBook() {
+	if (helpModal) closeModal("help-modal");
+}
+helpOpenButton?.addEventListener("click", (event) => {
+	event.stopPropagation();
+	openHelpBook();
+});
+helpCloseButton?.addEventListener("click", closeHelpBook);
+helpModal?.addEventListener("click", (event) => {
+	if (event.target === helpModal) closeHelpBook();
+});
+window.addEventListener("keydown", (event) => {
+	if (helpModal?.style.display !== "flex") return;
+	const key = event.key.toLowerCase();
+	if (key !== "escape" && key !== "x") return;
+	event.preventDefault();
+	event.stopPropagation();
+	closeHelpBook();
+}, true);
+window.openHelpBook = openHelpBook;
